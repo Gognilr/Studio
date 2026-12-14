@@ -15,6 +15,9 @@ def network_disabled(*args,**kwargs):raise RuntimeError('Offline audio package: 
 # Reject Python socket connections even if a dependency tries to fetch a missing asset.
 socket.socket.connect=network_disabled;socket.socket.connect_ex=network_disabled;socket.create_connection=network_disabled
 
+def _require(cond,msg):
+    if not cond:raise ValueError(msg)
+
 def environment():
     return {'python':str(ROOT/'runtime/python/python.exe'),'ffmpeg':str(ROOT/'runtime/ffmpeg/bin/ffmpeg.exe'),'ffprobe':str(ROOT/'runtime/ffmpeg/bin/ffprobe.exe'),'gpt_sovits_root':str(ROOT/'runtime/GPT-SoVITS'),'asr_root':str(ROOT/'runtime/asr_models'),'nltk_data':str(ROOT/'runtime/nltk_data'),'voice_threads':4,'auxiliary_reference':'neutral'}
 def selftest():
@@ -22,26 +25,26 @@ def selftest():
     from transformers import AutoTokenizer,AutoModelForMaskedLM,HubertModel
     p=environment();base=Path(p['gpt_sovits_root']);pre=base/'GPT_SoVITS/pretrained_models'
     required=[ROOT/'runtime/python/python312.dll',pre/'gsv-v2final-pretrained/s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt',pre/'gsv-v2final-pretrained/s2G2333k.pth',base/'GPT_SoVITS/text/G2PWModel/g2pW.onnx',pre/'chinese-roberta-wwm-ext-large/model.safetensors',pre/'chinese-hubert-base/model.safetensors']
-    assert all(f.exists() for f in required),'Offline model file missing'
+    _require(all(f.exists() for f in required),'Offline model file missing')
     AutoTokenizer.from_pretrained(str(pre/'chinese-roberta-wwm-ext-large'),local_files_only=True)
     faster_whisper.WhisperModel('small',device='cpu',compute_type='int8',cpu_threads=2,download_root=p['asr_root'],local_files_only=True)
-    run([p['ffmpeg'],'-version']);assert torch.version.cuda is None
+    run([p['ffmpeg'],'-version']);_require(torch.version.cuda is None,'Expected CPU-only torch build')
     modules=[torch,numpy,soundfile,scipy,PIL,pypinyin,faster_whisper,nltk]
-    assert Path(sys.base_prefix).resolve()==(ROOT/'runtime/python').resolve()
-    assert all(Path(m.__file__).resolve().is_relative_to(ROOT/'runtime/python') for m in modules),'Library leaked from host Python'
+    _require(Path(sys.base_prefix).resolve()==(ROOT/'runtime/python').resolve(),'Must run with bundled Python')
+    _require(all(Path(m.__file__).resolve().is_relative_to(ROOT/'runtime/python') for m in modules),'Library leaked from host Python')
     report={'status':'PASSED','root':str(ROOT),'base_prefix':sys.base_prefix,'python':sys.version,'torch':torch.__version__,'device':'cpu','network_socket_connections':'blocked','models_local':True,'modules_from_bundle':True,'downloads':0}
     save(ROOT/'selftest_result.json',report);print(json.dumps(report,ensure_ascii=False))
 
 def enrol(manifest,out,speaker_id,consented):
     import numpy as np,soundfile as sf
     from faster_whisper import WhisperModel
-    assert consented,'Voice owner or authorized user must confirm use of the submitted recordings'
+    _require(consented,'Voice owner or authorized user must confirm use of the submitted recordings')
     entries=read(manifest);entries=entries['recordings'] if isinstance(entries,dict) else entries
-    out=Path(out).resolve();assert not out.exists() or not any(out.iterdir()),'Choose a new speaker directory'
+    out=Path(out).resolve();_require(not out.exists() or not any(out.iterdir()),'Choose a new speaker directory')
     out.mkdir(parents=True,exist_ok=True);(out/'references').mkdir();p=environment();refs={};asr=None
     for entry in entries:
-        rid=entry['id'];assert rid in ['neutral','explanation','question','emphasis','closing','terms'] and rid not in refs
-        source=Path(entry['file']).resolve();assert source.is_file();raw=out/'references'/f'{rid}_original.wav'
+        rid=entry['id'];_require(rid in ['neutral','explanation','question','emphasis','closing','terms'] and rid not in refs,'Invalid or duplicate reference role: '+str(rid))
+        source=Path(entry['file']).resolve();_require(source.is_file(),'Missing recording file: '+str(source));raw=out/'references'/f'{rid}_original.wav'
         args=[p['ffmpeg'],'-v','error','-i',source]
         if 'start' in entry:args+=['-ss',entry['start']]
         if 'end' in entry:args+=['-t',entry['end']-entry.get('start',0)]
@@ -57,23 +60,23 @@ def enrol(manifest,out,speaker_id,consented):
                 if not candidates:raise ValueError('No complete 3–10 second sentence found in '+rid+'; WorkBuddy should select a complete phrase using ASR boundaries or request a shorter recording')
                 s=candidates[0];wave=wave[max(0,round((s.start-.08)*sr)):min(len(wave),round((s.end+.12)*sr))];text=s.text.strip();confirmed=False
             elif not text:text=''.join(s.text for s in segs).strip();confirmed=False
-        assert 3<=len(wave)/sr<=10 and text,'Reference length must be 3–10 seconds'
-        assert np.all(np.isfinite(wave)) and np.max(abs(wave))>1e-4,'No usable voice signal'
+        _require(3<=len(wave)/sr<=10 and text,'Reference length must be 3–10 seconds')
+        _require(np.all(np.isfinite(wave)) and np.max(abs(wave))>1e-4,'No usable voice signal')
         active=wave[abs(wave)>10**(-45/20)];gain=min(10**(-22/20)/max(float(np.sqrt(np.mean(active**2))),1e-8),10**(-3/20)/max(float(np.max(abs(wave))),1e-8));wave*=gain
         target=out/'references'/f'{rid}.wav';sf.write(target,wave,sr,subtype='PCM_16');raw.unlink()
         refs[rid]={'file':f'references/{rid}.wav','prompt_text':text,'sha256':sha(target),'duration':len(wave)/sr,'text_reviewed':bool(confirmed),'source_sha256':sha(source)}
-    assert 'neutral' in refs,'Need at least one neutral reference'
+    _require('neutral' in refs,'Need at least one neutral reference')
     profile={'speaker_id':speaker_id,'voice_consent':True,'references':refs,'status':'READY' if all(v['text_reviewed'] for v in refs.values()) else 'REFERENCE_TEXT_REVIEW_PENDING'}
     save(out/'speaker.json',profile)
     (out/'核对录音文字.txt').write_text('\n\n'.join(k+'：'+v['prompt_text'] for k,v in refs.items())+'\n\n请对照录音确认文字；自动转写只作为草稿。',encoding='utf-8')
     print('SPEAKER_IMPORTED',out/'speaker.json',profile['status'])
 
 def approve(speaker,rid,text):
-    path=Path(speaker).resolve();p=read(path);v=p['references'][rid];assert sha(path.parent/v['file'])==v['sha256'];v['prompt_text']=text;v['text_reviewed']=True
+    path=Path(speaker).resolve();p=read(path);v=p['references'][rid];_require(sha(path.parent/v['file'])==v['sha256'],'Reference audio hash mismatch: '+str(rid));v['prompt_text']=text;v['text_reviewed']=True
     p['status']='READY' if all(v['text_reviewed'] for v in p['references'].values()) else 'REFERENCE_TEXT_REVIEW_PENDING';save(path,p);print('REFERENCE_TEXT_CONFIRMED',rid)
 def generate(speaker,script,out,ids=None):
     from speech_engine import voice,align
-    speaker=Path(speaker).resolve();sp=read(speaker);assert sp['status']=='READY','Confirm reference transcript first'
+    speaker=Path(speaker).resolve();sp=read(speaker);_require(sp.get('status')=='READY' and sp.get('voice_consent') is True,'Confirm voice consent and reference transcript first')
     p=environment();p.update(speaker_id=sp['speaker_id'],voice_consent=sp['voice_consent'],references={k:dict(v,file=str(speaker.parent/v['file'])) for k,v in sp['references'].items()})
     out=Path(out).resolve();out.mkdir(parents=True,exist_ok=True)
     for d in ['voice','subtitle','report','output']:(out/d).mkdir(exist_ok=True)
@@ -91,7 +94,7 @@ def export(out):
     out=Path(out).resolve();c=read(out/'course.json');p=read(c['profile']);aligned=assert_speech(out,c['units']);dest=out/'output/完整配音.wav'
     with sf.SoundFile(dest,'w',samplerate=48000,channels=1,subtype='PCM_16') as f:
         for u in c['units']:
-            wave,sr=sf.read(out/'voice'/f"{u['id']}.wav",dtype='float32');f.write(resample_poly(wave,48000,sr).astype(np.float32));f.write(np.zeros(round(u['pause_after']*48000),dtype=np.float32))
+            wave,sr=sf.read(out/'voice'/f"{u['id']}.wav",dtype='float32');f.write(resample_poly(wave,48000,sr).astype(np.float32));f.write(np.zeros(round(u['pause_after']*48000),dtype='float32'))
     mp3=out/'output/完整配音.mp3';run([p['ffmpeg'],'-v','error','-i',dest,'-c:a','libmp3lame','-b:a','192k','-y',mp3]);run([p['ffmpeg'],'-v','error','-xerror','-i',mp3,'-f','null','-'])
     report={'status':'AUDIO_QC_PASSED','units':len(c['units']),'speaker_id':p['speaker_id'],'wav_sha256':sha(dest),'mp3_sha256':sha(mp3),'seconds':sf.info(dest).duration,'human_naturalness_acceptance_claimed':False,'network_socket_connections':'blocked','downloads':0}
     save(out/'report/audio_qc.json',report);(out/'output/讲稿.txt').write_text('\n\n'.join(u['narration'] for u in c['units']),encoding='utf-8');print('AUDIO_DELIVERED',dest,mp3)

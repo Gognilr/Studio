@@ -2,11 +2,18 @@ from pathlib import Path
 import os,sys,json,hashlib,shutil,difflib,re,subprocess
 def read(p): return json.loads(Path(p).read_text(encoding='utf-8-sig'))
 
+def _require(cond,msg):
+    if not cond: raise ValueError(msg)
+
 def save(p,x):
     p=Path(p);p.parent.mkdir(parents=True,exist_ok=True)
     tmp=p.with_suffix(p.suffix+'.tmp');tmp.write_text(json.dumps(x,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(p)
 
-def sha(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+def sha(p):
+    h=hashlib.sha256()
+    with Path(p).open('rb') as stream:
+        for block in iter(lambda:stream.read(1024*1024),b''): h.update(block)
+    return h.hexdigest()
 
 def archive(p):
     p=Path(p)
@@ -40,8 +47,8 @@ def voice(root,ids=None):
         for sr,data in engine.run(req):
             if rate not in [None,sr]:raise ValueError('TTS sampling rate changed')
             rate=sr;parts.append(data.astype(np.float64)/(32768 if data.dtype.kind=='i' else 1))
-        wave=np.concatenate(parts);assert len(wave)>.3*rate and np.all(np.isfinite(wave))
-        active=np.flatnonzero(abs(wave)>10**(-45/20));assert len(active),'No speech signal'
+        wave=np.concatenate(parts);_require(len(wave)>.3*rate and np.all(np.isfinite(wave)),'Invalid synthesized speech signal')
+        active=np.flatnonzero(abs(wave)>10**(-45/20));_require(len(active),'No speech signal')
         wave=wave[max(0,active[0]-round(.1*rate)):min(len(wave),active[-1]+round(.22*rate))]
         frame=round(rate*.02);frames=np.pad(wave,(0,(-len(wave))%frame)).reshape(-1,frame);rms=np.sqrt(np.mean(frames**2,axis=1));act=frames[rms>10**(-40/20)]
         gain=min(10**(-21/20)/max(float(np.sqrt(np.mean(act**2))),1e-9),10**(-2/20)/max(float(np.max(abs(wave))),1e-9));wave*=gain
@@ -78,10 +85,10 @@ def align(root,ids=None):
     from faster_whisper import WhisperModel
     root,c,p=validate(root);os.environ['HF_HUB_OFFLINE']='1';model=WhisperModel('small',device='cpu',compute_type='int8',cpu_threads=2,download_root=p['asr_root'],local_files_only=True)
     for u in choose(c['units'],ids):
-        wav=root/'voice'/f"{u['id']}.wav";dest=root/'subtitle'/f"{u['id']}.json";meta=read(wav.with_suffix('.json'));assert sha(wav)==meta['sha256']
+        wav=root/'voice'/f"{u['id']}.wav";dest=root/'subtitle'/f"{u['id']}.json";meta=read(wav.with_suffix('.json'));_require(sha(wav)==meta['sha256'],'Voice audio hash mismatch: '+u['id'])
         key=hashlib.sha256(wav.read_bytes()+json.dumps([u['narration'],u.get('tts_input'),c['protected_terms'],c['critical_phrases']],ensure_ascii=False).encode()).hexdigest()
         if dest.exists() and read(dest).get('cache_key')==key:print('ALIGN_CACHED',u['id'],flush=True);continue
-        wave,sr=sf.read(wav,dtype='float32');assert wave.ndim==1;duration=len(wave)/sr
+        wave,sr=sf.read(wav,dtype='float32');_require(wave.ndim==1,'Expected mono WAV: '+u['id']);duration=len(wave)/sr
         segments,_=model.transcribe(resample_poly(wave,16000,sr).astype(np.float32),language='zh',beam_size=3,vad_filter=False,word_timestamps=True)
         words=[];recognized='';target=[]
         for seg in segments:
@@ -97,7 +104,7 @@ def align(root,ids=None):
         positions=np.array(sorted(anchors));times=np.maximum.accumulate([anchors[i] for i in positions])
         def boundary(i):return 0 if i==0 else duration if i>=len(text) else float(np.interp(i-.5,positions,times,left=0,right=duration))
         cues=[{'start':boundary(a),'end':boundary(b),'text':wrap(t,c['protected_terms'])} for a,b,t in caption_chunks(text)]
-        assert ''.join(x['text'].replace('\n','') for x in cues)==text and all(x['end']>x['start'] for x in cues)
+        _require(''.join(x['text'].replace('\n','') for x in cues)==text and all(x['end']>x['start'] for x in cues),'Caption cue integrity failed: '+u['id'])
         expected=u.get('tts_input',text);em=difflib.SequenceMatcher(None,phonemes(expected),phonemes(recognized),autojunk=False);ratio=sum(b.size for b in em.get_matching_blocks())/max(1,len(phonemes(expected)))
         crit=[x for x in c['critical_phrases'] if x in expected and x not in recognized];peak=float(np.max(abs(wave)));frame=round(.02*sr);rr=np.sqrt(np.mean(np.pad(wave,(0,(-len(wave))%frame)).reshape(-1,frame)**2,axis=1))
         quiet=rr<10**(-45/20);runs=[];begin=None
@@ -123,15 +130,22 @@ def assert_speech(root,units):
 
 def validate(root):
     root=Path(root).resolve();c=read(root/'course.json');p=read(c['profile'])
-    assert p.get('voice_consent') is True and p.get('speaker_id')
+    _require(p.get('voice_consent') is True and bool(str(p.get('speaker_id') or '').strip()),'Missing speaker identity or voice consent')
     seen=set()
     for u in c['units']:
-        assert re.fullmatch('[a-z0-9_-]+',u['id']) and u['id'] not in seen
-        seen.add(u['id']);assert u['narration'].strip() and u.get('reference','neutral') in p['references']
-        assert .5<=u.get('speed',.98)<=1.5 and 0<=u.get('pause_after',.4)<=10
+        uid=u['id']
+        _require(bool(re.fullmatch('[a-z0-9_-]+',uid)) and uid not in seen,'Invalid or duplicate unit: '+str(uid))
+        _require(not re.fullmatch(r'con|nul|aux|prn|(?:com|lpt)[1-9]',uid),'Reserved Windows filename: '+uid)
+        seen.add(uid);_require(bool(u['narration'].strip()) and u.get('reference','neutral') in p['references'],'Invalid narration or unknown reference: '+uid)
+        _require(.5<=u.get('speed',.98)<=1.5 and 0<=u.get('pause_after',.4)<=10,'Invalid speed or pause_after: '+uid)
     return root,c,p
-def choose(units,ids):return [u for u in units if not ids or u['id'] in ids.split(',')]
+def choose(units,ids):
+    if ids is None:return units
+    wanted=ids.split(',')
+    if not all(wanted) or len(wanted)!=len(set(wanted)) or set(wanted)-{u['id'] for u in units}:
+        raise ValueError('Expected known, unique unit IDs: '+ids)
+    return [u for u in units if u['id'] in wanted]
 def preflight(profile):
     p=read(profile)
-    for k in ['python','ffmpeg','gpt_sovits_root','asr_root','nltk_data']:assert Path(p[k]).exists(),k
-    for k,v in p['references'].items():assert sha(v['file'])==v['sha256'] and v['prompt_text'] and v.get('text_reviewed') is True,k
+    for k in ['python','ffmpeg','gpt_sovits_root','asr_root','nltk_data']:_require(Path(p[k]).exists(),'Missing required path: '+k)
+    for k,v in p['references'].items():_require(sha(v['file'])==v['sha256'] and bool(v['prompt_text']) and v.get('text_reviewed') is True,'Unverified reference: '+k)

@@ -55,4 +55,4 @@ if ($LASTEXITCODE -ne 0) { throw 'engine regression' }
 
 解压到其他工作区后，skills_test.py 可传 --root 指向两个技能的共同上级；flow_test.py 接受两个位置参数，依次是视频与配音的 scripts 目录；office_test.ps1 接受 -Scripts 指向视频 scripts。不得将虚构回执带入真实课程。
 
-`skills-v1.1.zip` SHA-256　`D31B6F70EB2295F95A0D73C767048587B361922AB2F8D61301FEAB3B3483CD96`
+`skills-v1.1.zip` SHA-256　`5745AC68E2943075142AA1428A7147794F8397CD00F85C2B408DE5E821B134B9`

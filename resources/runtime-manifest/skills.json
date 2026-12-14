@@ -1,6 +1,11 @@
 {
- "root": "engines\\TrainingVoiceOffline",
+ "root": "engines/TrainingVoiceOffline",
  "files": [
+  {
+   "file": "skill/training-video-producer/SKILL.md",
+   "bytes": 5541,
+   "sha256": "1d325d0672d24fd8e4265b9b65156d0d2fe3da4e6a152291726c5b902b1c1360"
+  },
   {
    "file": "skill/training-video-producer/agents/openai.yaml",
    "bytes": 382,
@@ -13,8 +18,8 @@
   },
   {
    "file": "skill/training-video-producer/assets/handwriting/SOURCES.json",
-   "bytes": 57571,
-   "sha256": "0fe6c7b0c153a7176119b7d208ad1eb1124b1c4a2498a347fcb3d644eba0803a"
+   "bytes": 56463,
+   "sha256": "9264987180566e33a33b4bfa4e989bade4745843affbc6a1d6c1cb8a6d551404"
   },
   {
    "file": "skill/training-video-producer/assets/handwriting/不.json",
@@ -938,8 +943,8 @@
   },
   {
    "file": "skill/training-video-producer/references/recovery.md",
-   "bytes": 3028,
-   "sha256": "c037458d60c326e3d510eab2af1bc4c9f243b30f7a22c44a455bfeb762e65d1d"
+   "bytes": 3027,
+   "sha256": "39ab5c5222606b7be00b9d805553f63c55cbe89faacabf23c0d80beda59a9a65"
   },
   {
    "file": "skill/training-video-producer/references/runtime.md",
@@ -958,8 +963,8 @@
   },
   {
    "file": "skill/training-video-producer/scripts/export_slides.ps1",
-   "bytes": 1506,
-   "sha256": "3b08d6b887e23c4473e678782c2c67a5d7e9a67eb5989e3fe99754dd18bd4c37"
+   "bytes": 1482,
+   "sha256": "9ad0bb9dec665017324b6359741806fc087c7a6216050d430b28aed78e523f95"
   },
   {
    "file": "skill/training-video-producer/scripts/inspect_package.py",
@@ -973,8 +978,8 @@
   },
   {
    "file": "skill/training-video-producer/scripts/pen.py",
-   "bytes": 6091,
-   "sha256": "8af4a24ff82fa7a9853b9d7b6e0b281bfe694043949d59102a0219798d14845d"
+   "bytes": 5976,
+   "sha256": "0733e59722473cdeae3c578fc339075ee9cc8931b898acd7d5029250dfb198f2"
   },
   {
    "file": "skill/training-video-producer/scripts/receipt_guard.py",
@@ -982,9 +987,9 @@
    "sha256": "a3eb15dba7ec8fcc049982e9dbf3981c2df859542b48252712379da21b8e0765"
   },
   {
-   "file": "skill/training-video-producer/SKILL.md",
-   "bytes": 5541,
-   "sha256": "1d325d0672d24fd8e4265b9b65156d0d2fe3da4e6a152291726c5b902b1c1360"
+   "file": "skill/training-voice-producer/SKILL.md",
+   "bytes": 5529,
+   "sha256": "f1a19b408df3fd1af3dcb45a62a145d3f767bfcf463d08371bd7f40362fecbc4"
   },
   {
    "file": "skill/training-voice-producer/agents/openai.yaml",
@@ -995,11 +1000,6 @@
    "file": "skill/training-voice-producer/scripts/receipt_guard.py",
    "bytes": 7146,
    "sha256": "a3eb15dba7ec8fcc049982e9dbf3981c2df859542b48252712379da21b8e0765"
-  },
-  {
-   "file": "skill/training-voice-producer/SKILL.md",
-   "bytes": 5529,
-   "sha256": "f1a19b408df3fd1af3dcb45a62a145d3f767bfcf463d08371bd7f40362fecbc4"
   }
  ]
 }

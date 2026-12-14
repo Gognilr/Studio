@@ -18,8 +18,8 @@
   },
   {
    "file": "第三方组件与来源.md",
-   "bytes": 1547,
-   "sha256": "dd4b8c4b51add33a671fb54c8be011eb20aa3ef8dd772b1ed88f52c84aac2aef"
+   "bytes": 1531,
+   "sha256": "e0d81843fee95e746ef4feefaa38bf3d2603146bb0369ce406e9098d43eab45c"
   },
   {
    "file": "给WorkBuddy的操作说明.md",
@@ -28,13 +28,13 @@
   },
   {
    "file": "app/cli.py",
-   "bytes": 9928,
-   "sha256": "331e50c472815b395d41136981b08f60c62da71cc1cfe8960e8b94651b01450e"
+   "bytes": 10281,
+   "sha256": "14b61dbd7051a84e53e3fe9761b62f7f756baa15b2cd8529db80166d3667a01e"
   },
   {
    "file": "app/speech_engine.py",
-   "bytes": 10833,
-   "sha256": "fb044234e9412551442b8e03f021a246be0a820259cc10e20b38a51291990d36"
+   "bytes": 11633,
+   "sha256": "9d75bb5617ef0e75100d212ed32af032d04004bc00dd6c3e71afa903a607aa66"
   },
   {
    "file": "licenses/Chinese_BERT_LICENSE.txt",
@@ -58,18 +58,18 @@
   },
   {
    "file": "licenses/GPT-SoVITS_MIT.txt",
-   "bytes": 1086,
-   "sha256": "eed809f99380a02c5ce389f8984c8af3570554e12ef38d072361471943c7ce22"
+   "bytes": 1065,
+   "sha256": "8a064eada186601fc602e45feef61c6abb62246d5ae9c3764dd1fc92d946c3c6"
   },
   {
    "file": "licenses/Python_LICENSE.txt",
-   "bytes": 25066,
-   "sha256": "886a0ead2d89030ee62dbff52b04e47ab91998341295bb9c56fb952b4e081c7a"
+   "bytes": 24926,
+   "sha256": "160a384f3520ae891b3197f14ff8b1db1d6a1270873424383045dc025a083908"
   },
   {
    "file": "licenses/sources.json",
-   "bytes": 853,
-   "sha256": "3412d8777f349f3b6f50a7a8a60b901fac38fe3de9564ffd303a0129d0bae470"
+   "bytes": 826,
+   "sha256": "676fd1cfc738ba11d28fba3b562ce2dbc53876b159ea49fe237b0fae07ef322c"
   },
   {
    "file": "licenses/Whisper_LICENSE.txt",
