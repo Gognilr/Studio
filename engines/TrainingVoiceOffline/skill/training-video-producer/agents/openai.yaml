@@ -1,0 +1,6 @@
+interface:
+  display_name: "培训视频制作"
+  short_description: "从PPT备注生成通俗授课、克隆配音、随讲圈画与板书，交付完整视频和章节"
+  default_prompt: "使用 $training-video-producer，把我提供的新培训PPT制作成完整授课视频，沿备注主线讲透重点，复用我的讲师配置。"
+policy:
+  allow_implicit_invocation: true

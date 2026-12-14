@@ -1,0 +1,1005 @@
+{
+ "root": "engines\\TrainingVoiceOffline",
+ "files": [
+  {
+   "file": "skill/training-video-producer/agents/openai.yaml",
+   "bytes": 382,
+   "sha256": "95a25805646f13d44ee6bb5c9de610045da7a974bff27ed31c39ff588585c6b5"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/ARPHICPL.TXT",
+   "bytes": 6900,
+   "sha256": "5590533436c70f10f2f524ee61456238c290175c6662fbe1c700b5f038a6d328"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/SOURCES.json",
+   "bytes": 57571,
+   "sha256": "0fe6c7b0c153a7176119b7d208ad1eb1124b1c4a2498a347fcb3d644eba0803a"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/不.json",
+   "bytes": 1286,
+   "sha256": "2b4d1cabdf4af0788cba2d2e4645b87b4a56cdcc33907d2f61205bfd607572b6"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/与.json",
+   "bytes": 1333,
+   "sha256": "d9924d9084e2f0bd9f2da421e37a9ce511c57b6972037762b7279d06ed7358bd"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/业.json",
+   "bytes": 1330,
+   "sha256": "5af383964161810b3b08f1b4a287a7d385046eb0a857834fec00907e74031edb"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/习.json",
+   "bytes": 1018,
+   "sha256": "c990f81baacb5b6ebd333f0a8c95eaf2e52847765622001f1c71c058105f021c"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/事.json",
+   "bytes": 2964,
+   "sha256": "98b2e3488270e7bfa6b2d2ac9cc0254786ffef5d2fd75af7ab25b356aabaa752"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/产.json",
+   "bytes": 1487,
+   "sha256": "85e8086410039ce2a7798cc38b5cd6f380e099ee1bb14e12992bae7cb6b92aae"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/人.json",
+   "bytes": 659,
+   "sha256": "18ffb9fb727576b0c3e7dc44914be7ffd43164de9ba121710824b83f27bd3bb1"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/仍.json",
+   "bytes": 1874,
+   "sha256": "b07f557b445088041a70ab281eefbf3bafa1ecadc9ef0dbcc17f67b6ce1bb29d"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/令.json",
+   "bytes": 1447,
+   "sha256": "93e15a8610708604025a03261f3918650f03a11b839b08aa177cdb748b824144"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/件.json",
+   "bytes": 1829,
+   "sha256": "f3c7a57d23ec650db9147ea34732ef3d57c1eddb8ded94125172921f46442e6a"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/任.json",
+   "bytes": 1794,
+   "sha256": "e753118121d36279f3f611d4eb44e36249001959455227d34738e9bfd7c620b7"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/份.json",
+   "bytes": 2017,
+   "sha256": "feed7ab69594c058b43ca7d62629ceb6f45321ebc8fe645f0cd35509cbfb16b7"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/会.json",
+   "bytes": 1748,
+   "sha256": "0eb3173ca95ffa3b8dfcf2f5ea11b312b3af7290dbf674c2dab04338351d09e4"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/估.json",
+   "bytes": 2014,
+   "sha256": "3667f3190b421e833f0ba8f3f43403fd2e8e915071fb8fdfb2acd8089ceda5a0"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/住.json",
+   "bytes": 1871,
+   "sha256": "dfb9531477f68c78f709729d9fc1a0700621fe649322113e99cf2e64ae1e81db"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/体.json",
+   "bytes": 2052,
+   "sha256": "70351417139d5501d31f98930f3d19aff1e847a67efde0e020673e195d319a57"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/作.json",
+   "bytes": 1942,
+   "sha256": "546808c69ae8980719427a33a6b10a785dc4e51ff5900c3b3a4558ac4c2a2113"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/依.json",
+   "bytes": 2408,
+   "sha256": "2434c2c279878678b503249cda1cfacf2cae89660e52a4eb7d2d413def0435a7"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/信.json",
+   "bytes": 2347,
+   "sha256": "229b6eac8edb53ff82d042fe54fac3c7132bae55d39899410739db9c7207f048"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/做.json",
+   "bytes": 3217,
+   "sha256": "d1beaea85e2d7fe88662573226ffc5ceb6700c24c4d364d0628c6088dae6cc5c"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/停.json",
+   "bytes": 3000,
+   "sha256": "22aff632a19ec833088e4631ec876d211aca0fc33e53000e24e336bbd7112f41"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/先.json",
+   "bytes": 1848,
+   "sha256": "20b7475d7a76d3e2233ef9bd28c1239392630fb1407565c325d3efbdc0445c19"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/入.json",
+   "bytes": 634,
+   "sha256": "28e84eb75ecc641c2819d0377f2111a90d0cb998534bb295b75fb6f3003f6909"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/具.json",
+   "bytes": 2144,
+   "sha256": "dd9d86e20bb18484b0fb74e2921d261519bccc4427e4371a48ea0a4c7e3e9010"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/内.json",
+   "bytes": 1466,
+   "sha256": "6783a1b26a7290fb5385965fd14ff4e5ac8fa1237041adc7272afff0b9a95471"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/再.json",
+   "bytes": 2128,
+   "sha256": "63c13624816b79b2edb3f6d04c494a1bc8fe89175e06c4f1e7452e2016e5224c"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/决.json",
+   "bytes": 1875,
+   "sha256": "9c3e30ffc8c7d1b738bf4641e81265fb5d19c4129b7e888332545f0b5e999026"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/准.json",
+   "bytes": 2596,
+   "sha256": "c54cf428f16237c1305bf8b6c313515e085ebeb607a01328c3ae02ff408be39f"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/出.json",
+   "bytes": 1695,
+   "sha256": "1b7e7176d1c5ca47f340e9ce28937f33929b6768ee20ea79f9129118b87f00a2"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/分.json",
+   "bytes": 1439,
+   "sha256": "9bcdcf1103921fb4ab942c08d05ca9b4cf363cea0cb92f91a6c8da8c40344587"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/则.json",
+   "bytes": 1866,
+   "sha256": "23b95166d74292a44e37ad793bed6cea7e728d89e373a738c417b062643450c5"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/删.json",
+   "bytes": 2873,
+   "sha256": "3c11714c1a483de8f848a51c5ccb814035219a33254b0dfa0cd82a6423fc1dfe"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/别.json",
+   "bytes": 2376,
+   "sha256": "aa51bd9156c02a18394ec134796c5c0a41f472db8858e2303835a99ac3f7b1dd"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/到.json",
+   "bytes": 2312,
+   "sha256": "6aa5dd0897e0717edeae53ac983a92b81d22845423b59c5d7afe579f8096764d"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/制.json",
+   "bytes": 2694,
+   "sha256": "b7c9daf6f636e1cffcc8002cf607f82a991783e4bcb9afdaa4e41899fd54f0f2"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/功.json",
+   "bytes": 1804,
+   "sha256": "3ddbfd95b19f2adbfdd1cb172f86b17b341f3e2662f4a26254fea3a45862fe5e"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/务.json",
+   "bytes": 2098,
+   "sha256": "efd12c183bd095e5d64f0a309395173db087c70de8836cc6c0bcb92c00e19b68"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/动.json",
+   "bytes": 2146,
+   "sha256": "7d71cb3a5c9cf6f7bbdcef57379268087939ddfd9aa1a1e4b25cf9d2687e3fce"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/助.json",
+   "bytes": 2296,
+   "sha256": "6dab1ace944ff9e31de50be51eff1c0c1bab50d142938f6202841a8f26c04f08"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/即.json",
+   "bytes": 2215,
+   "sha256": "db01dd0321c9b710631028b492b947833daf224c0e97646cf16ec4cb0178e49c"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/原.json",
+   "bytes": 2711,
+   "sha256": "67b69a0c119fe4adba151ee33daccc381e05ad9ea83045afc5e1160659e3510b"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/及.json",
+   "bytes": 1566,
+   "sha256": "cd3aab09052c235d7bce32b32498f919d7ac9d9656264287a91ab1ae9838548a"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/发.json",
+   "bytes": 1971,
+   "sha256": "2277fbd8beb585441eff987bb10b812881b0f96989e06efa257c12fa79b01134"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/取.json",
+   "bytes": 2297,
+   "sha256": "4a959eb1b74c36e07b2a97415ff70605c3bffcd4ee370f95435617a8cde34439"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/受.json",
+   "bytes": 2399,
+   "sha256": "37ffbeb6085951afa51492d6b12ba1eb87d41df371f00de88aea0f96d907f2dc"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/口.json",
+   "bytes": 889,
+   "sha256": "ac208865e3166fc35214cec326f00a4b6788a8cac9b4c5a6a37745077e32ddab"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/只.json",
+   "bytes": 1271,
+   "sha256": "ec97976657b097708528825c2b48ee6e5436f38982f279c9c79bcf77281cf274"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/可.json",
+   "bytes": 1558,
+   "sha256": "70e04def3d8d3048392138b4c38132f9307eee194cfa2779b446baebf8163f12"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/台.json",
+   "bytes": 1562,
+   "sha256": "966836873504e05df5ebcfe57718ca875e7d74cd43a2ab5e1c2e7d6551594bc2"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/名.json",
+   "bytes": 1747,
+   "sha256": "3dc8c37774349653b6e4732d505bcdd84585f092ab461221ef77984cffb7e98d"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/后.json",
+   "bytes": 1748,
+   "sha256": "1db954c5aa12b7c8efab666a716899c98e27c2b20312ae75df405bcf68cc5c91"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/告.json",
+   "bytes": 1863,
+   "sha256": "781247f9ef8894701ef938188569eb422b3017f226e2ced5610595961d9bb347"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/员.json",
+   "bytes": 2171,
+   "sha256": "294e72824a0ffe88ef088fd4d620e99ac3beff96478e518b4a4cade4c895dfd4"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/善.json",
+   "bytes": 3003,
+   "sha256": "f91aaaba5f274cf249dbe08a541642b32b3040bfc537362c489c1480e8f5590e"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/回.json",
+   "bytes": 1848,
+   "sha256": "2987e137d9a4bdbb061bd78dd315fe0d520eaa6d65dc5e48e3d6f8c907a06e8b"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/围.json",
+   "bytes": 2547,
+   "sha256": "bb639953f8fc9d533cd1046fb54786c69dcfe1b267dd5d58d40109e2ac5cb5fe"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/图.json",
+   "bytes": 2590,
+   "sha256": "20bb2b91174fcfc9cce70f9ae6afa35dec765250e210544e4ffe28edaeaf0a84"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/境.json",
+   "bytes": 3828,
+   "sha256": "ddfdcfc8743bda9214ff674e33b409f9176bf7919d973b14503b7e8732d68e70"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/处.json",
+   "bytes": 1685,
+   "sha256": "39cf6bcd028d7280e210096c8b4dfb9bf4b2f386ae0430a7582502f477dcde4a"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/备.json",
+   "bytes": 2603,
+   "sha256": "34ba506b261754f924693a07a2ea6cc8b3e7fde8fba6384f19439fe665da9484"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/复.json",
+   "bytes": 2762,
+   "sha256": "acd67d36fb2f68a73abad10b288d715ce842e0a17144b90b8c3bff93f313b74e"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/外.json",
+   "bytes": 1505,
+   "sha256": "bab290c36ee093d6c2df1b9d95d3dbbcdf492dc108f3a7e81f0ac13cd8726d5c"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/始.json",
+   "bytes": 2676,
+   "sha256": "a28490b144e735b1436ccd89a7645a6d3c04ed6f3f3197a1ab3c8b672d468537"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/字.json",
+   "bytes": 1967,
+   "sha256": "d4e20f90c64acc1427d41e693c7151f3ea389eb10d8ce7f2c98613b01c6d1baf"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/定.json",
+   "bytes": 2086,
+   "sha256": "772aa9348a011408f427acd98fdfbf815a276b772b5c0beb4eec0fb07b7cc83d"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/实.json",
+   "bytes": 2162,
+   "sha256": "046a23a889d52a4c96cd78cf4a2537f821612e017bdae76bfcb68e14b3609b10"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/审.json",
+   "bytes": 2426,
+   "sha256": "b1ecbb340b795d3cb120163951b6610d7392a7c3621d984e8222b6c73d050775"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/容.json",
+   "bytes": 2631,
+   "sha256": "cc6ec7c49f074d661b7e8309401634bfe62c8a34c61feee30c552179bae55b1a"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/对.json",
+   "bytes": 1687,
+   "sha256": "34cb1a64ee2a7794faec417b950b8a026efe6fc3779d09e363d6b383461f569a"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/尽.json",
+   "bytes": 1609,
+   "sha256": "1f3497a4c5f1c018ffd63d1c43167c537bace51b7605d64c44dc98c2c6e59c1c"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/局.json",
+   "bytes": 2278,
+   "sha256": "227c270e73a79b4c9db17866d6798dfd61576e3f02442491441d24c197de1cb1"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/工.json",
+   "bytes": 896,
+   "sha256": "a1d8521d2b9c64ed6818fc9314dea0b59499b2652dad15a4cf361d37893c4bcb"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/已.json",
+   "bytes": 1155,
+   "sha256": "2e90e05b472bb13b936a2245cbe20dda8f10d0fa5b4e5580d6f701e598c1114d"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/常.json",
+   "bytes": 3131,
+   "sha256": "e2adfad55f16edc7de6c7dff6cf78cd79b874f7387aa63d61971900fc3d09db0"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/序.json",
+   "bytes": 2146,
+   "sha256": "057c1a47b1915c328be0cac06d924fc974593ea1a1d856a71f72e08b3a8828e3"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/度.json",
+   "bytes": 2793,
+   "sha256": "3cb5c1507a68227dbcdf7424e9b6797e7c3a1616142c21bccdc5b501583578ef"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/开.json",
+   "bytes": 1446,
+   "sha256": "0b4efab7fc994927f4244f1c6d79a7012668a9c7cbdbc40a45d0bcf9b4cbbd49"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/异.json",
+   "bytes": 2218,
+   "sha256": "c35177ff8e141ca9f07a0c8cc2ca61907a85d408f704aa6842dcf4ade5251d7a"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/式.json",
+   "bytes": 1722,
+   "sha256": "b354aa33d79c1d509842f48032afa0a917bdab9ab2b213fbef6f093d102bce24"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/录.json",
+   "bytes": 2211,
+   "sha256": "83bffef739bb579f5fbb7961994b688f0e4ac2425cd1fc8790d240a5ce50dda8"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/形.json",
+   "bytes": 2187,
+   "sha256": "85e3c037f29e02853852c75d8ba0402a170e1be6ad88f42b70a65aa931a426a5"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/得.json",
+   "bytes": 2970,
+   "sha256": "46fe32f6570275a05e5a8de5b78e847e8d8c2c6b1d20e45c9f9e77a183c73f68"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/必.json",
+   "bytes": 1597,
+   "sha256": "f49fe562d7bd6ab1f2b876555d6ddcafefd0f47eaae5eeeb005bb958dfc77fd9"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/快.json",
+   "bytes": 2162,
+   "sha256": "6fc5f91ce08bf4fd5cb968ff7153a140a28e8b6e8656018505fd8b3c6bade87c"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/恢.json",
+   "bytes": 2421,
+   "sha256": "38a845704202d61e129dd3a8fc3a8f9bb9f05fe8e118658519fceda9473c88d9"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/惯.json",
+   "bytes": 3597,
+   "sha256": "3df077eeccc28b5b211513e01e9051be848eaba157671eee059dc495894935ab"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/慎.json",
+   "bytes": 3344,
+   "sha256": "2a5fcbe2abfc488cf71486fb3f90c1d8fcf75796c87c7bf71e35c43c978385c2"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/成.json",
+   "bytes": 2136,
+   "sha256": "2f809672d37d80b691d5fb9787ef94dd7e4b0be2685c051e776fd1888f44640e"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/截.json",
+   "bytes": 3828,
+   "sha256": "3fabe962abdd5db7605355d984240aead2e45c91fa20a52192a67f29c101e8f6"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/执.json",
+   "bytes": 2340,
+   "sha256": "27e9e2c5a50e6340d49612c8f619d17f03c5c25812b50db98fcd67b1484ac995"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/批.json",
+   "bytes": 2366,
+   "sha256": "e88556e7c3869591ed9b3dc34fa177a5d58f2a21bd21cbfcb2c4d8bc6e4537e1"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/护.json",
+   "bytes": 2116,
+   "sha256": "ba475070d826682444a836e11517e9068cf3f75402e2c60c0e3b5305b3da3e2b"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/报.json",
+   "bytes": 2680,
+   "sha256": "cd76834773d55064dc46f895ec7a431256705b4b00c4d74eac3b775dbd914f40"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/指.json",
+   "bytes": 2809,
+   "sha256": "225bd344dd8ff878011398a09ff7e66d84248dc4f1134e5cfa4a0c8e1816d646"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/按.json",
+   "bytes": 3061,
+   "sha256": "a70fb4e6674a7b40f84c8a8fe5fe8f0c6a7e98f3f211ea8b2073a59eeac56524"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/据.json",
+   "bytes": 3317,
+   "sha256": "555a33984a29c8879bf4bf975a015250baffec69d93be964ef8aa33fa7c6738d"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/授.json",
+   "bytes": 3274,
+   "sha256": "451dbc5429bce1b71c2e647f179c5c493089782f5253b11820b4495c448aec6f"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/接.json",
+   "bytes": 3391,
+   "sha256": "e464b464d8139cf6c9332e3d0f91ed4755ad49f8a64fa902c0499c2847de0991"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/提.json",
+   "bytes": 3303,
+   "sha256": "d9ac302ab06771390ceadf6fcb1621e37215738fe4c80a6800bb81ebe61f9009"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/撤.json",
+   "bytes": 4347,
+   "sha256": "e6960920a67e33da48a5640088b271fd71fb68f5ae193c52c44fd5dc376a66d9"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/操.json",
+   "bytes": 4362,
+   "sha256": "0de49f53ce304b443ae64a209be6bfdaac2e7fdbc1dd57ec386348a7f595614d"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/敏.json",
+   "bytes": 3582,
+   "sha256": "547a86814c51a7cf1876bc3024b5bc0d767beff3f9bba6a715e6a35389ceccff"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/数.json",
+   "bytes": 3716,
+   "sha256": "f54ea133a40fbb6b7575a9f3332721e65e49230058f5cd944dab3dfa0106a430"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/料.json",
+   "bytes": 2500,
+   "sha256": "64bd4e57b5105985bf1fbfdf012e368978ed461f38b30456adce882c75aa6299"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/方.json",
+   "bytes": 1359,
+   "sha256": "d643e7b430d9ecf2a81676aa4fae8b06981a4cd811d3b035f0278a72362e3a6a"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/日.json",
+   "bytes": 1300,
+   "sha256": "5c6bad210149abac8bd645cb12b1394edea5681f224154c27f422134299520fb"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/时.json",
+   "bytes": 2043,
+   "sha256": "c5f769e6b0df9b9ca252c43220cc339b2e8cd88dce12933f2f204f33db4b78b0"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/明.json",
+   "bytes": 2489,
+   "sha256": "15468d4fcd2c430aa5b57e8765ce043f6965d421e24cabdf66d2c899b16c6943"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/是.json",
+   "bytes": 2411,
+   "sha256": "73249157dc9e08c1eb3fb029ca12288b15c597f85eb4a6c72f5bdc6893ded27b"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/有.json",
+   "bytes": 1862,
+   "sha256": "cee2fb732f41de30a7b0c84880d2d47af0a9fda6fda795d99c77a57f2ee4c8e4"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/期.json",
+   "bytes": 3204,
+   "sha256": "806ca46deb664ece4372b7201d1eca656d34c38848537fb8adbae719170e227a"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/权.json",
+   "bytes": 1927,
+   "sha256": "47139fce50c3a5a2fb4e4d8734f6d3455da7d2fc0d9b066a4e7f401ccdcb5655"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/束.json",
+   "bytes": 2277,
+   "sha256": "fb3d416cebd4c933624dacc5b3ef23cd0ecc59ffa65e030053f1fa7078a50f02"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/条.json",
+   "bytes": 2214,
+   "sha256": "2c7f74285fda0de35698d5dc3339aa0704fea4759862cb4ae2b03942803d6686"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/析.json",
+   "bytes": 2144,
+   "sha256": "28888a258dc8bf55bf1479f9d797b20a5f59d2b81fcaa78ffa7d7e84e368006f"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/果.json",
+   "bytes": 2361,
+   "sha256": "9862414e1eab8e4ff3849cf29145d83bad8c74754c0faff35de284875ece9559"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/查.json",
+   "bytes": 2469,
+   "sha256": "46a78aef536bbf93b38e9c1c8a8c3f857a8d4d40006917d6da6e136a52669642"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/核.json",
+   "bytes": 2647,
+   "sha256": "092249ed8be5b09a7d2103f59d3de7aabde6eda62d559f525b00845866ff5612"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/止.json",
+   "bytes": 1041,
+   "sha256": "a44ceb736f7010d23d72e1290f766c8af69a139a451bba1f74dcdd0b5b722278"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/正.json",
+   "bytes": 1317,
+   "sha256": "bd849e7afea904faa4f630cc2f1ca5d05db8cf9023fa7aa73a8d437c53c95a86"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/段.json",
+   "bytes": 3166,
+   "sha256": "359bf07068d4298cb7a8ae04be487557358f46f067e33cf745b74ad59b097c37"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/流.json",
+   "bytes": 2714,
+   "sha256": "48f32ef388553605e80f2528bbfa8d8ef5a06ef0b3df0510056e29bf5b503271"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/清.json",
+   "bytes": 2995,
+   "sha256": "71fb2fe6a794a3bd0871a01d1f9a3087247d43d2e620b3cf5436752eb17137b5"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/然.json",
+   "bytes": 2951,
+   "sha256": "a8ab3f81bba891155a49af3fa4c37fb5e759c8d6ddf28577b461ab008e3e982d"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/独.json",
+   "bytes": 2704,
+   "sha256": "78acb606d723e8c1cddc44f9474dadf1f4e864b04b5e45bda95d2fa5d6673698"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/环.json",
+   "bytes": 2158,
+   "sha256": "ffed20e3832fd39cad790a2bcb3ac2ba35accfa43488f5059a4bd2c3e0499270"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/现.json",
+   "bytes": 2495,
+   "sha256": "488ceab2c1045a151d9caa83b3095e26533bc7df22294d167c2bcdcbec17effa"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/理.json",
+   "bytes": 3075,
+   "sha256": "7787773d34fa42fae14fe1f6dc9a0cdf60d510bd7dbd72570ec9316a14b53f48"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/生.json",
+   "bytes": 1431,
+   "sha256": "dbe556919f5c0a95448c40997dfce35ad56ebf26d874218e7076d8c12374cfd8"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/用.json",
+   "bytes": 1704,
+   "sha256": "a6e1dbddb1d80001248a0f332d0be070fd7d42353771bd90e10fa01872812bf9"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/畅.json",
+   "bytes": 3241,
+   "sha256": "030f06d0aa740854ef64355fd29556c8bd7b2604f7adfcca6f3f70666c5ac017"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/界.json",
+   "bytes": 2583,
+   "sha256": "52ee6d673a4419cb823920d511c28f817544aa48c7bec00bd224b82b4a7fa487"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/留.json",
+   "bytes": 3172,
+   "sha256": "8820b30f9a2b1c63c686b85a00810ec0378f05604e30760be7ba1c01e0bd2671"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/的.json",
+   "bytes": 2574,
+   "sha256": "d9a067e65c8c3770d5559d42bd2bc564b8e133d8fa3dc237d9c4a317adfbb32f"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/知.json",
+   "bytes": 2190,
+   "sha256": "cbc62a072dbcb013232ccd2b5610a7667fdf9919a19adaef8381aab46835baa5"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/确.json",
+   "bytes": 3700,
+   "sha256": "4b9ab359eb3d52f3d92e5ccdb2e39a86b108d653db321a30618884077a323b42"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/示.json",
+   "bytes": 1270,
+   "sha256": "a3fe0df5914370d9251b503ce088e7adde89c60a64b72bdbb3de82300b05c5e5"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/程.json",
+   "bytes": 3146,
+   "sha256": "51b969154d8606562550c446d37ecd003e03f3c6f979856e4966a42e6b016a7b"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/立.json",
+   "bytes": 1219,
+   "sha256": "be3a3135457203801eccfc357d620b742aa025938766395a3944c4f18ebbd295"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/管.json",
+   "bytes": 3526,
+   "sha256": "4c86a7b5ea6b5741772f1835a45ebe61bd578a09e169412a9cf7f6b720569fce"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/索.json",
+   "bytes": 3068,
+   "sha256": "4bed02e8110ed821e2851c77f156965296a0b1f8d10d98d4300847c83e5e51fa"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/线.json",
+   "bytes": 2806,
+   "sha256": "05bcafba61d438effb7a9726f73f9f28d13099a7ee9b16b624996e376d0a31e5"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/结.json",
+   "bytes": 2627,
+   "sha256": "895644130264652793b3d00a10b76e0df486721c8da443fa49c4af44429b2d97"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/续.json",
+   "bytes": 3222,
+   "sha256": "ffa6e83b98fb95f7fb0023cab79b8f94bffe5d4ddf4d6167690e019ad6bab0e3"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/维.json",
+   "bytes": 3232,
+   "sha256": "2d97cc2c690849d12992d47d098889558bfdfdff98e842b9206c81686444f045"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/置.json",
+   "bytes": 3638,
+   "sha256": "e5dd3ea682a1b1c47a5f9c8c199b0eabe773d5f0d0b5279681e799e423df8db4"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/能.json",
+   "bytes": 3289,
+   "sha256": "d0344bfcb6ba9278ffa795e084ce4a5249c9b8953c3affa731079e3cd2aacce4"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/脱.json",
+   "bytes": 3141,
+   "sha256": "d6418052ba874eec7cfa9f5b47c7547d9399c39f1afc9ea9833526c34bdecb18"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/范.json",
+   "bytes": 2378,
+   "sha256": "f8d367676b3cf9f227e1c8d3657c3cefba69d65b8566594dd699470187216b71"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/行.json",
+   "bytes": 1673,
+   "sha256": "85961bf6902e4e34fa1ddb5c55033904b34fb6439f93ee5efdafbe0def014422"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/表.json",
+   "bytes": 2404,
+   "sha256": "f462b53e7549c74927c4f3a802882609d7576fae6d4f9caa3a586ee18c169c0e"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/要.json",
+   "bytes": 3132,
+   "sha256": "29596cde9e081fafc88b28b84c25d5b0751a272a3db9e8d665c4f6b1015c4e7f"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/规.json",
+   "bytes": 2768,
+   "sha256": "74b02a17246fbca517820efe81fb3f79598601fc29ad8216cca72045b834e166"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/计.json",
+   "bytes": 1379,
+   "sha256": "55783aaa2a2e388e0e5476ec8edec429ff3026f7242cf925c45a68157f0dd50a"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/认.json",
+   "bytes": 1371,
+   "sha256": "f65b039435d480571159c393baee6e5a879cc7906b1d651a6c6954f22d943af7"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/记.json",
+   "bytes": 1871,
+   "sha256": "9cd802d6220670eb4d59a384417a67b2da2ab91f2e13ffe00f57d610043b516d"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/证.json",
+   "bytes": 2026,
+   "sha256": "2002e5d7d0f6905da6181ed92da468435a133161936a503966bf4b1ce294d342"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/评.json",
+   "bytes": 2028,
+   "sha256": "47c1091f8af7a6a5bcfb97381075117d92c2d68558652e9064fae463d08c42ec"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/识.json",
+   "bytes": 1999,
+   "sha256": "7f1226cf490e1b9d254317ee0dd82f5a970ef12064fb6edc59cb6f9d8b33dbe1"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/询.json",
+   "bytes": 2838,
+   "sha256": "712c6fd0cf4dbd93f3b5e966e83b57f52c7cdb0fa533c52dd38b46f9c920bd5b"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/说.json",
+   "bytes": 2755,
+   "sha256": "56144a5cda3da7385c3f7e640985bb69bfa8eda5b22876d08bb05126ff116d2d"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/谁.json",
+   "bytes": 2900,
+   "sha256": "e2f893a3be9cb9d77ccb33115dbe7588453ea51b2fbc9ef81a5bcec9b2627058"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/象.json",
+   "bytes": 3329,
+   "sha256": "88a690170ebe667dda58f7cc10493055cb8701da41ef8dba2b57eff56918fccc"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/责.json",
+   "bytes": 2434,
+   "sha256": "a58f7b7651949655fa40af5869319aab66c9ea7fe67b1111fedb63258441c8bf"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/资.json",
+   "bytes": 2836,
+   "sha256": "69e79784c92b624eb6bd3afc90ffebb29ded78ea2f040dd151eee8b34f3f71f9"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/赖.json",
+   "bytes": 3912,
+   "sha256": "7ef4882c740a09e7a409f31dc98e21bd946e12b1518c287b8861f924a74205a9"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/身.json",
+   "bytes": 2099,
+   "sha256": "a7ca66f13f6d4885442641f1eb3bd4b07c603f7dbb238791f62eb842cfe18baf"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/辅.json",
+   "bytes": 3560,
+   "sha256": "4c92141749156ea9bf7f9dcb571a78b7869cc7b4d625e62224730441f0d9cb14"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/输.json",
+   "bytes": 3858,
+   "sha256": "59f4f0bedc1e23cf027abf17a5f39b968705f6f0edd658cdabb50adfcf295a68"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/边.json",
+   "bytes": 2080,
+   "sha256": "438159da28398664d643d5d2d980aa8445544174558dc1c59dd8a920df3a657a"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/达.json",
+   "bytes": 2005,
+   "sha256": "f0b31e02d900f492e5ab1ee36692853d9a9b49bf1a1d493a6ca66151163a46ae"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/过.json",
+   "bytes": 2021,
+   "sha256": "b9e2c31965165d4c2a39de98e5730ed7f386da69b72c1073214c36c26905e8d9"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/连.json",
+   "bytes": 2408,
+   "sha256": "25f33ce07eded310dd8b47870332003eb6df4f352b6bd1971698d20f5f590d17"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/通.json",
+   "bytes": 3283,
+   "sha256": "f5424e17242afc4b85f3f28210e16b8ed4453e88dd09c3fd782d1b1dcd99a7a0"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/部.json",
+   "bytes": 2829,
+   "sha256": "26d0048f385de0c7691bd0f7c6b7fecc9033e30512a6d902e632b0a6cd9c4258"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/配.json",
+   "bytes": 3299,
+   "sha256": "083721c633a31e106b9cd0fc3852aff987cbfcb749fe628e53818da0e3ef7ab3"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/量.json",
+   "bytes": 3408,
+   "sha256": "b33905c102d81ae70622efedcd771c5063131b238b806ffeeb0619f467e262ea"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/销.json",
+   "bytes": 3398,
+   "sha256": "b3dc7d1d72ba579c52e947e2a4a5984b9e0122107b5fb41b852ca62faed0a415"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/间.json",
+   "bytes": 2102,
+   "sha256": "0f53cb30db3bb6104e432ae87831d7c0fe24ec7324fb0affefc70eb2759bb615"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/限.json",
+   "bytes": 2729,
+   "sha256": "2569fd34ecc3e86f5904b4f1ff15d911743a6ab0e1e0df5cb0a746355bd20d76"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/除.json",
+   "bytes": 2751,
+   "sha256": "f88f79319aa80ba4d7a7db19fadbf4f899282f50995dcaaa0f8b6670fc5d8f37"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/顺.json",
+   "bytes": 2693,
+   "sha256": "441d86ce4872794a65152354c86a6d5e1ef422a91711de7f2710cffa4ba6fe68"
+  },
+  {
+   "file": "skill/training-video-producer/assets/handwriting/验.json",
+   "bytes": 3017,
+   "sha256": "7f008c630585ebf74ed5f2b445177a2aa02c46d0276aaff970f956a8d142b801"
+  },
+  {
+   "file": "skill/training-video-producer/references/course-schema.md",
+   "bytes": 4475,
+   "sha256": "8efaf3f80d59857952ae7d93f3c133c405015171cf03709047d4449b4aafbc81"
+  },
+  {
+   "file": "skill/training-video-producer/references/recovery.md",
+   "bytes": 3028,
+   "sha256": "c037458d60c326e3d510eab2af1bc4c9f243b30f7a22c44a455bfeb762e65d1d"
+  },
+  {
+   "file": "skill/training-video-producer/references/runtime.md",
+   "bytes": 3293,
+   "sha256": "bc9a70095979cdc6ea2163be82ef2bd4f2ef1ea460fafb4c8600d9e55b18c3c9"
+  },
+  {
+   "file": "skill/training-video-producer/references/teaching.md",
+   "bytes": 2736,
+   "sha256": "5fdb89651e3b80a6d1e5a134eba44305007c1fcd0300ec51c51b98bdbe33cc77"
+  },
+  {
+   "file": "skill/training-video-producer/scripts/course.py",
+   "bytes": 43601,
+   "sha256": "b6424e0f907330f3f5a67b041322e39ea4d53e885ef659b97f00e9e9d8231f81"
+  },
+  {
+   "file": "skill/training-video-producer/scripts/export_slides.ps1",
+   "bytes": 1506,
+   "sha256": "3b08d6b887e23c4473e678782c2c67a5d7e9a67eb5989e3fe99754dd18bd4c37"
+  },
+  {
+   "file": "skill/training-video-producer/scripts/inspect_package.py",
+   "bytes": 1034,
+   "sha256": "83f15205ce2f94e3663a54e20af2060f313c923d2ef38681c71446140abdeb5e"
+  },
+  {
+   "file": "skill/training-video-producer/scripts/make_profile.py",
+   "bytes": 4089,
+   "sha256": "baad3e6743c20ce21085bb62da0766d8fe6bcaa3b7478e3256336338e11c1900"
+  },
+  {
+   "file": "skill/training-video-producer/scripts/pen.py",
+   "bytes": 6091,
+   "sha256": "8af4a24ff82fa7a9853b9d7b6e0b281bfe694043949d59102a0219798d14845d"
+  },
+  {
+   "file": "skill/training-video-producer/scripts/receipt_guard.py",
+   "bytes": 7146,
+   "sha256": "a3eb15dba7ec8fcc049982e9dbf3981c2df859542b48252712379da21b8e0765"
+  },
+  {
+   "file": "skill/training-video-producer/SKILL.md",
+   "bytes": 5541,
+   "sha256": "1d325d0672d24fd8e4265b9b65156d0d2fe3da4e6a152291726c5b902b1c1360"
+  },
+  {
+   "file": "skill/training-voice-producer/agents/openai.yaml",
+   "bytes": 346,
+   "sha256": "ce9ad1394f93da31efabe4e0652a6a7c903d3b1cb131e4b1f04adca067e72d9d"
+  },
+  {
+   "file": "skill/training-voice-producer/scripts/receipt_guard.py",
+   "bytes": 7146,
+   "sha256": "a3eb15dba7ec8fcc049982e9dbf3981c2df859542b48252712379da21b8e0765"
+  },
+  {
+   "file": "skill/training-voice-producer/SKILL.md",
+   "bytes": 5529,
+   "sha256": "f1a19b408df3fd1af3dcb45a62a145d3f767bfcf463d08371bd7f40362fecbc4"
+  }
+ ]
+}

@@ -1,0 +1,510 @@
+[
+  {
+    "id": "ZK-01",
+    "title": "建立独立工作区与环境诊断",
+    "milestone": "M0",
+    "dependencies": [],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V00"
+    ],
+    "path": "tasks/ZK-01.md"
+  },
+  {
+    "id": "ZK-02",
+    "title": "定义课程模型、版本与输入校验",
+    "milestone": "M0",
+    "dependencies": [
+      "ZK-01"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V01"
+    ],
+    "path": "tasks/ZK-02.md"
+  },
+  {
+    "id": "ZK-03",
+    "title": "本机项目库、原子保存与版本恢复",
+    "milestone": "M0",
+    "dependencies": [
+      "ZK-02"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V02"
+    ],
+    "path": "tasks/ZK-03.md"
+  },
+  {
+    "id": "ZK-04",
+    "title": "Tauri 命令、资源访问与任务事件",
+    "milestone": "M0",
+    "dependencies": [
+      "ZK-02",
+      "ZK-03"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 极高",
+    "qa": [
+      "V03"
+    ],
+    "path": "tasks/ZK-04.md"
+  },
+  {
+    "id": "ZK-05",
+    "title": "建立视觉系统与五站窗口框架",
+    "milestone": "M1",
+    "dependencies": [
+      "ZK-04"
+    ],
+    "primary": "Claude Opus · 高",
+    "backup": "GPT-6（Codex）· 高",
+    "qa": [
+      "V04"
+    ],
+    "path": "tasks/ZK-05.md"
+  },
+  {
+    "id": "ZK-06",
+    "title": "导入、讲师与模型设置交互",
+    "milestone": "M1",
+    "dependencies": [
+      "ZK-05"
+    ],
+    "primary": "Claude Opus · 高",
+    "backup": "GPT-6（Codex）· 高",
+    "qa": [
+      "V04",
+      "V08"
+    ],
+    "path": "tasks/ZK-06.md"
+  },
+  {
+    "id": "ZK-07",
+    "title": "讲稿、样片与同步编辑工作台",
+    "milestone": "M1",
+    "dependencies": [
+      "ZK-05",
+      "ZK-06"
+    ],
+    "primary": "Claude Opus · 高",
+    "backup": "GPT-6（Codex）· 高",
+    "qa": [
+      "V04",
+      "V05"
+    ],
+    "path": "tasks/ZK-07.md"
+  },
+  {
+    "id": "ZK-08",
+    "title": "制作、复核、交付与首轮交互验收",
+    "milestone": "M1",
+    "dependencies": [
+      "ZK-06",
+      "ZK-07"
+    ],
+    "primary": "Claude Opus · 高",
+    "backup": "GPT-6（Codex）· 高",
+    "qa": [
+      "V04",
+      "V05",
+      "V12"
+    ],
+    "path": "tasks/ZK-08.md"
+  },
+  {
+    "id": "ZK-09",
+    "title": "受管进程、诊断与引擎清单",
+    "milestone": "M2",
+    "dependencies": [
+      "ZK-03",
+      "ZK-04"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 极高",
+    "qa": [
+      "V03",
+      "V06"
+    ],
+    "path": "tasks/ZK-09.md"
+  },
+  {
+    "id": "ZK-10",
+    "title": "PPTX 原件快照、页图与 Office 隔离",
+    "milestone": "M2",
+    "dependencies": [
+      "ZK-06",
+      "ZK-09"
+    ],
+    "primary": "GPT-6（Codex）· 高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V06",
+      "V07"
+    ],
+    "path": "tasks/ZK-10.md"
+  },
+  {
+    "id": "ZK-11",
+    "title": "讲师导入、授权与试音",
+    "milestone": "M2",
+    "dependencies": [
+      "ZK-06",
+      "ZK-09"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 极高",
+    "qa": [
+      "V08"
+    ],
+    "path": "tasks/ZK-11.md"
+  },
+  {
+    "id": "ZK-12",
+    "title": "本地讲稿与内容复核闭环",
+    "milestone": "M2",
+    "dependencies": [
+      "ZK-07",
+      "ZK-10"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V01",
+      "V05",
+      "V09"
+    ],
+    "path": "tasks/ZK-12.md"
+  },
+  {
+    "id": "ZK-13",
+    "title": "分段配音、语音对齐与疑点处理",
+    "milestone": "M2",
+    "dependencies": [
+      "ZK-09",
+      "ZK-11",
+      "ZK-12"
+    ],
+    "primary": "GPT-6（Codex）· 高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V08",
+      "V09",
+      "V10"
+    ],
+    "path": "tasks/ZK-13.md"
+  },
+  {
+    "id": "ZK-14",
+    "title": "本地代表片与原生播放验收",
+    "milestone": "M2",
+    "dependencies": [
+      "ZK-07",
+      "ZK-08",
+      "ZK-13"
+    ],
+    "primary": "GPT-6（Codex）· 高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V05",
+      "V09",
+      "V10",
+      "V11"
+    ],
+    "path": "tasks/ZK-14.md"
+  },
+  {
+    "id": "ZK-15",
+    "title": "本机凭据、发送范围和预算",
+    "milestone": "M3",
+    "dependencies": [
+      "ZK-04",
+      "ZK-06"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 极高",
+    "qa": [
+      "V13"
+    ],
+    "path": "tasks/ZK-15.md"
+  },
+  {
+    "id": "ZK-16",
+    "title": "DeepSeek、千问和自定义接口适配",
+    "milestone": "M3",
+    "dependencies": [
+      "ZK-09",
+      "ZK-15"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V13",
+      "V14"
+    ],
+    "path": "tasks/ZK-16.md"
+  },
+  {
+    "id": "ZK-17",
+    "title": "AI 课程规划、核心要点和出处",
+    "milestone": "M3",
+    "dependencies": [
+      "ZK-12",
+      "ZK-16"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V01",
+      "V14"
+    ],
+    "path": "tasks/ZK-17.md"
+  },
+  {
+    "id": "ZK-18",
+    "title": "逐页起草、差异采纳与二次审稿",
+    "milestone": "M3",
+    "dependencies": [
+      "ZK-07",
+      "ZK-17"
+    ],
+    "primary": "Claude Opus · 高",
+    "backup": "GPT-6（Codex）· 高",
+    "qa": [
+      "V05",
+      "V14",
+      "V15"
+    ],
+    "path": "tasks/ZK-18.md"
+  },
+  {
+    "id": "ZK-19",
+    "title": "图片理解与可校正的标注建议",
+    "milestone": "M3",
+    "dependencies": [
+      "ZK-10",
+      "ZK-17",
+      "ZK-18"
+    ],
+    "primary": "Claude Opus · 高",
+    "backup": "GPT-6（Codex）· 高",
+    "qa": [
+      "V07",
+      "V13",
+      "V15"
+    ],
+    "path": "tasks/ZK-19.md"
+  },
+  {
+    "id": "ZK-20",
+    "title": "圈画、逐笔板书和互动题编排",
+    "milestone": "M4",
+    "dependencies": [
+      "ZK-14",
+      "ZK-19"
+    ],
+    "primary": "GPT-6（Codex）· 高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V10",
+      "V11",
+      "V15"
+    ],
+    "path": "tasks/ZK-20.md"
+  },
+  {
+    "id": "ZK-21",
+    "title": "全课队列、暂停恢复与增量生产",
+    "milestone": "M4",
+    "dependencies": [
+      "ZK-09",
+      "ZK-13",
+      "ZK-14",
+      "ZK-20"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V02",
+      "V03",
+      "V10",
+      "V16"
+    ],
+    "path": "tasks/ZK-21.md"
+  },
+  {
+    "id": "ZK-22",
+    "title": "合成全课、字幕、章节与机器检查",
+    "milestone": "M4",
+    "dependencies": [
+      "ZK-20",
+      "ZK-21"
+    ],
+    "primary": "GPT-6（Codex）· 高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V11",
+      "V12"
+    ],
+    "path": "tasks/ZK-22.md"
+  },
+  {
+    "id": "ZK-23",
+    "title": "对照复核、主审记录与安全导出",
+    "milestone": "M4",
+    "dependencies": [
+      "ZK-08",
+      "ZK-22"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 极高",
+    "qa": [
+      "V12",
+      "V17"
+    ],
+    "path": "tasks/ZK-23.md"
+  },
+  {
+    "id": "ZK-24",
+    "title": "独立配音工作流",
+    "milestone": "M4",
+    "dependencies": [
+      "ZK-11",
+      "ZK-13",
+      "ZK-21"
+    ],
+    "primary": "GPT-6（Codex）· 高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V08",
+      "V09",
+      "V18"
+    ],
+    "path": "tasks/ZK-24.md"
+  },
+  {
+    "id": "ZK-25",
+    "title": "旧课迁移、最近项目和局部修订",
+    "milestone": "M4",
+    "dependencies": [
+      "ZK-03",
+      "ZK-21",
+      "ZK-23",
+      "ZK-24"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V02",
+      "V10",
+      "V19"
+    ],
+    "path": "tasks/ZK-25.md"
+  },
+  {
+    "id": "ZK-26",
+    "title": "集成、隐私与故障回归",
+    "milestone": "M5",
+    "dependencies": [
+      "ZK-15",
+      "ZK-16",
+      "ZK-23",
+      "ZK-24",
+      "ZK-25"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 极高",
+    "qa": [
+      "V00",
+      "V03",
+      "V13",
+      "V16",
+      "V17",
+      "V19"
+    ],
+    "path": "tasks/ZK-26.md"
+  },
+  {
+    "id": "ZK-27",
+    "title": "真实模型最小验收与成本核对",
+    "milestone": "M5",
+    "dependencies": [
+      "ZK-16",
+      "ZK-18",
+      "ZK-19",
+      "ZK-26"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 极高",
+    "qa": [
+      "V14",
+      "V20"
+    ],
+    "path": "tasks/ZK-27.md"
+  },
+  {
+    "id": "ZK-28",
+    "title": "Windows 分包安装、离线运行与回滚",
+    "milestone": "M5",
+    "dependencies": [
+      "ZK-09",
+      "ZK-23",
+      "ZK-24",
+      "ZK-26"
+    ],
+    "primary": "GPT-6（Codex）· 高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V17",
+      "V18",
+      "V21"
+    ],
+    "path": "tasks/ZK-28.md"
+  },
+  {
+    "id": "ZK-29",
+    "title": "原生 UI、长课与新手走查",
+    "milestone": "M5",
+    "dependencies": [
+      "ZK-08",
+      "ZK-25",
+      "ZK-26",
+      "ZK-28"
+    ],
+    "primary": "Claude Opus · 高",
+    "backup": "GPT-6（Codex）· 高",
+    "qa": [
+      "V04",
+      "V05",
+      "V16",
+      "V19",
+      "V21",
+      "V22"
+    ],
+    "path": "tasks/ZK-29.md"
+  },
+  {
+    "id": "ZK-30",
+    "title": "形成可审阅候选并停止",
+    "milestone": "M5",
+    "dependencies": [
+      "ZK-26",
+      "ZK-27",
+      "ZK-28",
+      "ZK-29"
+    ],
+    "primary": "GPT-6（Codex）· 极高",
+    "backup": "Claude Opus · 高",
+    "qa": [
+      "V20",
+      "V21",
+      "V22",
+      "V23"
+    ],
+    "path": "tasks/ZK-30.md"
+  }
+]

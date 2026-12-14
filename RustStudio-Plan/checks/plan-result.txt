@@ -1,0 +1,6 @@
+30 task definitions, dependency order, model pairs, 24 QA IDs PASS
+410 internal links PASS
+JSON Schema, source mapping, 6 rejected examples PASS
+Embedded 200-file skill archive, schema, receipt guard and SHA-256 PASS
+Evidence exit codes PASS
+exit 0

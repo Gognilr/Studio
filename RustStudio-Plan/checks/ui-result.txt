@@ -1,0 +1,10 @@
+5 stages: setup / cloud preview / edit / playback simulation / pause / retry / review / simulated export PASS
+PASS 1920 1080
+PASS 1440 900
+PASS 1366 768
+PASS 1280 720
+PASS 1024 640
+PASS 820 650
+PASS 390 844
+Runtime errors: 0. HTTP(S) requests: 0. Chromium 147.0.7727.15
+exit 0

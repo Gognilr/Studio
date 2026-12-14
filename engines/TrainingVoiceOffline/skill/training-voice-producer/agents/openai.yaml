@@ -1,0 +1,6 @@
+interface:
+  display_name: "本人声音培训配音"
+  short_description: "用配套离线声音引擎导入本人录音、试音，生成培训WAV和MP3音频"
+  default_prompt: "使用 $training-voice-producer，按离线包说明导入我的录音，建立个人声音配置并生成培训配音。"
+policy:
+  allow_implicit_invocation: true

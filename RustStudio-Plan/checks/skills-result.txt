@@ -1,0 +1,79 @@
+Installed skills checks
+quick_validate
+Skill is valid!
+exit 0
+quick_validate
+Skill is valid!
+exit 0
+inspect_package
+PACKAGE_INSPECTION_PASSED 202
+exit 0
+preflight
+{"preflight": "PASSED", "checks": {"python": true, "ffmpeg": true, "ffprobe": true, "font": true, "bold_font": true, "gpt_sovits_root": true, "asr_root": true, "nltk_data": true, "reference_neutral": true, "reference_conversational": true, "reference_explanation": true, "reference_emphasis": true, "reference_question": true, "reference_terms": true, "reference_terms_english": true, "reference_industrial": true, "reference_numbers": true, "reference_warning": true, "reference_closing": true, "reference_legacy": true, "model_t2s": true, "model_vits": true, "model_bert": true, "model_hubert": true, "speaker_identity": true, "voice_consent": true, "ffmpeg_libass": true}}
+exit 0
+unit
+test_bad_anchor (__main__.Flow.test_bad_anchor) ... ok
+test_changed_text (__main__.Flow.test_changed_text) ... ok
+test_legacy (__main__.Flow.test_legacy) ... LEGACY_UNBOUND_CONTENT_REVIEW
+ok
+test_quiz_mismatch (__main__.Flow.test_quiz_mismatch) ... ok
+test_receipts (__main__.Flow.test_receipts) ... ok
+test_render_binding (__main__.Flow.test_render_binding) ... ok
+test_revocation (__main__.Flow.test_revocation) ... ok
+test_source_or_answer (__main__.Flow.test_source_or_answer) ... ok
+test_unknown_ids (__main__.Flow.test_unknown_ids) ... ok
+test_unsafe_profile (__main__.Flow.test_unsafe_profile) ... ok
+test_valid (__main__.Flow.test_valid) ... ok
+test_windows_ids (__main__.Flow.test_windows_ids) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 0.551s
+
+OK
+exit 0
+Office mock failure=False PASS
+Office mock failure=True PASS
+read-only receipts
+Read-only speech and director receipts 5 PASS
+Read-only speech and director receipts 155 PASS
+exit 0
+flow with FFmpeg
+voice_consent exit 1 OK
+status exit 1 OK
+speaker_id exit 1 OK
+Approved exit 0 OK
+COURSE_INITIALIZED 1 C:\Users\Administrator\AppData\Local\Temp\课程 flow rbyf4610\video
+Video plan exit 0 OK
+Bad ID exit 1 OK
+Bad ID exit 1 OK
+Bad ID exit 1 OK
+Edited TTS without review exit 1 OK
+Renew review exit 0 OK
+Audio old consistent exit 0 OK
+Video changed only s2 with stale audio exit 1 OK
+Audio workspace differs exit 1 OK
+Audio s2 stale exit 1 OK
+Video changed only s2 with stale alignment exit 1 OK
+Audio s2 stale alignment exit 1 OK
+Audio local recovery exit 0 OK
+Video same s1 s3 and renewed s2: verified
+Audio consent withdrawn exit 1 OK
+Video blocked consent Speaker changed or consent missing. Check original speaker.json
+Audio ref changed exit 1 OK
+Global terms stale exit 1 OK
+Model changed bert exit 1 OK
+Model changed hubert exit 1 OK
+Model t2s changed exit 1 OK
+Synthetic old deliver baseline exit 0 OK
+Missing chapter in QC exit 1 OK
+Changed SRT after QC exit 1 OK
+Mismatch old director against new WAV True
+New audio after qualifying previous render exit 1 OK
+Video old profile deliver after consent revoked exit 1 OK
+Video revoked current profile exit 1 OK
+Actual FFmpeg render['--ids', 's2'] exit 0 OK
+Actual FFmpeg render[] exit 0 OK
+Actual FFmpeg qc[] exit 0 OK
+Cannot reuse synthetic primary review for new video exit 1 OK
+MEDIA SMOKE PASS 13.32
+exit 0

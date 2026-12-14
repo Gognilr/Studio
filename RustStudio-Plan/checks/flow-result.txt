@@ -1,0 +1,39 @@
+voice_consent exit 1 OK
+status exit 1 OK
+speaker_id exit 1 OK
+Approved exit 0 OK
+COURSE_INITIALIZED 1 C:\Users\Administrator\AppData\Local\Temp\课程 flow ujw3w_g1\video
+Video plan exit 0 OK
+Bad ID exit 1 OK
+Bad ID exit 1 OK
+Bad ID exit 1 OK
+Edited TTS without review exit 1 OK
+Renew review exit 0 OK
+Audio old consistent exit 0 OK
+Video changed only s2 with stale audio exit 1 OK
+Audio workspace differs exit 1 OK
+Audio s2 stale exit 1 OK
+Video changed only s2 with stale alignment exit 1 OK
+Audio s2 stale alignment exit 1 OK
+Audio local recovery exit 0 OK
+Video same s1 s3 and renewed s2: verified
+Audio consent withdrawn exit 1 OK
+Video blocked consent Speaker changed or consent missing. Check original speaker.json
+Audio ref changed exit 1 OK
+Global terms stale exit 1 OK
+Model changed bert exit 1 OK
+Model changed hubert exit 1 OK
+Model t2s changed exit 1 OK
+Synthetic old deliver baseline exit 0 OK
+Missing chapter in QC exit 1 OK
+Changed SRT after QC exit 1 OK
+Mismatch old director against new WAV True
+New audio after qualifying previous render exit 1 OK
+Video old profile deliver after consent revoked exit 1 OK
+Video revoked current profile exit 1 OK
+Actual FFmpeg render['--ids', 's2'] exit 0 OK
+Actual FFmpeg render[] exit 0 OK
+Actual FFmpeg qc[] exit 0 OK
+Cannot reuse synthetic primary review for new video exit 1 OK
+MEDIA SMOKE PASS 13.32
+exit 0

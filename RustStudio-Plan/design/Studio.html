@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>智课工坊 · 交互设计样稿</title>
+<style>
+:root{color-scheme:dark;--bg:#10121b;--panel:#181b27;--line:#303443;--txt:#f3f4fc;--sub:#adb3c8;--accent:#afbaff;--mint:#72dcc1;--warn:#ffcd8c;--cut:#232737;font:14px/1.55 "Segoe UI Variable","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:var(--txt);background:var(--bg);font-variant-numeric:tabular-nums}
+*{box-sizing:border-box}body,h1,h2,h3,p{margin:0}body{min-width:320px}button,textarea,input,select{font:inherit;color:inherit}button{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:0;background:none;cursor:pointer;min-height:36px;padding:0 11px;border-radius:8px;transition:background .16s;color:var(--sub);white-space:nowrap}button:hover:not(:disabled){background:#ffffff0d;color:var(--txt)}button:disabled{cursor:default;opacity:.51}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:3px solid #98e4ff;outline-offset:3px}button svg,svg.ico{width:18px;height:18px;flex:none}svg{display:block}
+.primary{background:var(--accent);color:#181d3d;font-weight:650;padding:0 23px;min-height:44px;gap:13px;border-radius:10px;font-size:15px}.primary:hover:not(:disabled){background:#c2cbff;color:#101433}.btn{border:1px solid #3b4056;min-height:38px;color:#e2e6f7}.link{color:var(--accent)}.round{padding:0;width:36px;flex:none}.pill{font-size:12px;padding:3px 9px;border-radius:6px;color:var(--sub);border:1px solid #373b4d;white-space:nowrap}.accent{color:var(--accent)}.ok{color:var(--mint)}.warn{color:var(--warn)}small,.muted{color:var(--sub);font-size:13px;font-weight:400}.flex,.between,.group,nav,header,footer,.brand,.items{display:flex;align-items:center;gap:10px}.between{justify-content:space-between}.group{gap:5px}.items{flex-wrap:wrap}h1{font-size:30px;letter-spacing:-.6px;line-height:1.34;font-weight:650}h2{font-size:19px;font-weight:600}h3{font-weight:600;font-size:16px}b,strong{font-weight:600}.fill{flex:1;min-width:0}.dot{height:6px;width:6px;border-radius:50%;background:currentColor;display:inline-block}.line{height:1px;background:var(--line);margin:20px 0}.ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#app{height:100dvh;display:grid;grid-template-rows:72px minmax(0,1fr) 78px}
+header,footer{background:#151823;padding:0 26px;justify-content:space-between;position:relative;z-index:2}header{border-bottom:1px solid var(--line);display:grid;grid-template-columns:1fr auto 1fr}footer{border-top:1px solid var(--line);gap:22px}footer .act{display:flex;gap:16px;align-items:center}footer .detail{color:var(--sub);font-size:13px}footer .flex svg{color:var(--mint)}.brand{font-size:18px;font-weight:680;color:var(--txt);padding:0;letter-spacing:1px;width:max-content}.brand svg{width:34px;height:34px}.util{justify-content:flex-end;gap:14px}.util .pill{padding:0 10px;min-height:28px}.steps{gap:clamp(6px,1vw,18px)}.steps button{padding:0 3px;font-size:14px;gap:8px;min-height:40px}.steps button[aria-current]{color:var(--txt);font-weight:650}.number{width:23px;height:23px;display:grid;place-items:center;border-radius:50%;font:600 12px "Segoe UI",sans-serif;border:1px solid #626982}.number svg{width:14px;height:14px}.steps [aria-current] .number{color:#11172e;background:var(--accent);border:0;box-shadow:0 0 0 4px #a6b0ff17}.steps .done .number{background:#273b3b;color:var(--mint);border-color:#33514f}.wire{height:1px;width:clamp(12px,2vw,38px);background:#43485f}.done+.wire{background:#436160}
+main{min-height:0;overflow:auto;scrollbar-width:thin;scrollbar-color:#434862 transparent}.desk{display:grid;grid-template-columns:clamp(180px,15.2vw,250px) minmax(0,1fr) clamp(315px,25.4vw,436px);height:100%;min-height:540px}.rail,.script{background:var(--panel);padding:20px;overflow:auto;scrollbar-width:thin;scrollbar-color:#42475d transparent}.rail{border-right:1px solid var(--line);padding:20px 17px}.rail h3{margin-left:6px}.rail .thumbs{display:grid;gap:13px;margin-top:18px}.thumb{width:100%;display:flex;padding:4px;align-items:flex-start;gap:8px;flex-direction:column;white-space:normal;text-align:left}.thumb span{font-size:12px}.thumb .meta{padding-left:2px;gap:9px}.thumb.sel{color:var(--accent)}.thumb.sel .slide{outline:2px solid var(--accent);outline-offset:2px}.slide{width:100%;aspect-ratio:16/9;position:relative;overflow:hidden;border-radius:6px;background:#e9edf8;container-type:inline-size;flex:none}.slide canvas,canvas.ring{display:block;width:100%;height:100%}.caption{position:absolute;bottom:4.6%;left:50%;transform:translateX(-50%);background:#10162cde;padding:.6cqw 1.6cqw;color:white;font-size:2.35cqw;max-width:92%;white-space:nowrap;border-radius:.6cqw}.stage{padding:20px clamp(20px,2.5vw,55px) 24px;min-width:0;display:flex;flex-direction:column;overflow:auto;gap:14px}.stage .context{align-items:center;min-height:38px}.stage h2{font-size:18px}.context button{min-height:32px;font-size:13px}.screen{display:flex;flex:1;align-items:center;justify-content:center;container-type:size;min-height:min(33vw,268px)}.screen .slide{width:min(100%,177.7778cqh);border-radius:12px;box-shadow:0 18px 54px #0004}.transport{display:flex;align-items:center;justify-content:space-between;gap:10px}.time{color:var(--sub);font-weight:500;font-size:14px;min-width:85px}.time strong{color:white}.play{background:var(--txt);color:#151a2d;width:42px;height:42px;border-radius:50%;padding:0}.play:hover:not(:disabled){color:#11172e;background:#ccd4ff}.play svg{width:21px;height:21px}.transport .group{gap:9px}.wave{position:relative;margin:8px 0 5px;cursor:pointer}.wave canvas{display:block;width:100%;height:64px}.ticks{display:flex;justify-content:space-between;color:#a8afc6;font-size:11px;margin-bottom:4px}.wavebox{padding:16px 18px;border-radius:13px;background:#1b1f2d;border:1px solid #292e40}.wavebox .flex{gap:9px}.wavebox .flex>svg{color:var(--accent)}.wavebox .between{gap:6px;height:26px}.wavebox button{font-size:13px;padding:0 6px}.wavebox .label{font-size:13px;color:var(--sub)}
+.script{display:flex;flex-direction:column;gap:18px;border-left:1px solid var(--line);padding:24px 22px 18px}.tabs{display:flex;gap:22px;border-bottom:1px solid var(--line)}.tabs button{padding:0 0 13px;border-radius:0;font-size:15px}.tabs .current{color:var(--txt);font-weight:600;border-bottom:2px solid var(--accent)}.cues{flex:1;overflow:auto;min-height:148px;scrollbar-width:thin;scrollbar-color:#42475d transparent;padding:4px}.cue{display:block;width:100%;white-space:normal;text-align:left;font-size:16px;line-height:1.9;padding:12px 15px 14px;position:relative;border-radius:2px 10px 10px 2px;margin-bottom:8px}.cue .between{font-size:12px;line-height:20px;margin-bottom:4px;gap:6px}.cue svg{width:15px;height:15px}.cue.sel{color:#f6f7ff;background:#282d49;box-shadow:inset 3px 0 var(--accent)}.cue.sel .between{color:#bfcbff}.voice{border-top:1px solid var(--line);padding-top:16px;gap:12px}.avatar{background:#373552;color:#c9c1ff;border-radius:50%;display:grid;place-items:center;width:39px;height:39px;flex:none}.avatar .ico{height:21px;width:21px}.wide{width:100%}.textblock{font-size:16px;line-height:2;white-space:pre-wrap;color:#e0e3f5}.toolrow{margin-top:2px;flex-wrap:wrap}.toolrow button{font-size:13px}
+.hero{max-width:1120px;width:90%;margin:auto;padding:clamp(26px,5vh,68px) 0}.intro{position:relative;isolation:isolate;overflow:hidden;padding:clamp(32px,4vw,68px);border-radius:22px;background:#181e38;min-height:334px;display:flex;align-items:center}.intro canvas{position:absolute;inset:0;z-index:-1}.intro h1{font-size:clamp(30px,3vw,44px);margin:15px 0 10px;letter-spacing:-1px}.intro p{font-size:16px;color:#c6cde7}.intro .items{margin-top:36px;gap:16px}.intro .primary{min-height:48px}.recent{margin-top:34px}.recent .row{width:100%;padding:18px 4px;gap:20px;border-bottom:1px solid var(--line);text-align:left;justify-content:start;border-radius:0}.recent .slide{width:114px}.row b{display:block;color:var(--txt);margin-bottom:6px;font-size:16px}
+.flow{max-width:1020px;width:91%;margin:auto;padding:clamp(24px,5vh,72px) 0}.flowhead{margin-bottom:28px}.flowhead p{margin-top:10px;color:var(--sub);font-size:15px}.setup,.progressBox{display:grid;grid-template-columns:1.08fr 1fr;gap:6%;align-items:start}.setup .slide,.progressBox .slide{border-radius:12px}.field{display:block;color:var(--sub);margin:0 0 17px}.field input,.field textarea,select,textarea{display:block;width:100%;border:1px solid #3a4054;background:#202432;color:var(--txt);padding:10px 12px;border-radius:8px;min-height:42px;margin-top:7px;resize:vertical}.field textarea,textarea{line-height:1.8;font-size:15px}.tip{color:#c3c9db;font-size:14px;line-height:1.85;margin:15px 0}.switches{display:flex;flex-wrap:wrap;gap:12px}.switches label,.check{display:flex;gap:7px;align-items:center}input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:17px;height:17px}.details{margin:18px 0}.details summary{cursor:pointer;color:var(--accent);margin-bottom:14px}.progress{height:8px;border-radius:10px;overflow:hidden;background:#32384e}.progress div{height:100%;background:var(--accent);transition:width .3s}.measure{font-size:36px;font-weight:550}.task{padding:15px 0;border-bottom:1px solid var(--line);min-height:56px}.task .ico{color:var(--mint)}.feedback{padding:16px 18px;margin-top:20px;border:1px solid #594635;background:#302720;border-radius:12px;color:#ffddb5}.gallery{display:grid;grid-template-columns:repeat(5,1fr);gap:18px;margin:22px 0}.gallery button{white-space:normal}.gallery .thumb{justify-content:start}.cardline{display:flex;gap:18px;padding:16px 0;border-bottom:1px solid var(--line);align-items:center}
+dialog{margin:auto;border:1px solid #40465e;background:#1b1f2e;border-radius:18px;color:var(--txt);padding:26px;width:min(480px,92vw);box-shadow:0 24px 120px #0008;max-height:90dvh;overflow:auto}dialog::backdrop{background:#070913bc}dialog h2{font-size:20px}dialog .fields{padding-top:17px}dialog .actions{justify-content:flex-end;display:flex;gap:12px;margin-top:24px}dialog.big{width:min(900px,93vw)}dialog .slide{margin-top:16px}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}#toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);z-index:10;border-radius:10px;background:#e4e8ff;color:#121832;padding:12px 20px;box-shadow:0 8px 30px #0005}#toast:empty{display:none}
+@media(max-height:790px) and (min-width:1001px){#app{grid-template-rows:60px minmax(0,1fr) 66px}.stage{gap:7px;padding:12px 24px}.script{gap:10px;padding:16px}.wavebox{padding:10px 14px}.wave canvas{height:44px}.rail{padding-top:14px}.cue{font-size:15px;padding:9px 12px}.rail .thumbs{gap:9px}}
+@media(max-width:1160px){.steps{gap:6px}.wire{width:10px}header,footer{padding:0 16px}.steps button{font-size:13px}.desk{grid-template-columns:165px minmax(0,1fr) 293px}.stage{padding-inline:16px}.script{padding-inline:15px}.stage h2{font-size:16px}.transport .group{gap:2px}.brand{font-size:16px}.context button{padding-inline:6px}.cue{font-size:15px}.hero{width:93%}}
+@media(max-width:1000px){header{display:flex;flex-wrap:wrap;gap:0;padding:8px 16px}nav{order:3;width:100%;justify-content:center}.steps{gap:1.5vw}.desk{grid-template-columns:1fr 292px;grid-template-rows:auto auto;height:auto}.rail{grid-column:1/-1;padding:10px 16px}.rail .between{display:none}.rail .thumbs{display:flex;gap:12px;margin:0}.rail .thumb{width:116px;flex:none}.rail .meta{display:none}#app{grid-template-rows:auto minmax(0,1fr) auto}.screen{container-type:normal;min-height:0}.screen .slide{width:100%}.stage{gap:15px}.script{max-height:680px}.desk{min-height:0}footer{padding-block:12px}footer .detail{display:none}.intro canvas{opacity:.55}.intro{background:#14172f}.group .time{min-width:65px}.transport{gap:4px}.wavebox .label{display:none}.hero{padding-top:15px}.flow{width:92%}}
+@media(max-width:760px){.desk{display:block}.script{max-height:none}.cues{overflow:visible}.stage{overflow:visible}.rail .thumb{width:88px}.context .group small{display:none}.steps .number{width:20px;height:20px}.wire{display:none}.steps{justify-content:space-between;gap:0}.steps button{font-size:12px;flex-direction:column;gap:3px;padding:6px 0 0}.stage .context{flex-wrap:wrap}.stage{padding-block:13px}.wavebox{padding:10px}.wave canvas{height:38px}.setup,.progressBox{grid-template-columns:1fr;gap:24px}.gallery{grid-template-columns:repeat(2,1fr)}footer{gap:6px;padding:10px 12px}footer .act{gap:4px}.primary{font-size:14px;padding:0 14px}footer small,footer .detail,footer .flex svg,footer .flex b{display:none}footer .flex span{font-size:12px}.hero h1{font-size:28px}.intro{padding:24px}.intro canvas{opacity:.32}.recent .slide{width:72px}.recent .row{gap:10px;white-space:normal}.recent .row>small,.row>svg{display:none}.time{font-size:12px;min-width:auto}.transport .round{width:29px}.transport .play{width:36px;height:36px}.transport .group{gap:2px}.flowhead h1{font-size:24px}.cue{font-size:16px}.util{gap:5px}.context h2{font-size:15px}.modal{padding:18px}.wavebox button{padding:0 3px}.thumb .meta{font-size:12px}.stage .group small{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+@media(min-width:1001px) and (min-height:860px){.rail .thumbs{gap:8px;margin-top:12px}.rail .thumb{gap:6px}.rail .slide{max-width:calc((100dvh - 410px)*.3555)}}
+.cue.sel:hover:not(:disabled){background:#30365b;color:white}
+</style>
+<div id="app"></div><dialog id="modal"></dialog><div id="toast" role="status"></div>
+<script>
+const $=q=>document.querySelector(q),all=q=>[...document.querySelectorAll(q)]
+const paths={
+ tick:"m5 12 4 4L19 6",next:"m9 6 6 6-6 6",back:"m15 6-6 6 6 6",close:"M6 6l12 12M18 6 6 18",folder:"M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18",expand:"M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5",wave:"M3 10v4m4-9v14m5-17v20m5-16v12m4-9v6",gear:"M10 3h4l.8 2.4 2 .9 2.3-.8 2 3.5-1.8 1.9v2.3l1.8 1.9-2 3.5-2.3-.8-2 .9L14 21h-4l-.8-2.3-2-.9-2.3.8-2-3.5 1.8-1.9v-2.3L2.9 9l2-3.5 2.3.8 2-.9Zm5 9a3 3 0 1 0-6 0 3 3 0 0 0 6 0",sound:"M3 9h4l5-4v14l-5-4H3zM16 8q4 4 0 8m3-11q7 7 0 14",cc:"M3 4h18v16H3zM10 10H7v4h3m7-4h-3v4h3",pause:"M7 5h3v14H7zm7 0h3v14h-3z",play:"M6 4v16l14-8Z",prev:"M5 5v14m14-14L8 12l11 7Z",skip:"M19 5v14M5 5l11 7-11 7Z",edit:"m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1Zm10-10 4 4",tune:"M3 7h11m4 0h3M3 17h3m4 0h11M18 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0Zm-8 10a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z",spark:"M11 4c0 6 3 9 8 9-5 0-8 3-8 9 0-6-3-9-9-9 6 0 9-3 9-9Zm8-3v6m-3-3h6",mic:"M9 6a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0ZM5 11v1a7 7 0 0 0 14 0v-1m-7 8v3",book:"M3 5q4-2 9 0 5-2 9 0v15q-5-2-9 0-5-2-9 0ZM12 5v15",shield:"M12 2 3 6v6q0 6 9 10 9-4 9-10V6Zm-4 10 3 3 5-6",check:"M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM7 12l3 3 7-7",down:"m6 9 6 6 6-6",save:"M4 16v4h16v-4M12 3v12m-5-5 5 5 5-5",redo:"M4 6v6h6M4 12a8 8 0 1 1 3 6",clock:"M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 6v6l4 2"}
+const ico=k=>k?`<svg class="ico" viewBox="0 0 24 24" aria-hidden="true" fill="${['play','pause'].includes(k)?'currentColor':'none'}" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[k]}"/></svg>`:''
+const brand=`<svg viewBox="0 0 36 36" aria-hidden="true"><path d="M3 13Q3 3 11 4L30 14Q36 18 30 22L11 32Q3 33 3 23Z" fill="#a5b2ff"/><path d="M3 23L13 6l7 4L8 31Q3 31 3 23" fill="#6f7ffc"/><path d="M8 31L20 10l7 3-7 13Z" fill="#cbceff"/><path d="M20 26L27 13Q38 18 29 22Z" fill="#81e5e6"/></svg>`
+const btn=(a,t,i='',c='',disabled=false)=>`<button type="button" data-a="${a}" class="${c}" ${disabled?'disabled':''}>${ico(i)}${t}</button>`
+const ib=(a,t,i)=>`<button type="button" data-a="${a}" title="${t}" aria-label="${t}" class="round">${ico(i)}</button>`
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+const initial=[
+['从提问到执行','工作中，AI 能帮我们做到哪一步？','先讲目标，再安排步骤。用例子解释为什么需要复核。','想一想，每周你都要花多少时间，整理那些格式差不多的记录？','今天我们用一份会议记录，试着把反复整理的工作交给 AI。','从提出要求到复核结果，我们会一起走一遍。'],
+['把任务说清楚','目标、材料与交付要求','讲清楚要做什么、根据什么做、最后交付什么。举会议记录的例子。','如果只说“帮我整理一下”，你觉得 AI 会交给你什么？','试着把任务拆成三部分，告诉它你的目标、可以使用的材料，还有交付要求。','比如，根据这份会议记录，列出负责人、事项和完成日期。没写日期的地方，标成待确认。'],
+['给足必要材料','划定可用信息的范围','只选必要材料，去掉与任务无关的信息。','接下来，把可以使用的材料挑出来。','要整理任务清单，通常只需要会议结论和行动安排。','与任务无关的个人资料，就不用一起交给工具。'],
+['让结果可检查','把承诺和推测分开','用原文核实负责人，举例说明推测与承诺的区别。','拿到清单先别急着转发，我们对照一下原来的会议记录。','原文写的是“建议周三前完成”，清单上却写成“承诺周三完成”。','这样的改动会让人误会。我们需要把原来的条件补回来。'],
+['轮到你试一试','把今天的方法带回工作中','请学员改写一条模糊要求，留出思考时间。','最后，选一件你每天都要重复做的事。','给自己一点时间，把目标、材料和交付要求写完整。','下一次收到结果时，记得挑一条对照原文，看条件有没有改变。']]
+const stages=['导入课件','编排讲稿','预览样片','制作全课','检查交付']
+let data=structuredClone(initial),s=1,loaded=false,page=1,at=10,tab=0,cc=true,rate=1,playing=false,job=0,hold=false,timer=null,tid,checked=new Set(),speaker='清和',tone='自然讲解',mode=0,flag=false,edited=false,style='通俗易懂',audience='普通员工',direction='',marked=true,done=false
+const pad=n=>String(n).padStart(2,'0'),ts=n=>'00:'+pad(Math.floor(n)),active=()=>Math.min(2,Math.floor(at/8))
+const slide=(i,caption=false)=>`<div class="slide"><canvas width="1280" height="720" data-p="${i}" role="img" aria-label="示例课件，第${i+1}页，${data[i][0]}，${data[i][1]}"></canvas>${caption?'<span class="caption" id="caption"></span>':''}</div>`
+const cache={}
+function paint(el){
+ let i=Number(el.dataset.p),hero=i<0,dark=[0,3,-1].includes(i),ctx=el.getContext('2d'),key=i+'_'+marked
+ if(cache[key]){ctx.drawImage(cache[key],0,0);return}
+ let W=el.width,H=el.height,g=ctx.createLinearGradient(0,0,W,H)
+ g.addColorStop(0,dark?'#151d3a':'#fafbff');g.addColorStop(.52,dark?'#1e294e':'#edf1ff');g.addColorStop(1,dark?'#222659':'#d8e7ff')
+ ctx.fillStyle=g;ctx.fillRect(0,0,W,H)
+ let center=hero?W*.793:W*.824
+ let glow=ctx.createRadialGradient(center,H*.39,0,center,H*.45,H*.7)
+ glow.addColorStop(0,dark?'#4152ba':'#aecaff');glow.addColorStop(1,dark?'#27316200':'#eef3ff00');ctx.fillStyle=glow;ctx.fillRect(0,0,W,H)
+ const {sin,cos,PI}=Math,twopi=PI*2
+ ctx.save();ctx.translate(center,H*.51);ctx.rotate([-.48,-.31,.26,-.66,.36][i]??-.48);let size=H*(hero?.99:.86);ctx.scale(size,size)
+ for(let k=0;k<224;k++){
+   let u=k/223,phi=u*twopi, a=.414+.122*cos(phi), b=.39+.1*sin(phi),shift=.34*sin(phi)+i*.82
+   ctx.beginPath()
+   for(let j=0;j<=240;j++){
+     let t=twopi*j/240, r=1+.18*sin(3*t+shift)+.11*cos(2*t+phi+shift)
+     let x=a*r*cos(t)+.072*cos(phi+2*t+i),y=b*r*sin(t)+.071*sin(phi+2*t-i)-.12*cos(t)
+     if(j===0)ctx.moveTo(x,y);else ctx.lineTo(x,y)
+   }
+   let linear=ctx.createLinearGradient(-.47,-.32,.44,.4)
+   let arr=dark?['#85f7fc','#6989ff','#c4a4ff','#69d4ff']:['#2d42df','#117af1','#7441ee','#258eff']
+   if(u>.5)arr=dark?['#b4baff','#80edff','#957eff','#b8caff']:['#4936d2','#3f5fe9','#00add6','#7349f2']
+   arr.forEach((col,l)=>linear.addColorStop(l/3,col));ctx.strokeStyle=linear;ctx.globalAlpha=.44+.26*sin(phi*2);ctx.lineWidth=(k%10===0?1.65:.86)/size;ctx.stroke()
+ }
+ ctx.restore()
+ if(!hero){
+   ctx.fillStyle=dark?'#c7d1ff':'#455cc7';ctx.font='600 24px "Microsoft YaHei"';ctx.fillText('职场 AI 实战课',84,94)
+   ctx.font='600 24px "Segoe UI"';ctx.fillText('/    '+pad(i+1),264,94)
+   ctx.fillStyle=dark?'#f8faff':'#17234b';ctx.font='bold 79px "Microsoft YaHei"';ctx.fillText(data[i][0],78,325)
+   ctx.fillStyle=dark?'#cdd9ff':'#46577c';ctx.font='34px "Microsoft YaHei"';ctx.fillText(data[i][1],85,414)
+   if(i===1&&marked){ctx.strokeStyle='#ec7656';ctx.lineWidth=7;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(82,435);ctx.quadraticCurveTo(292,419,422,432);ctx.stroke()}
+ }
+ let copy=document.createElement('canvas');copy.width=W;copy.height=H;copy.getContext('2d').drawImage(el,0,0);cache[key]=copy
+}
+function header(){
+ return `<header><button class="brand" data-a="home" title="回到项目">${brand}智课工坊</button><nav aria-label="课程制作步骤" class="steps">${stages.map((t,i)=>`${i?'<span class="wire"></span>':''}<button data-a="s${i+1}" ${s===i+1?'aria-current="step"':''} class="${i+1<s?'done':''}" title="原型跳转至${t}"><span class="number">${i+1<s?ico('tick'):i+1}</span>${t}</button>`).join('')}</nav><div class="flex util">${btn('about','交互样稿','','pill')}${ib('settings','模型与隐私设置','gear')}</div></header>`
+}
+function footer(){
+ let title=['',loaded?'示例课件已就绪':'仅使用虚构示例',edited?'改动暂存于本页':'全课内容核对', '第 '+(page+1)+' 页样片',hold?'制作已暂停':job>=100?'机器检查通过':'正在本机制作',done?'演示结束':'已复看 '+checked.size+' / 5 页'][s]
+ let note=['',loaded?'5 页，保留原始比例':'演示不会读取你的文件', '核对原备注与讲稿后继续', '模拟播放，无真实配音', '进度为模拟数据',done?'未写入实际文件':'逐页检查，点击缩略图可定位'][s]
+ let primary=['',loaded?(mode?'查看发送范围':'使用示例稿'):'载入示例课件','核对并生成样片','制作全课',job>=100?'检查成片':hold?'继续制作':'暂停制作',done?'重新体验':checked.size===5?'确认并导出':'复看下一页'][s]
+ return `<footer><div class="flex">${ico('check')}<div><b>${title}</b><div class="detail">${note}</div></div></div><div class="act">${s>1?btn('prev',s===3?'返回讲稿':'上一步','back'):loaded?btn('reset','重新选择'):''}${btn('go',primary,s===3?'play':s===5&&checked.size===5&&!done?'save':'','primary')}</div></footer>`
+}
+const select=(id,label,list,val)=>`<label class="field">${label}<select id="${id}">${list.map(x=>`<option ${x===val?'selected':''}>${x}</option>`).join('')}</select></label>`
+function home(){
+ if(!loaded)return `<div class="hero"><div class="intro"><canvas class="ring" data-p="-1" width="1780" height="600"></canvas><div><div class="flex accent">${ico('wave')} 新建课程</div><h1>从一份课件开始</h1><p>沿着原有备注讲解，用自己的声音呈现。</p><div class="items">${btn('go','载入示例课件','folder','btn')}${btn('help','了解导入方式')}</div></div></div><div class="recent"><div class="between"><h2>继续制作</h2>${btn('speaker','讲师声音','mic')}</div>${btn('s3',slide(1)+'<div class="fill"><b>职场 AI 实战课</b><small>第 2 页　把任务说清楚</small></div><small>预览样片</small>'+ico('next'),'','row') }${btn('s5',slide(3)+'<div class="fill"><b>职场 AI 实战课 · 复看演示</b><small>5 页　待复看</small></div><small>检查交付</small>'+ico('next'),'','row')}</div></div>`
+ return `<div class="flow"><div class="flowhead"><h1>这堂课，准备讲给谁听？</h1><p>示例课件已读入。你可以沿用下方设置，稍后再改。</p></div><div class="setup"><div>${slide(0)}<div class="between" style="margin-top:16px"><h3>职场 AI 实战课.pptx</h3><small>5 页</small></div><div class="tip flex">${ico('check')}5 页都有备注，未发现缺页</div></div><div>${select('aud','授课对象',['普通员工','新员工','部门主管'],audience)}${select('style','讲解方式',['通俗易懂','简明扼要','案例带练'],style)}${select('mode','讲稿来源',['本地 · 使用示例稿','DeepSeek · 按备注起草（模拟）'],mode?'DeepSeek · 按备注起草（模拟）':'本地 · 使用示例稿')}<div class="between voice"><div class="flex"><span class="avatar">${ico('mic')}</span><div><b>${speaker}</b><p><small>示例讲师　${tone}</small></p></div></div>${btn('speaker','更换')}</div><details class="details"><summary>补充讲课要求</summary><textarea id="direction" placeholder="如：举一个整理周报的例子" rows="3">${esc(direction)}</textarea></details></div></div></div>`
+}
+const thumb=(i,review=false)=>`<button class="thumb ${page===i&&!review?'sel':''}" data-a="${review?'r':'p'}${i}" ${page===i&&!review?'aria-pressed="true"':''} title="${data[i][0]}">${slide(i)}<span class="flex meta"><span>${pad(i+1)}</span>${data[i][0]}${review&&checked.has(i)?'<span class="ok">'+ico('tick')+'</span>':''}</span></button>`
+function studio(){
+ let row=data[page],editing=s===2
+ return `<div class="desk"><aside class="rail"><div class="between"><h3>课件页</h3><small>${page+1} / 5</small></div><div class="thumbs">${data.map((v,i)=>thumb(i)).join('')}</div></aside>
+<section class="stage"><div class="between context"><div class="flex"><h2 class="ellipsis">职场 AI 实战课</h2><small>${editing?'讲稿草案':'样片'}</small></div><div class="group">${editing?btn('mark',marked?'已标重点':'标注重点','edit',marked?'link':''):btn('cc',cc?'字幕开':'字幕关','cc',cc?'link':'')}${ib('zoom','放大画面','expand')}</div></div>
+<div class="screen">${slide(page,!editing)}</div>
+${editing?`<div class="wavebox"><div class="between"><h3>第 ${page+1} 页原备注</h3>${btn('edit','修改本句','edit','link')}</div><p class="tip">${row[2]}</p></div>`:
+`<div class="transport"><span class="time" id="time"></span><div class="group">${ib('earlier','上一页','prev')}${btn('play', '<span class="sr">模拟播放</span>','play','play')}${ib('later','下一页','skip')}</div><div class="group">${btn('speed',rate+'×')}${ib('audio','样稿声音说明','sound')}</div></div>
+<div class="wavebox"><div class="between"><div class="flex">${ico('wave')}<b>讲解音轨</b><span class="label">3 个语段</span></div>${btn('clip','调整本段','tune')}</div><div class="wave" tabindex="0" role="slider" aria-label="样片定位" aria-valuemin="0" aria-valuemax="24"><canvas id="wave"></canvas></div><div class="ticks">${[0,4,8,12,16,20,24].map(n=>'<span>'+ts(n)+'</span>').join('')}</div></div>`}
+</section><aside class="script"><div class="between"><h2>${editing?'本页讲稿':'随片讲稿'}</h2>${ib('edit','编辑当前句','edit')}</div><div class="tabs">${btn('tab0',editing?'授课讲稿':'逐句跟随','',!tab?'current':'')}${btn('tab1','原始备注','',tab?'current':'')}</div>
+<div class="cues">${tab?`<p class="textblock">${row[2]}</p>`:row.slice(3).map((t,i)=>`<button data-a="cue${i}" class="cue ${active()===i?'sel':''}"><span class="between"><span class="flex">${editing?'语段 '+pad(i+1):ts(i*8)}<span class="sym">${active()===i?ico('wave'):''}</span></span>${i===1&&page===1&&marked?'重点标注':''}</span>${esc(t)}</button>`).join('')}</div>
+${editing?`<div class="items toolrow">${btn('rewrite','说得更通俗','spark','btn')}${btn('edit','编辑本句','edit','btn')}</div>`:''}
+<div class="flex voice"><span class="avatar">${ico('mic')}</span><div class="fill"><b>${speaker}</b><p><small>示例讲师　${tone}</small></p></div>${ib('speaker','声音设置','tune')}</div></aside></div>`
+}
+function processing(){
+ let n=Math.min(5,Math.floor(job/20)),labels=['逐段配音','对齐字幕','绘制标注与合成','合并章节','机器检查']
+ return `<div class="flow"><div class="flowhead"><h1>${job>=100?'成片已生成，等你复看':hold?'制作已暂停':'正在制作整堂课'}</h1><p>${job>=100?'已完成模拟机器检查。逐页核对成片后即可导出。':'职场 AI 实战课，5 页，共 15 个语段。'}</p></div><div class="progressBox"><div>${slide(flag?2:Math.min(4,n))}<div class="between" style="margin:18px 0 8px"><span class="measure">${job}%</span><span class="muted">模拟进度</span></div><div class="progress"><div style="width:${job}%"></div></div>${job<100&&!flag?btn('fault','演示一次中断','redo','link'):''}</div><div><h2 style="margin-bottom:10px">制作进度</h2>${labels.map((x,i)=>`<div class="between task"><span class="flex ${i===n?'accent':''}">${i<n?ico('check'):pad(i+1)} ${x}</span><small>${i<n?'已完成':i>n?'等待':hold?'已暂停':'进行中'}</small></div>`).join('')}${flag?`<div class="feedback"><b>第 3 页配音中断</b><p>先前完成的段落已保留。继续时从中断处重试。</p></div>`:'<p class="tip">保留已完成的语段。暂停后，可以从上次完成的位置继续。</p>'}</div></div></div>`
+}
+function review(){
+ return `<div class="flow"><div class="flowhead"><h1>${done?'交付清单已预览':checked.size===5?'已复看全部页面':'再看一遍关键画面'}</h1><p>${done?'演示结束，没有写入文件。':'点击每一页查看示例画面和对应讲稿。这里只记录样稿操作，不代表真实主审。'}</p></div><div class="between"><h2>职场 AI 实战课</h2><span class="ok flex">${ico('check')}机器检查通过（模拟）</span></div><div class="gallery">${data.map((_,i)=>thumb(i,true)).join('')}</div><div class="line"></div><h3>将要导出的文件</h3>${['完整授课视频和章节视频|MP4　1080p / 25 fps','全课讲稿和中文字幕|Markdown　SRT','检查报告和播放索引|JSON　Markdown'].map(t=>`<div class="between task"><span>${t.split('|')[0]}</span><small>${t.split('|')[1]}</small></div>`).join('')}</div>`
+}
+function repaint(){all('canvas[data-p]').forEach(paint)}
+function sync(){
+ if(!$('#wave'))return
+ $('#time').innerHTML=`<strong>${ts(at)}</strong> / 00:24`
+ let caption=data[page][active()+3].split(/[。，？]/).filter(Boolean)
+ let sample=caption[Math.min(caption.length-1,Math.floor(at%8/8*caption.length))]||''
+ $('#caption').textContent=sample.length>27?sample.slice(0,26)+'…':sample;$('#caption').hidden=!cc||!sample
+ all('.cue').forEach((e,i)=>{if(e.classList.contains('sel')!==(i===active())){e.classList.toggle('sel',i===active());e.querySelector('.sym').innerHTML=i===active()?ico('wave'):'';if(i===active()&&playing&&innerWidth>760)e.scrollIntoView({block:'nearest'})}})
+ let can=$('#wave'),r=can.getBoundingClientRect(),w=r.width,h=r.height
+ can.width=w*2;can.height=h*2;let ctx=can.getContext('2d');ctx.scale(2,2)
+ for(let x=1;x<w;x+=3){let a=x/w,b=3+(.35+.65*Math.abs(Math.sin(61*a+page)))*(.3+.7*Math.abs(Math.cos(16*a)))*h*.73*(.45+.55*Math.abs(Math.sin(x*32.7)));if(Math.abs(w/3-x)<5||Math.abs(2*w/3-x)<5)continue;ctx.fillStyle=a<at/24?'#acb9ff':'#555e7b';ctx.fillRect(x,(h-b)/2,1.7,b)}
+ let x=w*at/24;ctx.fillStyle='#c9d3ff';ctx.fillRect(x-1,0,2,h);ctx.beginPath();ctx.moveTo(x-5,0);ctx.lineTo(x,7);ctx.lineTo(x+5,0);ctx.fill()
+ $('.wave').setAttribute('aria-valuenow',Math.floor(at))
+}
+function stop(){clearInterval(timer);playing=false;let b=$('[data-a=play]');if(b)b.innerHTML=ico('play')+'<span class="sr">模拟播放</span>'}
+function run(){if(playing){stop();return}if(at>=24)at=0;playing=true;$('[data-a=play]').innerHTML=ico('pause')+'<span class="sr">暂停</span>';timer=setInterval(()=>{at=Math.min(24,at+rate*.1);sync();if(at>=24)stop()},100)}
+function draw(){
+ stop();let pos=$('main')?.scrollTop||0,top=$('.rail')?.scrollTop||0,focus=document.activeElement?.dataset.a
+ $('#app').innerHTML=header()+'<main>'+[null,home,studio,studio,processing,review][s]()+'</main>'+footer()
+ repaint();sync();$('main').scrollTop=pos;if($('.rail'))$('.rail').scrollTop=top
+ if(focus)$('#app [data-a="'+focus+'"]')?.focus({preventScroll:true})
+ if(s===4&&!hold&&job<100)timer=setInterval(()=>{job=Math.min(100,job+2);draw()},440)
+}
+function go(step){$('#modal').close();if(s===4&&step<4&&job<100)hold=true;s=step;tab=0;if(s>1)loaded=true;draw();$('main').scrollTop=0;if($('.thumb.sel'))$('.thumb.sel').scrollIntoView({block:'nearest'});if(innerWidth<1001)$('main').scrollTop=0}
+function toast(t){clearTimeout(tid);$('#toast').textContent=t;tid=setTimeout(()=>$('#toast').textContent='',2800)}
+function popup(title,body,action='',label='',big=false){
+ stop();let d=$('#modal');d.className=big?'big':'';d.setAttribute('aria-label',title)
+ d.innerHTML=`<div class="between"><h2>${title}</h2>${ib('dismiss','关闭','close')}</div><div class="fields">${body}</div><div class="actions">${action?btn('dismiss','返回')+btn(action,label,'','primary'):btn('dismiss','知道了','','primary')}</div>`
+ if(!d.open)d.showModal();repaint()
+}
+function resetProduction(){checked.clear();job=0;hold=flag=done=false;edited=true}
+const para=t=>'<p class="tip">'+t+'</p>'
+function act(a){
+ const d=$('#modal')
+ if(a==='dismiss'){d.close();return}
+ if(/^s[1-5]$/.test(a)){if(a==='s1')loaded=false;if(a==='s4'){hold=false;flag=false}go(+a[1]);return}
+ if(/^p\d$/.test(a)){page=+a[1];tab=0;at=0;draw();return}
+ if(/^r\d$/.test(a)){let i=+a[1];popup('第 '+(i+1)+' 页　'+data[i][0],slide(i)+para(esc(data[i].slice(3).join(''))),'check'+i,'标记已复看',true);return}
+ if(a.startsWith('check')){checked.add(+a.at(-1));d.close();draw();return}
+ if(a.startsWith('cue')){at=+a.at(-1)*8;draw();return}
+ if(a.startsWith('tab')){tab=+a.at(-1);draw();return}
+ switch(a){
+ case 'go':
+ if(s===1&&!loaded){loaded=true;go(1)}
+ else if(s===1&&mode)popup('先看将要发送的内容',para('DeepSeek　5 页正文与备注（演示）')+'<details class="details"><summary>展开 5 页示例文字</summary>'+data.map((x,i)=>para((i+1)+'　'+x.slice(0,3).join('。'))).join('')+'</details>'+para('不含原文件、图片、讲师录音。当前样稿不联网，不收费。'),'s2','模拟起草')
+ else if(s===1)go(2)
+ else if(s===2)popup('讲稿与备注核对',para('示例为 5 页、15 个语段。正式版需核对要点、例子和题目依据，确认后生成样片。')+para('样稿将直接进入模拟预览，无实际合成或审阅记录。'),'sample','进入模拟预览')
+ else if(s===3){job=0;flag=hold=false;checked.clear();done=false;go(4)}
+ else if(s===4){if(job===100)go(5);else{hold=!hold;flag=false;draw()}}
+ else if(done)location.reload()
+ else if(checked.size<5)act('r'+data.findIndex((_,i)=>!checked.has(i)))
+ else popup('确认导出范围',para('包括完整版、章节、讲稿、字幕、检查报告及索引。不会导出讲师录音、密钥和工程缓存。'),'export','模拟导出')
+ break
+ case 'sample':at=0;go(3);break
+ case 'prev':if(s===2)loaded=true;go(s-1);break
+ case 'home':case 'reset':loaded=false;go(1);break
+ case 'about':popup('这是交互设计样稿',para('点击顶部五步可自由跳转。正式版按制作状态开放下一步。示例数据只在当前页面有效，刷新即重置。')+para('这里不会读取课件、播放真人声音、调用模型或生成文件。'));break
+ case 'help':popup('正式版如何导入？',para('拖入 .pptx 或点击选择课件，系统在本机建立副本。没有 PowerPoint 时可补充逐页导出的图片。')+para('当前设计样稿只提供虚构课件。'),'go','载入示例课件');break
+ case 'settings':popup('模型与隐私',select('service','起草服务',['本地 · 已有稿','DeepSeek · 文字','千问 · 文字（示意）'],mode?'DeepSeek · 文字':'本地 · 已有稿')+para('服务设置仅展示布局。正式版可测试连接、管理凭据和限制预算。')+'<label class="check"><input type="checkbox" checked disabled> 发送前查看范围</label><label class="check"><input type="checkbox" disabled> 允许选定的页面图片</label>'+para('录音、视频与讲师资料保存在本机。'));break
+ case 'speaker':popup('讲师与语气',select('who','示例讲师',['清和','林深'],speaker)+select('tone','语气',['自然讲解','重点强调','举例说明'],tone)+para('正式版可导入本人或获授权的声音。切换讲师会更新配音、字幕、视频和复核状态。'),'applySpeaker','应用');break
+ case 'applySpeaker':speaker=$('#who').value;tone=$('#tone').value;d.close();resetProduction();if(s>2)go(2);else draw();break
+ case 'zoom':popup(data[page][0],slide(page),'','',true);break
+ case 'play':run();break
+ case 'earlier':case 'later':page=(page+(a==='later'?1:4))%5;at=0;draw();$('.thumb.sel').scrollIntoView({block:'nearest'});break
+ case 'speed':rate=rate===1?1.25:rate===1.25?1.5:1;draw();break
+ case 'audio':toast('模拟音轨，只演示定位和字幕联动');break
+ case 'cc':cc=!cc;draw();break
+ case 'clip':case 'edit':case 'rewrite':
+ let text=data[page][active()+3]
+ let alt=page===1&&active()===1?'说清楚三件事就好。你想得到什么？能用哪些资料？最后要交给你什么？':text.replace('我们','咱们').replace('需要','要')
+ popup(a==='rewrite'?'通俗改写示例':'修改第 '+(page+1)+' 页的第 '+(active()+1)+' 句',(a==='rewrite'?para('原句　'+esc(text)):'')+`<label class="field">授课讲稿<textarea rows="4" maxlength="280" id="line">${esc(a==='rewrite'?alt:text)}</textarea></label>`+para('改稿后需重新核对。可复用其他未变化的配音。'),'save','保存并回到讲稿');break
+ case 'save':if(!$('#line').value.trim()){$('#line').focus();break}data[page][active()+3]=$('#line').value.trim();resetProduction();go(2);toast('已在样稿中更新本句');break
+ case 'mark':if(page!==1){toast('示例标注位于第 2 页');act('p1');break}marked=!marked;resetProduction();draw();break
+ case 'fault':flag=hold=true;job=8;draw();break
+ case 'export':done=true;d.close();draw();break
+ }
+}
+document.addEventListener('click',e=>{let b=e.target.closest('button');if(b){act(b.dataset.a);return}let w=e.target.closest('.wave');if(w){let r=w.getBoundingClientRect();at=Math.max(0,Math.min(23.99,(e.clientX-r.left)/r.width*24));sync()}})
+document.addEventListener('pointerdown',e=>{
+ const w=e.target.closest('.wave'); if(!w||e.button!==0)return
+ w.setPointerCapture(e.pointerId)
+ const update=ev=>{let r=w.getBoundingClientRect();at=Math.max(0,Math.min(23.99,(ev.clientX-r.left)/r.width*24));sync()}
+ w.onpointermove=update;w.onlostpointercapture=()=>{w.onpointermove=null};update(e)
+})
+document.addEventListener('change',e=>{let k=e.target.id,v=e.target.value;if(k==='mode'){mode=e.target.selectedIndex;$('footer').outerHTML=footer()}if(k==='style')style=v;if(k==='aud')audience=v;if(k==='direction')direction=v})
+$('#modal').addEventListener('close',()=>{if(s===4&&!hold&&job<100)draw()})
+document.addEventListener('keydown',e=>{if($('#modal').open||s!==3)return;if(e.code==='Space'&&!e.target.closest('button,textarea,input,select')){e.preventDefault();run()}if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();at=Math.max(0,Math.min(24,at+(e.key==='ArrowRight'?1:-1)));sync()}})
+window.addEventListener('resize',sync);go(1)
+</script></html>

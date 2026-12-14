@@ -1,0 +1,28 @@
+[
+  {
+    "file": "G2PW_LICENSE.txt",
+    "source": "https://raw.githubusercontent.com/GitYCC/g2pW/master/LICENCE",
+    "retained": true
+  },
+  {
+    "file": "Chinese_BERT_LICENSE.txt",
+    "source": "https://raw.githubusercontent.com/ymcui/Chinese-BERT-wwm/master/LICENSE",
+    "retained": true
+  },
+  {
+    "file": "Chinese_HuBERT_LICENSE.txt",
+    "source": "https://raw.githubusercontent.com/TencentGameMate/chinese_speech_pretrain/master/LICENSE",
+    "retained": false,
+    "error": "HTTP Error 404: Not Found"
+  },
+  {
+    "file": "Whisper_LICENSE.txt",
+    "source": "https://raw.githubusercontent.com/openai/whisper/main/LICENSE",
+    "retained": true
+  },
+  {
+    "file": "FasterWhisper_LICENSE.txt",
+    "source": "https://raw.githubusercontent.com/SYSTRAN/faster-whisper/master/LICENSE",
+    "retained": true
+  }
+]

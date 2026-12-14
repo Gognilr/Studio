@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "chapters": [
+    {
+      "key": "ch1",
+      "title": "让行动可跟进"
+    }
+  ],
+  "core_items": [
+    {
+      "key": "k1",
+      "page": 1,
+      "source_id": "p1n1",
+      "quote": "写清负责人和完成日期",
+      "text": "记录谁做、何时完成"
+    },
+    {
+      "key": "k2",
+      "page": 2,
+      "source_id": "p2n1",
+      "quote": "建议不等于承诺",
+      "text": "保留原有条件"
+    }
+  ],
+  "units": [
+    {
+      "page": 1,
+      "chapter": "ch1",
+      "kind": "lecture",
+      "narration": "这条任务由谁跟进？我们先写清负责人和完成日期，再回来看记录，就能知道该问谁了。",
+      "core_keys": [
+        "k1"
+      ],
+      "tone": "explanation",
+      "mark": {
+        "target": "负责人",
+        "anchor": "写清负责人",
+        "kind": "underline"
+      }
+    },
+    {
+      "page": 2,
+      "chapter": "ch1",
+      "kind": "question",
+      "narration": "如果记录里写着建议周五前完成，可以改成承诺周五前完成吗？请想一想。",
+      "core_keys": [
+        "k2"
+      ],
+      "tone": "question",
+      "pair": "q1",
+      "card": {
+        "question": "“建议周五前完成”可以改成“承诺周五前完成”吗？",
+        "options": [
+          "A. 可以",
+          "B. 不可以"
+        ]
+      }
+    },
+    {
+      "page": 2,
+      "chapter": "ch1",
+      "kind": "answer",
+      "narration": "选第二项。建议不等于承诺，修改后意思就变了。",
+      "core_keys": [
+        "k2"
+      ],
+      "tone": "explanation",
+      "pair": "q1",
+      "card": {
+        "question": "“建议周五前完成”可以改成“承诺周五前完成”吗？",
+        "options": [
+          "A. 可以",
+          "B. 不可以"
+        ],
+        "answer": "B. 不可以",
+        "takeaway": "保留原文的条件。"
+      }
+    }
+  ],
+  "gaps": []
+}
