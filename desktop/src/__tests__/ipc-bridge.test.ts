@@ -102,7 +102,6 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
         display_name: '张工',
         external_authorized_flag: true,
         reference_text: '欢迎来到安全培训课程',
-        reference_duration_ms: 6000,
         reference_audio_bytes: [1, 2, 3, 4],
       },
       operator_confirmed: true,
@@ -156,16 +155,14 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
       },
     });
     await synthesizePreviewAudio({
+      speaker_id: 'spk-1', speaker_rev: 1,
       unit_id: 'u-01',
       page: 1,
       text: '进入作业区前先核对气体检测仪读数。',
       speed: 1.0,
     });
     await exportStandaloneAudio({
-      receipt_guard_passed: true,
-      audio_bytes: [82, 73, 70, 70],
-      duration_ms: 4000,
-      peak_amplitude: 0.7,
+      speaker_id: 'spk-1', speaker_rev: 1, glossary: '',
       full_script: '纯音频安全播报',
     });
     await inspectLegacyProject('E:\\Legacy\\Course01');
@@ -334,17 +331,17 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
     expect(production.lastExportTargetDir).toBe('E:\\StudioOutput\\safe_course_v2');
   });
 
-  it('runs standalone audio verification in AudioOnlyView and legacy inspection in LibraryView', async () => {
-    const session = useImportSessionStore();
-    const authorizedSpeaker = session.speakers.find((s) => s.authorized);
-    session.selectedSpeakerId = authorizedSpeaker?.id ?? null;
-
+  it('blocks simulated browser audio and permits legacy inspection in LibraryView', async () => {
     const audioWrapper = mount(AudioOnlyView);
-    expect(audioWrapper.text()).toContain('独立配音工作台');
-    await audioWrapper.find('button.btn-primary').trigger('click');
-    await vi.waitFor(() => {
-      expect(audioWrapper.text()).toContain('receipt_guard');
-    });
+    await audioWrapper.find('#audio-script').setValue('测试用讲稿');
+    expect(audioWrapper.find('button.btn-primary').attributes('disabled')).toBeDefined();
+    expect(audioWrapper.text()).not.toContain('已导出');
+    const binding = { speaker_id: 'spk-1', speaker_rev: 1 };
+    const preview = await synthesizePreviewAudio({ ...binding, unit_id: 'u1', page: 1, text: '试听' });
+    const exportResult = await exportStandaloneAudio({ ...binding, full_script: '测试', glossary: '' });
+    expect(preview.ok).toBe(false);
+    expect(exportResult.ok).toBe(false);
+    audioWrapper.unmount();
 
     const libWrapper = mount(LibraryView, { props: { projects: [] } });
     expect(libWrapper.text()).toContain('项目库与旧课迁移');

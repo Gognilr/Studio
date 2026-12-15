@@ -34,6 +34,8 @@ pub enum ManagedCommand {
     AudioSelftest,
     VoiceEnrol,
     VoiceGenerate,
+    VoiceReceiptGuard,
+    VoiceExport,
     VideoRender,
     VideoQc,
     FixtureWorker,

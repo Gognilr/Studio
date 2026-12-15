@@ -1,15 +1,22 @@
 use crate::registry::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use studio_media::audio_export::decode_pcm16;
 use thiserror::Error;
+use tokio::sync::watch;
 
 #[derive(Debug, Error)]
 pub enum SpeakerAuthorizationError {
     #[error("explicit operator authorization is required; external boolean flags are ignored")]
     MissingOperatorAttestation,
-    #[error("reference audio duration {0}ms is outside allowed range (1500..20000ms)")]
+    #[error("参考录音必须为 3 至 10 秒，当前为 {0} 毫秒。")]
     InvalidReferenceDuration(u64),
-    #[error("reference transcript must not be empty")]
+    #[error("请提供本人或已授权的非静音 PCM16 WAV 录音（不超过 8 MiB）。")]
+    InvalidReferenceAudio,
+    #[error("讲师标识、名称或授权人无效。")]
+    InvalidIdentity,
+    #[error("请核对参考句文字。")]
     EmptyTranscript,
     #[error("speaker '{0}' not found")]
     NotFound(String),
@@ -26,7 +33,6 @@ pub struct LegacySpeakerInput {
     #[serde(default)]
     pub external_authorized_flag: bool,
     pub reference_text: String,
-    pub reference_duration_ms: u64,
     pub reference_audio_bytes: Vec<u8>,
 }
 
@@ -38,12 +44,26 @@ pub struct VerifiedSpeakerProfile {
     pub operator_attested_by: String,
     pub reference_text: String,
     pub reference_audio_sha256: String,
+    pub reference_duration_ms: u64,
     pub revoked: bool,
 }
 
-#[derive(Debug, Default)]
+struct Recording {
+    bytes: Arc<[u8]>,
+    cancel: watch::Sender<bool>,
+}
+
+/// Never Serialize, log, or store recordings in the project database.
+pub(crate) struct ActiveVoice {
+    pub profile: VerifiedSpeakerProfile,
+    pub bytes: Arc<[u8]>,
+    pub cancellation: watch::Receiver<bool>,
+}
+
+#[derive(Default)]
 pub struct SpeakerRegistry {
     profiles: BTreeMap<String, VerifiedSpeakerProfile>,
+    recordings: BTreeMap<String, Recording>,
 }
 
 impl SpeakerRegistry {
@@ -57,12 +77,29 @@ impl SpeakerRegistry {
         if !operator_confirmed || operator_name.trim().is_empty() {
             return Err(SpeakerAuthorizationError::MissingOperatorAttestation);
         }
-        if input.reference_duration_ms < 1500 || input.reference_duration_ms > 20_000 {
+        if input.id.is_empty()
+            || input.id.len() > 100
+            || !input
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || input.display_name.trim().is_empty()
+            || input.display_name.len() > 512
+            || operator_name.len() > 512
+        {
+            return Err(SpeakerAuthorizationError::InvalidIdentity);
+        }
+        if input.reference_audio_bytes.len() > 8 * 1024 * 1024 {
+            return Err(SpeakerAuthorizationError::InvalidReferenceAudio);
+        }
+        let pcm = decode_pcm16(&input.reference_audio_bytes)
+            .map_err(|_| SpeakerAuthorizationError::InvalidReferenceAudio)?;
+        if !(3 * u64::from(pcm.rate)..=10 * u64::from(pcm.rate)).contains(&pcm.frames) {
             return Err(SpeakerAuthorizationError::InvalidReferenceDuration(
-                input.reference_duration_ms,
+                pcm.duration_ms(),
             ));
         }
-        if input.reference_text.trim().is_empty() {
+        if input.reference_text.trim().is_empty() || input.reference_text.chars().count() > 500 {
             return Err(SpeakerAuthorizationError::EmptyTranscript);
         }
 
@@ -79,8 +116,19 @@ impl SpeakerRegistry {
             operator_attested_by: operator_name.to_string(),
             reference_text: input.reference_text.trim().to_string(),
             reference_audio_sha256: sha256_hex(&input.reference_audio_bytes),
+            reference_duration_ms: pcm.duration_ms(),
             revoked: false,
         };
+        let (cancel, _) = watch::channel(false);
+        if let Some(old) = self.recordings.insert(
+            input.id.clone(),
+            Recording {
+                bytes: input.reference_audio_bytes.into(),
+                cancel,
+            },
+        ) {
+            old.cancel.send_replace(true);
+        }
         self.profiles.insert(input.id, profile.clone());
         Ok(profile)
     }
@@ -93,7 +141,27 @@ impl SpeakerRegistry {
             .ok_or_else(|| SpeakerAuthorizationError::NotFound(speaker_id.to_string()))?;
         entry.revoked = true;
         entry.speaker_rev += 1;
+        if let Some(old) = self.recordings.remove(speaker_id) {
+            old.cancel.send_replace(true);
+        }
         Ok(entry.speaker_rev)
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        id: &str,
+        rev: u32,
+    ) -> Result<ActiveVoice, SpeakerAuthorizationError> {
+        let profile = self.verify_active_for_job(id, rev)?.clone();
+        let recording = self
+            .recordings
+            .get(id)
+            .ok_or(SpeakerAuthorizationError::InvalidReferenceAudio)?;
+        Ok(ActiveVoice {
+            profile,
+            bytes: recording.bytes.clone(),
+            cancellation: recording.cancel.subscribe(),
+        })
     }
 
     pub fn verify_active_for_job(

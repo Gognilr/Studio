@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { computed, onScopeDispose, ref } from 'vue';
+import { computed, onScopeDispose, ref, watch } from 'vue';
 import {
   createDemoAnnotations,
   createDemoUnits,
@@ -39,6 +39,9 @@ export interface PendingRedubCandidate {
   pauseAfterMs: number;
   impactSummary: string;
   activeTrack: 'A' | 'B';
+  audioDataUrl: string;
+  durationMs: number;
+  needsReview: boolean;
 }
 
 function editableUnit(unit: DraftUnit): DemoUnitExtended {
@@ -124,6 +127,23 @@ export const useEditorStore = defineStore('editor', () => {
   const undoStack = ref<UndoSnapshot[]>([]);
   const annotations = ref<AnnotationBox[]>([]);
   const pendingRedub = ref<PendingRedubCandidate | null>(null);
+
+  // Invalidate even when LessonDesk isn't mounted. Changing A → B → A must
+  // reject in-flight A responses, and revocation must stop existing playback.
+  watch([() => session.selectedSpeakerId, () => session.selectedSpeaker?.speakerRev,
+    () => session.selectedSpeaker?.authorized], () => {
+    contentVersion.value++;
+    isPlaying.value = false;
+    pendingRedub.value = null;
+    for (const slide of session.slides) slide.sampleGenerated = false;
+    for (const unit of units.value) {
+      if (!unit.audioDataUrl) continue;
+      delete unit.audioDataUrl;
+      unit.peaks = [];
+      unit.duration_ms = Math.max(2400, Array.from(unit.tts_input || unit.narration).length * 190);
+    }
+    impactNotice.value = null;
+  }, { flush: 'sync' });
 
   // Real unit-duration timeline (never fixed 8s per unit)
   const timeline = computed<TimelineSpan[]>(() => {
@@ -733,7 +753,8 @@ export const useEditorStore = defineStore('editor', () => {
     if (patch.triggerWord !== undefined) box.triggerWord = patch.triggerWord;
   }
 
-  function startSegmentRedub(unitId: string, tone: VoiceTone, speed: number, pauseAfterMs: number) {
+  function startSegmentRedub(unitId: string, tone: VoiceTone, speed: number, pauseAfterMs: number,
+    audioDataUrl: string, durationMs: number, needsReview: boolean) {
     const unit = units.value.find((u) => u.id === unitId);
     if (!unit || unit.locked || readOnly.value) return;
     pendingRedub.value = {
@@ -743,17 +764,22 @@ export const useEditorStore = defineStore('editor', () => {
       pauseAfterMs,
       impactSummary: `局部重做仅影响第 ${unit.page} 页当前语段（语气：${tone}，语速：${speed}x）`,
       activeTrack: 'B',
+      audioDataUrl, durationMs, needsReview,
     };
   }
 
   function acceptPendingRedub() {
-    if (!pendingRedub.value) return;
-    const unit = units.value.find((u) => u.id === pendingRedub.value?.unitId);
+    const candidate = pendingRedub.value;
+    if (!candidate) return;
+    const unit = units.value.find((u) => u.id === candidate.unitId);
     if (unit && !unit.locked && !readOnly.value) {
-      unit.reference = pendingRedub.value.tone;
-      unit.speed = pendingRedub.value.speed;
-      unit.pause_after_ms = pendingRedub.value.pauseAfterMs;
+      unit.reference = candidate.tone;
+      unit.speed = candidate.speed;
+      unit.pause_after_ms = candidate.pauseAfterMs;
       invalidateUnit(unit);
+      setUnitAudio(unit.id, candidate.audioDataUrl, candidate.durationMs);
+      const slide = session.slides.find((s) => s.page === unit.page);
+      if (slide) slide.sampleGenerated = units.value.filter((u) => u.page === unit.page).every((u) => !!u.audioDataUrl);
       impactNotice.value = `已沿用新版试听参数（第 ${unit.page} 页）`;
     }
     pendingRedub.value = null;

@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import type { DemoSlideMeta } from '../../fixtures/demoCourse';
-import type { VoiceTone } from '../../ipc/types';
 import { useEditorStore } from '../../stores/editor';
 import { useImportSessionStore } from '../../stores/session';
 
@@ -9,10 +8,12 @@ const props = defineProps<{
   slide: DemoSlideMeta | null;
   mode: 'script' | 'sample';
   canSynthesizeVoice: boolean;
+  synthesizing?: boolean;
 }>();
 
 const emit = defineEmits<{
   openSpeaker: [trigger: HTMLElement | null];
+  redub: [id: string, speed: number, pause: number];
 }>();
 
 const editor = useEditorStore();
@@ -50,9 +51,17 @@ const bottomSpacerHeight = computed(
 );
 
 // Sample-mode segment tuning controls
-const adjustTone = ref<VoiceTone>('emphasis');
 const adjustSpeed = ref(1.0);
 const adjustPauseMs = ref(500);
+watch(() => editor.selectedUnit, unit => {
+  editor.discardPendingRedub();
+  adjustSpeed.value = unit?.speed ?? 1;
+  adjustPauseMs.value = unit?.pause_after_ms ?? 500;
+}, { immediate: true });
+const comparisonAudio = ref<HTMLAudioElement | null>(null);
+watch(() => editor.isPlaying, playing => { if (playing) comparisonAudio.value?.pause(); });
+const comparisonSrc = computed(() => editor.pendingRedub?.activeTrack === 'A'
+  ? editor.selectedUnit?.audioDataUrl : editor.pendingRedub?.audioDataUrl);
 
 function handleListScroll(e: Event) {
   const el = e.target as HTMLElement;
@@ -94,12 +103,7 @@ function onTtsInput(unitId: string, event: Event) {
 
 function triggerSegmentRedub() {
   if (!editor.selectedUnit || !props.canSynthesizeVoice) return;
-  editor.startSegmentRedub(
-    editor.selectedUnit.id,
-    adjustTone.value,
-    adjustSpeed.value,
-    adjustPauseMs.value
-  );
+  emit('redub', editor.selectedUnit.id, adjustSpeed.value, adjustPauseMs.value);
 }
 </script>
 
@@ -271,13 +275,8 @@ function triggerSegmentRedub() {
       <div class="tune-grid">
         <label class="tune-field">
           <span>语气</span>
-          <select v-model="adjustTone" class="mini-select">
-            <option value="neutral">平稳</option>
-            <option value="explanation">讲解</option>
-            <option value="emphasis">强调</option>
-            <option value="question">提问</option>
-            <option value="terms">术语清晰</option>
-            <option value="closing">收束</option>
+          <select disabled class="mini-select" aria-label="当前授权参考句的语气">
+            <option value="neutral">平稳（单参考句）</option>
           </select>
         </label>
         <label class="tune-field">
@@ -295,10 +294,10 @@ function triggerSegmentRedub() {
           v-if="canSynthesizeVoice"
           type="button"
           class="btn-secondary"
-          :disabled="editor.readOnly || editor.selectedUnit.locked"
+          :disabled="editor.readOnly || editor.selectedUnit.locked || synthesizing"
           @click="triggerSegmentRedub"
         >
-          局部重做本段（模拟）
+          局部重做本段
         </button>
         <button
           v-else
@@ -312,16 +311,20 @@ function triggerSegmentRedub() {
 
       <div v-if="editor.pendingRedub" class="ab-box">
         <div class="muted">{{ editor.pendingRedub.impactSummary }}</div>
+        <span v-if="editor.pendingRedub.needsReview" class="muted">转写存在差异，请先试听核对。</span>
+        <audio v-if="comparisonSrc" ref="comparisonAudio" :key="editor.pendingRedub.activeTrack" :src="comparisonSrc" controls
+          style="width: 100%" aria-label="本段试听比较" @play="editor.isPlaying = false" />
         <div class="ab-actions">
           <button
             type="button"
             class="btn-ghost"
+            :disabled="!editor.selectedUnit.audioDataUrl"
             @click="editor.pendingRedub.activeTrack = editor.pendingRedub.activeTrack === 'A' ? 'B' : 'A'"
           >
             切换 A/B 试听（当前：{{ editor.pendingRedub.activeTrack }} 版）
           </button>
           <button type="button" class="btn-primary" @click="editor.acceptPendingRedub()">
-            沿用这版
+            沿用新版 B
           </button>
           <button type="button" class="btn-ghost" @click="editor.discardPendingRedub()">
             放弃

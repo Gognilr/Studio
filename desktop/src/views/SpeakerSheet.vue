@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { isTauriRuntime } from '../ipc/client';
 import { useImportSessionStore } from '../stores/session';
 
 const props = defineProps<{
@@ -17,9 +18,35 @@ const step = ref<'choose' | 'create' | 'verify' | 'preview'>('choose');
 const newName = ref('');
 const newRefText = ref('');
 const authorizedConfirm = ref(false);
-const noiseWarning = ref(false);
+const desktop = isTauriRuntime();
+const recording = ref<File | null>(null);
+const previewUrl = ref('');
+const operatorName = ref('');
+const saving = ref(false);
+const errorMessage = ref('');
+const ready = computed(() => Boolean(desktop && !saving.value && recording.value &&
+  newName.value.trim() && newRefText.value.trim() && operatorName.value.trim() && authorizedConfirm.value));
+watch([recording, newName, newRefText, operatorName], () => { authorizedConfirm.value = false; }, { flush: 'sync' });
+
+function chooseRecording(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
+  previewUrl.value = '';
+  recording.value = null;
+  errorMessage.value = '';
+  if (!file) return;
+  if (!/\.wav$/i.test(file.name) || file.size < 44 || file.size > 8 * 1024 * 1024) {
+    errorMessage.value = '请选择不超过 8 MiB 的 PCM16 WAV 录音。';
+    input.value = '';
+    return;
+  }
+  recording.value = file;
+  previewUrl.value = URL.createObjectURL(file);
+}
 
 function closeAndRestoreFocus() {
+  if (saving.value) return;
   emit('close');
   props.triggerEl?.focus();
 }
@@ -31,27 +58,48 @@ function handleKeydown(e: KeyboardEvent) {
   }
 }
 
-function saveNewSpeaker() {
-  if (!authorizedConfirm.value || noiseWarning.value) return;
-  session.addSpeaker({
-    name: newName.value.trim() || '自定义讲师',
-    role: '本机授权录音 · 单参考句即可',
-    authorized: true,
-    referenceText: newRefText.value.trim(),
-    sampleDurationMs: 5600,
-    noiseWarning: false,
-  });
-  closeAndRestoreFocus();
+async function saveNewSpeaker() {
+  if (!ready.value || !recording.value) return;
+  saving.value = true;
+  errorMessage.value = '';
+  let saved = false;
+  try {
+    const bytes = await recording.value.arrayBuffer();
+    saved = await session.syncSpeakerImportToBackend({
+      name: newName.value.trim(), role: '本次会话 · 本机授权录音',
+      authorized: authorizedConfirm.value, referenceText: newRefText.value.trim(), noiseWarning: false,
+    }, operatorName.value.trim(), Array.from(new Uint8Array(bytes)));
+    if (!saved) errorMessage.value = session.lastBackendError ?? '未保存授权录音，请重新核对。';
+  } catch {
+    errorMessage.value = '无法读取录音或确认授权，请重新选择本机 WAV 文件。';
+  } finally {
+    saving.value = false;
+  }
+  if (saved) closeAndRestoreFocus();
+}
+
+async function revoke(id: string) {
+  if (saving.value) return;
+  saving.value = true;
+  errorMessage.value = '';
+  try {
+    if (!(await session.revokeSpeakerInBackend(id))) {
+      errorMessage.value = session.lastBackendError ?? '撤销失败，请重试。';
+    }
+  } finally {
+    saving.value = false;
+  }
 }
 
 function chooseExisting(id: string) {
+  if (saving.value || !session.speakers.some(s => s.id === id && s.authorized)) return;
   session.selectedSpeakerId = id;
   session.speakerDeferred = false;
   closeAndRestoreFocus();
 }
 
 function handleVoiceOnly() {
-  session.enterVoiceOnlyMode();
+  // The parent saves any open project before switching surfaces.
   emit('enterVoiceOnly');
   closeAndRestoreFocus();
 }
@@ -62,6 +110,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
   window.removeEventListener('keydown', handleKeydown);
 });
 </script>
@@ -79,14 +128,16 @@ onBeforeUnmount(() => {
       <header class="modal-header">
         <div>
           <h2 id="speaker-sheet-title" class="modal-title">声音中心</h2>
-          <p class="modal-sub">选择本人或已取得授权的录音，用于本机离线配音，不要求凑齐六种语气。</p>
+          <p class="modal-sub">仅可使用本人或已授权的录音。授权仅本次会话有效，重启后需重新导入。</p>
         </div>
         <button type="button" class="btn-ghost" aria-label="关闭声音中心" @click="closeAndRestoreFocus">
           关闭
         </button>
       </header>
 
-      <div class="modal-body">
+      <div class="modal-body" :inert="saving">
+        <p v-if="!desktop" class="warn-box" role="status">浏览器仅供预览。录音授权和离线合成请使用桌面端。</p>
+        <p v-if="errorMessage" class="warn-box" role="alert">{{ errorMessage }}</p>
         <div class="step-tabs" role="tablist">
           <button type="button" class="btn-ghost" :class="{ active: step === 'choose' }" @click="step = 'choose'">
             1. 已有讲师
@@ -103,11 +154,13 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="step === 'choose'" class="speaker-list">
+          <p v-if="!session.speakers.length" class="muted">尚未添加讲师。请选「录音导入」，准备一段 3 至 10 秒的完整参考句。</p>
           <div v-for="spk in session.speakers" :key="spk.id" class="speaker-row">
             <div>
               <strong>{{ spk.name }}</strong>
               <p class="muted">{{ spk.role }} · 参考句：{{ spk.referenceText }}</p>
             </div>
+            <button type="button" class="btn-ghost" @click="revoke(spk.id)">撤销授权</button>
             <button type="button" class="btn-secondary" @click="chooseExisting(spk.id)">
               选用此声音
             </button>
@@ -124,13 +177,9 @@ onBeforeUnmount(() => {
         <div v-else-if="step === 'create'" class="form-stack">
           <label class="field-label" for="spk-name">讲师名称</label>
           <input id="spk-name" v-model="newName" type="text" class="text-input" />
-          <label class="checkbox-row">
-            <input v-model="noiseWarning" type="checkbox" />
-            <span>模拟「录音过短或噪声过大」提示</span>
-          </label>
-          <div v-if="noiseWarning" class="warn-box" role="alert">
-            这段没有完整清晰的句子，请重新选段后再试听保存。
-          </div>
+          <label class="field-label" for="spk-recording">参考句录音（3 至 10 秒，PCM16 WAV，最多 8 MiB）</label>
+          <input id="spk-recording" type="file" accept=".wav,audio/wav" :disabled="!desktop" @change="chooseRecording" />
+          <span v-if="recording" class="muted">已选：{{ recording.name }}</span>
         </div>
 
         <div v-else-if="step === 'verify'" class="form-stack">
@@ -139,16 +188,20 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-else class="form-stack">
-          <p class="muted">试听参考句（演示模式不输出真实音频）：{{ newRefText }}</p>
+          <p class="muted">试听参考句：{{ newRefText || '请先核对录音文字' }}</p>
+          <audio v-if="previewUrl" :src="previewUrl" controls preload="metadata" aria-label="参考录音试听" />
+          <p v-else class="muted">请先导入录音并填写讲师名称。</p>
+          <label class="field-label" for="spk-operator">授权确认人</label>
+          <input id="spk-operator" v-model="operatorName" type="text" class="text-input" maxlength="80" />
           <label class="checkbox-row">
             <input v-model="authorizedConfirm" type="checkbox" />
-            <span>我确认该录音为本人或已取得明确授权，仅用于本机配音</span>
+            <span>我确认文字与录音一致，录音为本人或已获明确授权，仅用于本机配音</span>
           </label>
         </div>
       </div>
 
       <footer class="modal-footer">
-        <button type="button" class="btn-ghost" @click="session.deferSpeaker(); closeAndRestoreFocus()">
+        <button type="button" class="btn-ghost" :disabled="saving" @click="session.deferSpeaker(); closeAndRestoreFocus()">
           稍后添加
         </button>
         <button
@@ -163,10 +216,10 @@ onBeforeUnmount(() => {
           v-else
           type="button"
           class="btn-primary"
-          :disabled="!authorizedConfirm || noiseWarning"
+          :disabled="!ready"
           @click="saveNewSpeaker"
         >
-          保存声音配置
+          {{ saving ? '正在核对录音…' : '保存声音配置' }}
         </button>
       </footer>
     </div>

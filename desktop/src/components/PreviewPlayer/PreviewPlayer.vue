@@ -15,6 +15,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   togglePlay: [];
+  segmentEnded: [id: string];
   setRate: [rate: 0.75 | 1 | 1.25 | 1.5];
   toggleSubtitles: [];
   setSubtitleMode: [mode: 'soft_track' | 'burned'];
@@ -44,8 +45,7 @@ const pageAnnotations = computed(() =>
 );
 
 const canPlay = computed(() => {
-  if (props.mode !== 'sample') return true;
-  return Boolean(props.slide?.sampleGenerated && props.unit?.audioDataUrl);
+  return Boolean(props.slide?.sampleGenerated && props.unit?.audioDataUrl?.startsWith('data:audio/wav;base64,'));
 });
 
 const brushTools: Array<{ kind: AnnotationKind; label: string }> = [
@@ -152,83 +152,78 @@ function toPlayableAudioUrl(dataUrl: string): string {
   return activeBlobUrl;
 }
 
+let playAttempt = 0;
+let playingUnit = '';
+let playingSource = '';
+
 function stopAudioPlayback() {
+  playAttempt++;
+  playingUnit = '';
+  playingSource = '';
   if (audioRef.value) {
     audioRef.value.pause();
     audioRef.value.currentTime = 0;
+    audioRef.value.removeAttribute('src');
   }
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    window.speechSynthesis.cancel();
-  }
+  revokeActiveBlobUrl();
 }
 
 function handleAudioEnded() {
-  if (props.isPlaying) {
-    emit('togglePlay');
+  if (props.isPlaying && playingUnit && playingUnit === props.unit?.id) {
+    emit('segmentEnded', playingUnit);
   }
 }
 
 function handleAudioError() {
-  if (!props.isPlaying) return;
+  if (!props.isPlaying || !playingUnit || playingUnit !== props.unit?.id) return;
   const code = audioRef.value?.error?.code;
   audioError.value = `音频解码或播放失败（错误码 ${code ?? 'unknown'}），请重新生成本页试听。`;
   emit('togglePlay');
 }
 
 watch(
-  [() => props.isPlaying, () => props.unit?.id, () => props.unit?.audioDataUrl, () => props.playbackRate],
-  ([playing, , audioUrl, rate]) => {
-    stopAudioPlayback();
-    audioError.value = null;
-    if (!playing) return;
-
-    if (audioUrl && audioRef.value) {
-      try {
-        const playableUrl = toPlayableAudioUrl(audioUrl);
-        audioRef.value.src = playableUrl;
-        audioRef.value.muted = false;
-        audioRef.value.volume = 1.0;
-        audioRef.value.playbackRate = rate;
-        audioRef.value.load();
-        const playPromise = audioRef.value.play();
-        if (playPromise && typeof playPromise.catch === 'function') {
-          playPromise.catch((err: unknown) => {
-            const msg = err instanceof Error ? err.message : String(err);
-            audioError.value = `浏览器阻止或无法播放音频：${msg}`;
-            if (props.isPlaying) emit('togglePlay');
-          });
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        audioError.value = `音频装载失败：${msg}`;
-        if (props.isPlaying) emit('togglePlay');
-      }
+  [() => props.isPlaying, () => props.unit?.id, () => props.unit?.audioDataUrl, canPlay],
+  ([playing, id, audioUrl, ready]) => {
+    const audio = audioRef.value;
+    if (!id || !audioUrl || !ready || !audio) {
+      stopAudioPlayback();
       return;
     }
-
-    // Fallback in script mode when no synthesized WAV exists yet
-    const narration = props.unit?.narration;
-    if (
-      props.mode !== 'sample' &&
-      narration?.trim() &&
-      typeof window !== 'undefined' &&
-      'speechSynthesis' in window &&
-      typeof SpeechSynthesisUtterance !== 'undefined'
-    ) {
-      const utter = new SpeechSynthesisUtterance(narration);
-      utter.lang = 'zh-CN';
-      utter.rate = rate;
-      utter.onend = () => {
-        if (props.isPlaying) emit('togglePlay');
-      };
-      window.speechSynthesis.speak(utter);
+    if (id !== playingUnit || audioUrl !== playingSource) stopAudioPlayback();
+    if (!playing) {
+      playAttempt++;
+      audio.pause();
+      return;
+    }
+    audioError.value = null;
+    const attempt = ++playAttempt;
+    try {
+      if (playingSource !== audioUrl || audio.ended) {
+        playingUnit = id;
+        playingSource = audioUrl;
+        audio.src = toPlayableAudioUrl(audioUrl);
+        audio.load();
+      }
+      audio.muted = false;
+      audio.volume = 1.0;
+      audio.playbackRate = props.playbackRate;
+      audio.play()?.catch(() => {
+        if (attempt !== playAttempt || !props.isPlaying) return;
+        audioError.value = '音频未能播放，请检查本机输出或重新生成。';
+        emit('togglePlay');
+      });
+    } catch {
+      audioError.value = '音频装载失败，请重新生成。';
+      emit('togglePlay');
     }
   }
 );
+watch(() => props.playbackRate, rate => {
+  if (audioRef.value) audioRef.value.playbackRate = rate;
+});
 
 onBeforeUnmount(() => {
   stopAudioPlayback();
-  revokeActiveBlobUrl();
 });
 </script>
 

@@ -129,7 +129,7 @@ describe('M1 Interactive Flows (ZK-05 to ZK-08)', () => {
     expect(editor.units[0]!.narration).toBe(origText);
     expect(editor.saveMessage).toContain('不落盘');
 
-    // Space inside textarea does NOT toggle playback; Space on window DOES
+    // Neither typing nor a global shortcut may invoke a default OS/browser voice.
     const desk = mount(LessonDesk, {
       props: { mode: 'script' },
       attachTo: document.body,
@@ -140,7 +140,7 @@ describe('M1 Interactive Flows (ZK-05 to ZK-08)', () => {
     expect(editor.isPlaying).toBe(false);
 
     window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space' }));
-    expect(editor.isPlaying).toBe(true);
+    expect(editor.isPlaying).toBe(false);
     desk.unmount();
 
     // 155-unit stress fixture renders windowed subset cleanly

@@ -44,7 +44,6 @@ export interface LegacySpeakerInputPayload {
   display_name: string;
   external_authorized_flag: boolean;
   reference_text: string;
-  reference_duration_ms: number;
   reference_audio_bytes: number[];
 }
 
@@ -53,7 +52,8 @@ export interface VerifiedSpeakerProfileResult {
   display_name: string;
   speaker_rev: number;
   operator_attested_by: string;
-  reference_sha256: string;
+  reference_text: string;
+  reference_audio_sha256: string;
   reference_duration_ms: number;
   revoked: boolean;
 }
@@ -123,7 +123,13 @@ export interface ExportDeliverResult {
   };
 }
 
-export interface SynthesizePreviewResult {
+export interface SpeakerBinding {
+  speaker_id: string;
+  speaker_rev: number;
+}
+
+export interface SynthesizePreviewResult extends SpeakerBinding {
+  needs_review: boolean;
   unit_id: string;
   page: number;
   audio_data_url: string;
@@ -131,7 +137,11 @@ export interface SynthesizePreviewResult {
   engine: string;
 }
 
-export interface AudioExportReceiptResult {
+export interface AudioExportReceiptResult extends SpeakerBinding {
+  script_sha256: string;
+  mp3_sha256: string;
+  unit_count: number;
+  output_dir: string;
   audio_sha256: string;
   duration_ms: number;
   script_chars: number;
@@ -405,54 +415,36 @@ export async function stageDeckImage(input: {
   return invoke<IpcResponse<SlideImageReceipt>>('deck_stage_image', { req: makeRequest(input) });
 }
 
+async function voiceCommand<T>(command: string, payload: unknown): Promise<IpcResponse<T>> {
+  const desktop = isTauriRuntime();
+  if (desktop) {
+    try {
+      return await invoke<IpcResponse<T>>(command, { req: makeRequest(payload) });
+    } catch {
+      // A rejected command is never a browser preview or a successful receipt.
+    }
+  }
+  return {
+    ok: false,
+    error: {
+      code: desktop ? 'VOICE_IPC_REJECTED' : 'DESKTOP_REQUIRED',
+      stage: 'voice', retryable: desktop, page: null, unit_id: null,
+      message: desktop ? '本机配音请求未完成，请检查桌面端版本和离线组件。' : '浏览器预览不支持授权或合成，请使用本机桌面端。',
+      action: '在桌面端检查离线组件', trace_id: desktop ? 'voice-ipc' : 'browser-preview',
+    },
+  };
+}
+
 export async function importSpeaker(payload: {
   input: LegacySpeakerInputPayload;
   operator_confirmed: boolean;
   operator_name: string;
 }): Promise<IpcResponse<VerifiedSpeakerProfileResult>> {
-  if (isTauriRuntime()) {
-    return invoke<IpcResponse<VerifiedSpeakerProfileResult>>('speaker_import', {
-      req: makeRequest(payload),
-    });
-  }
-  if (!payload.operator_confirmed) {
-    return {
-      ok: false,
-      error: {
-        code: 'SPEAKER_IMPORT_REJECTED',
-        stage: null,
-        retryable: false,
-        page: null,
-        unit_id: null,
-        message: '必须由操作员在应用内明确确认授权后才能导入讲师声音',
-        action: '请勾选授权确认并填写确认人',
-        trace_id: 'browser-preview',
-      },
-    };
-  }
-  return {
-    ok: true,
-    revision: null,
-    draft_seq: null,
-    data: {
-      id: payload.input.id,
-      display_name: payload.input.display_name,
-      speaker_rev: 1,
-      operator_attested_by: payload.operator_name,
-      reference_sha256: `preview-spk-sha-${payload.input.id}`,
-      reference_duration_ms: payload.input.reference_duration_ms,
-      revoked: false,
-    },
-  };
+  return voiceCommand('speaker_import', payload);
 }
 
 export async function revokeSpeaker(speakerId: string): Promise<IpcResponse<number>> {
-  if (isTauriRuntime()) {
-    return invoke<IpcResponse<number>>('speaker_revoke', {
-      req: makeRequest({ speaker_id: speakerId }),
-    });
-  }
-  return { ok: true, revision: null, draft_seq: null, data: 2 };
+  return voiceCommand('speaker_revoke', { speaker_id: speakerId });
 }
 
 export async function storeModelKey(
@@ -706,76 +698,20 @@ export async function deliverExportBundle(payload: {
   };
 }
 
-export async function synthesizePreviewAudio(payload: {
+export async function synthesizePreviewAudio(payload: SpeakerBinding & {
   unit_id: string;
   page: number;
   text: string;
   speed?: number;
 }): Promise<IpcResponse<SynthesizePreviewResult>> {
-  const reqBody = {
-    unit_id: payload.unit_id,
-    page: payload.page,
-    text: payload.text,
-    speed: payload.speed ?? 1.0,
-  };
-  if (isTauriRuntime()) {
-    return invoke<IpcResponse<SynthesizePreviewResult>>('media_synthesize_preview', {
-      req: makeRequest(reqBody),
-    });
-  }
-  const estMs = Math.max(1500, Math.min(30000, payload.text.trim().length * 180));
-  return {
-    ok: true,
-    revision: null,
-    draft_seq: null,
-    data: {
-      unit_id: payload.unit_id,
-      page: payload.page,
-      audio_data_url: 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=',
-      duration_ms: estMs,
-      engine: 'browser_preview',
-    },
-  };
+  return voiceCommand('media_synthesize_preview', { ...payload, speed: payload.speed ?? 1.0 });
 }
 
-export async function exportStandaloneAudio(payload: {
-  receipt_guard_passed: boolean;
-  audio_bytes: number[];
-  duration_ms: number;
-  peak_amplitude: number;
+export async function exportStandaloneAudio(payload: SpeakerBinding & {
   full_script: string;
+  glossary: string;
 }): Promise<IpcResponse<AudioExportReceiptResult>> {
-  if (isTauriRuntime()) {
-    return invoke<IpcResponse<AudioExportReceiptResult>>('media_export_audio', {
-      req: makeRequest(payload),
-    });
-  }
-  if (!payload.receipt_guard_passed || !payload.full_script.trim() || payload.duration_ms <= 0) {
-    return {
-      ok: false,
-      error: {
-        code: 'STANDALONE_AUDIO_BLOCKED',
-        stage: 'audio_export',
-        retryable: false,
-        page: null,
-        unit_id: null,
-        message: '独立配音回执校验未通过或讲稿为空',
-        action: '请先完成自检与讲稿输入',
-        trace_id: 'browser-preview',
-      },
-    };
-  }
-  return {
-    ok: true,
-    revision: null,
-    draft_seq: null,
-    data: {
-      audio_sha256: `preview-audio-sha-${payload.full_script.length}`,
-      duration_ms: payload.duration_ms,
-      script_chars: payload.full_script.length,
-      verified: true,
-    },
-  };
+  return voiceCommand('media_export_audio', payload);
 }
 
 export async function inspectLegacyProject(

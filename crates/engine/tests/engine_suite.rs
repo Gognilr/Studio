@@ -42,7 +42,24 @@ fn registry_rejects_untrusted_course_executable_and_verifies_real_manifest() {
 
 #[tokio::test]
 async fn managed_runner_executes_fixture_worker_and_enforces_receipt_and_lock() {
+    // Relaunch this test binary as the isolated worker. No reliance on a PATH
+    // interpreter (python3 is a Microsoft Store alias on many Windows machines).
+    const NAME: &str = "managed_runner_executes_fixture_worker_and_enforces_receipt_and_lock";
+    if std::env::args()
+        .skip(1)
+        .eq(["--exact", NAME, "--nocapture"])
+        && fs::read_to_string("worker.request").is_ok_and(|value| value == NAME)
+    {
+        use std::io::Write;
+        fs::File::create_new("ok.receipt.json")
+            .unwrap()
+            .write_all(b"ok")
+            .unwrap();
+        println!("hello-worker");
+        return;
+    }
     let dir = tempdir().unwrap();
+    fs::write(dir.path().join("worker.request"), NAME).unwrap();
     let receipt = dir.path().join("ok.receipt.json");
     let lock_path = dir.path().join("job.lock");
     let _lock = ProcessLock::acquire(&lock_path).unwrap();
@@ -51,14 +68,8 @@ async fn managed_runner_executes_fixture_worker_and_enforces_receipt_and_lock() 
     let res = run_managed_command(
         RunnerOptions {
             command: ManagedCommand::FixtureWorker,
-            executable: "python3".into(),
-            args: vec![
-                "-c".into(),
-                format!(
-                    "open(r'{}', 'w').write('ok'); print('hello-worker')",
-                    receipt.display()
-                ),
-            ],
+            executable: std::env::current_exe().unwrap(),
+            args: vec!["--exact".into(), NAME.into(), "--nocapture".into()],
             cwd: dir.path().to_path_buf(),
             timeout_ms: 5000,
             max_log_bytes: 4096,
@@ -128,8 +139,11 @@ fn speaker_registry_ignores_external_bool_and_blocks_revoked_jobs() {
         display_name: "林老师".into(),
         external_authorized_flag: true, // MUST be ignored without operator attestation
         reference_text: "欢迎参加工业现场安全巡检课程。".into(),
-        reference_duration_ms: 5200,
-        reference_audio_bytes: vec![1, 2, 3, 4],
+        reference_audio_bytes: studio_media::audio_export::mono_wave(
+            8000,
+            &[0, 10, 0, 246].repeat(20800),
+        )
+        .unwrap(),
     };
 
     assert!(matches!(
@@ -137,10 +151,17 @@ fn speaker_registry_ignores_external_bool_and_blocks_revoked_jobs() {
         Err(SpeakerAuthorizationError::MissingOperatorAttestation)
     ));
 
+    let mut malformed = input.clone();
+    malformed.reference_audio_bytes = vec![1, 2, 3, 4];
+    assert!(matches!(
+        reg.import_with_attestation(malformed, true, "admin-local"),
+        Err(SpeakerAuthorizationError::InvalidReferenceAudio)
+    ));
     let profile = reg
         .import_with_attestation(input, true, "admin-local")
         .unwrap();
     assert_eq!(profile.speaker_rev, 1);
+    assert_eq!(profile.reference_duration_ms, 5200);
     assert!(reg.verify_active_for_job("spk-1", 1).is_ok());
 
     let new_rev = reg.revoke("spk-1").unwrap();

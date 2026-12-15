@@ -24,8 +24,7 @@ use studio_jobs::{
     IPC_PROTOCOL_VERSION,
 };
 use studio_media::{
-    run_machine_qc, select_representative_units, verify_standalone_audio, AudioExportInput,
-    AudioExportReceipt, QcCheckInput, QcReport, SampleManifest,
+    run_machine_qc, select_representative_units, QcCheckInput, QcReport, SampleManifest,
 };
 use studio_models::{CredentialRecord, CredentialVault, OutboundScopeRequest, ScopeGrant};
 use studio_store::legacy::{inspect_legacy_project, LegacyProjectInspection};
@@ -194,14 +193,16 @@ pub struct ExportDeliverResult {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SynthesizePreviewBody {
+    pub speaker_id: String,
+    pub speaker_rev: u32,
     pub unit_id: String,
     pub page: u32,
     pub text: String,
     #[serde(default = "default_preview_speed")]
-    pub speed: f32,
+    pub speed: f64,
 }
 
-fn default_preview_speed() -> f32 {
+fn default_preview_speed() -> f64 {
     1.0
 }
 
@@ -212,16 +213,19 @@ pub struct SynthesizePreviewResult {
     pub audio_data_url: String,
     pub duration_ms: u64,
     pub engine: String,
+    pub speaker_id: String,
+    pub speaker_rev: u32,
+    pub needs_review: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StandaloneAudioExportBody {
-    pub receipt_guard_passed: bool,
-    pub audio_bytes: Vec<u8>,
-    pub duration_ms: u64,
-    pub peak_amplitude: f32,
+    pub speaker_id: String,
+    pub speaker_rev: u32,
     pub full_script: String,
+    #[serde(default)]
+    pub glossary: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -782,6 +786,14 @@ async fn speaker_import(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<SpeakerImportBody>,
 ) -> Result<IpcResponse<VerifiedSpeakerProfile>, String> {
+    if req.v != IPC_PROTOCOL_VERSION {
+        return Ok(IpcResponse::failure(
+            "INVALID_REQUEST",
+            "讲师请求版本不匹配。".to_string(),
+            false,
+            None,
+        ));
+    }
     let mut reg = state
         .speakers
         .lock()
@@ -806,6 +818,14 @@ async fn speaker_revoke(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<SpeakerRevokeBody>,
 ) -> Result<IpcResponse<u32>, String> {
+    if req.v != IPC_PROTOCOL_VERSION {
+        return Ok(IpcResponse::failure(
+            "INVALID_REQUEST",
+            "讲师请求版本不匹配。".to_string(),
+            false,
+            None,
+        ));
+    }
     let mut reg = state
         .speakers
         .lock()
@@ -976,202 +996,140 @@ async fn export_deliver_bundle(
     }
 }
 
-#[allow(unused_variables)]
-fn synthesize_preview_wav_bytes(
-    data_dir: &std::path::Path,
-    unit_id: &str,
-    page: u32,
-    text: &str,
-    speed: f32,
-) -> Result<(Vec<u8>, u64, String), String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err("当前页讲稿为空，无法合成试听语音".to_string());
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let preview_dir = data_dir.join("previews");
-        std::fs::create_dir_all(&preview_dir).map_err(|e| e.to_string())?;
-        let safe_id: String = unit_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        let txt_path = preview_dir.join(format!("p{page}_{safe_id}.txt"));
-        let wav_path = preview_dir.join(format!("p{page}_{safe_id}.wav"));
-        std::fs::write(&txt_path, trimmed.as_bytes()).map_err(|e| e.to_string())?;
-
-        // Map playback speed (0.75..1.5) to Windows SAPI rate (-3..4)
-        let sapi_rate = ((speed - 1.0) * 8.0).round().clamp(-4.0, 4.0) as i32;
-        let ps_script = r#"
-param([string]$TxtPath, [string]$WavPath, [int]$Rate)
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Speech
-$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
-$voices = $synth.GetInstalledVoices() | Where-Object { $_.Enabled }
-$zh = $voices | Where-Object { $_.VoiceInfo.Culture.Name -like 'zh*' } | Select-Object -First 1
-if ($zh) {
-  $synth.SelectVoice($zh.VoiceInfo.Name)
-  Write-Output ("VOICE:" + $zh.VoiceInfo.Name)
-} else {
-  $first = $voices | Select-Object -First 1
-  if ($first) {
-    $synth.SelectVoice($first.VoiceInfo.Name)
-    Write-Output ("VOICE:" + $first.VoiceInfo.Name)
-  }
-}
-$synth.Volume = 100
-$synth.Rate = $Rate
-$text = [System.IO.File]::ReadAllText($TxtPath, [System.Text.Encoding]::UTF8)
-$synth.SetOutputToWaveFile($WavPath)
-$synth.Speak($text)
-$synth.SetOutputToNull()
-$synth.Dispose()
-"#;
-        let ps_path = preview_dir.join("synth_preview.ps1");
-        std::fs::write(&ps_path, ps_script.as_bytes()).map_err(|e| e.to_string())?;
-
-        let output = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&ps_path)
-            .arg("-TxtPath")
-            .arg(&txt_path)
-            .arg("-WavPath")
-            .arg(&wav_path)
-            .arg("-Rate")
-            .arg(sapi_rate.to_string())
-            .output()
-            .map_err(|e| format!("无法启动 Windows 语音合成: {e}"))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("语音合成失败: {}", stderr.trim()));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let voice_name = stdout
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("VOICE:"))
-            .unwrap_or("System.Speech")
-            .to_string();
-
-        let wav_bytes = std::fs::read(&wav_path).map_err(|e| e.to_string())?;
-        if wav_bytes.len() < 44 {
-            return Err("生成的 WAV 文件不完整".to_string());
-        }
-        let byte_rate =
-            u32::from_le_bytes([wav_bytes[28], wav_bytes[29], wav_bytes[30], wav_bytes[31]]) as u64;
-        let data_offset = wav_bytes
-            .windows(4)
-            .position(|w| w == b"data")
-            .map(|pos| pos + 8)
-            .unwrap_or(44)
-            .min(wav_bytes.len());
-        let pcm = &wav_bytes[data_offset..];
-        let peak = pcm
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
-            .max()
-            .unwrap_or(0);
-        if peak == 0 {
-            return Err(format!(
-                "语音引擎（{voice_name}）生成了静音音频，请检查 Windows 设置 → 时间和语言 → 语音 是否已安装中文语音包"
-            ));
-        }
-        let data_len = pcm.len() as u64;
-        let duration_ms = if byte_rate > 0 {
-            (data_len * 1000) / byte_rate
-        } else {
-            (trimmed.chars().count() as u64)
-                .saturating_mul(180)
-                .max(1500)
-        };
-        Ok((
-            wav_bytes,
-            duration_ms.max(500),
-            format!("windows_sapi ({voice_name})"),
-        ))
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let est_ms = (trimmed.chars().count() as u64)
-            .saturating_mul(180)
-            .clamp(1500, 30_000);
-        Ok((
-            b"RIFF$\x00\x00\x00WAVEfmt ".to_vec(),
-            est_ms,
-            "stub_non_windows".to_string(),
-        ))
-    }
-}
-
 #[tauri::command]
 async fn media_synthesize_preview(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<SynthesizePreviewBody>,
 ) -> Result<IpcResponse<SynthesizePreviewResult>, String> {
-    let data_dir = state.data_dir.clone();
-    let unit_id = req.body.unit_id.clone();
-    let page = req.body.page;
-    let text = req.body.text.clone();
-    let speed = req.body.speed;
-
-    let res = tokio::task::spawn_blocking(move || {
-        synthesize_preview_wav_bytes(&data_dir, &unit_id, page, &text, speed)
-    })
+    use studio_engine::voice::{synthesize, VoiceMode, VoiceOutput, VoiceRequest};
+    let input = req.body;
+    if req.v != IPC_PROTOCOL_VERSION || input.unit_id.trim().is_empty() || input.page == 0 {
+        return Ok(IpcResponse::failure(
+            "INVALID_REQUEST",
+            "试听请求无效。".to_string(),
+            false,
+            None,
+        ));
+    }
+    let resources = app
+        .path()
+        .resource_dir()
+        .map_err(|_| "无法定位应用资源目录。".to_string())?;
+    match synthesize(
+        &resources,
+        &state.data_dir,
+        &state.speakers,
+        VoiceRequest {
+            speaker_id: &input.speaker_id,
+            speaker_rev: input.speaker_rev,
+            script: &input.text,
+            glossary: "",
+            speed: input.speed,
+            mode: VoiceMode::Preview,
+        },
+    )
     .await
-    .map_err(|e| e.to_string())?;
-
-    match res {
-        Ok((wav_bytes, duration_ms, engine)) => {
-            let b64 = encode_base64_std(&wav_bytes);
-            Ok(IpcResponse::success(
-                SynthesizePreviewResult {
-                    unit_id: req.body.unit_id,
-                    page,
-                    audio_data_url: format!("data:audio/wav;base64,{b64}"),
-                    duration_ms,
-                    engine,
-                },
-                None,
-                None,
-            ))
-        }
+    {
+        Ok(VoiceOutput::Preview {
+            wav,
+            duration_ms,
+            needs_review,
+        }) => Ok(IpcResponse::success(
+            SynthesizePreviewResult {
+                unit_id: input.unit_id,
+                page: input.page,
+                audio_data_url: format!("data:audio/wav;base64,{}", encode_base64_std(&wav)),
+                duration_ms,
+                engine: "本机 GPT-SoVITS".to_string(),
+                speaker_id: input.speaker_id,
+                speaker_rev: input.speaker_rev,
+                needs_review,
+            },
+            None,
+            None,
+        )),
+        Ok(_) => Err("收到错误的音频输出类型。".into()),
         Err(msg) => Ok(IpcResponse::failure(
             "PREVIEW_SYNTH_FAILED",
             msg,
             true,
-            Some("请检查 Windows 系统中文语音包或稍后重试"),
+            Some("请检查离线组件和已授权的讲师录音。"),
         )),
     }
 }
 
 #[tauri::command]
 async fn media_export_audio(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
     req: IpcRequest<StandaloneAudioExportBody>,
-) -> Result<IpcResponse<AudioExportReceipt>, String> {
-    match verify_standalone_audio(&AudioExportInput {
-        receipt_guard_passed: req.body.receipt_guard_passed,
-        audio_bytes: req.body.audio_bytes,
-        duration_ms: req.body.duration_ms,
-        peak_amplitude: req.body.peak_amplitude,
-        full_script: req.body.full_script,
-    }) {
-        Ok(receipt) => Ok(IpcResponse::success(receipt, None, None)),
-        Err(e) => Ok(IpcResponse::failure(
-            "STANDALONE_AUDIO_BLOCKED",
-            e.to_string(),
+) -> Result<IpcResponse<studio_engine::voice::PublishedAudio>, String> {
+    use studio_engine::voice::{synthesize, VoiceMode, VoiceOutput, VoiceRequest};
+    if req.v != IPC_PROTOCOL_VERSION {
+        return Ok(IpcResponse::failure(
+            "INVALID_REQUEST",
+            "配音请求版本不匹配。".to_string(),
             false,
-            Some("请先完成讲师自检与回执校验，并确保讲稿与音频非静音"),
+            None,
+        ));
+    }
+    let input = req.body;
+    let resources = app
+        .path()
+        .resource_dir()
+        .map_err(|_| "无法定位应用资源目录。".to_string())?;
+    match synthesize(
+        &resources,
+        &state.data_dir,
+        &state.speakers,
+        VoiceRequest {
+            speaker_id: &input.speaker_id,
+            speaker_rev: input.speaker_rev,
+            script: &input.full_script,
+            glossary: &input.glossary,
+            speed: 1.0,
+            mode: VoiceMode::Standalone,
+        },
+    )
+    .await
+    {
+        Ok(VoiceOutput::Standalone(receipt)) => Ok(IpcResponse::success(receipt, None, None)),
+        Ok(_) => Err("收到错误的音频输出类型。".into()),
+        Err(msg) => Ok(IpcResponse::failure(
+            "STANDALONE_AUDIO_BLOCKED",
+            msg,
+            true,
+            Some("请检查本机离线模型、授权录音和讲稿。"),
         )),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn audio_ipc_rejects_renderer_supplied_receipts_and_paths() {
+    let valid = serde_json::json!({"speaker_id":"test","speaker_rev":1,"full_script":"完整讲稿"});
+    assert!(serde_json::from_value::<StandaloneAudioExportBody>(valid.clone()).is_ok());
+    for (k, v) in [
+        ("receipt_guard_passed", serde_json::json!(true)),
+        (
+            "audio_bytes",
+            serde_json::json!([82, 73, 70, 70, 36, 0, 0, 0]),
+        ),
+        ("peak_amplitude", serde_json::json!(0.65)),
+        ("duration_ms", serde_json::json!(1000)),
+        ("output_path", serde_json::json!("fake")),
+    ] {
+        let mut body = valid.clone();
+        body[k] = v;
+        assert!(serde_json::from_value::<StandaloneAudioExportBody>(body).is_err());
+    }
+    assert!(
+        serde_json::from_value::<SynthesizePreviewBody>(serde_json::json!({
+            "unit_id":"u1","page":1,"text":"no speaker",
+        }))
+        .is_err()
+    );
 }
 
 #[tauri::command]

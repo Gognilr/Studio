@@ -14,6 +14,5 @@ sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-
-[dev-dependencies]
+studio-media.workspace = true
 tempfile.workspace = true

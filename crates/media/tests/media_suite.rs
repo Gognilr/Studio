@@ -173,8 +173,8 @@ fn qc_stops_at_pending_primary_review_and_standalone_audio_checks_receipt_guard(
 
     assert!(matches!(
         run_machine_qc(&QcCheckInput {
-            expected_plan_sha256: "abc".into(),
-            actual_plan_sha256: "abc".into(),
+            expected_plan_sha256: "a".repeat(64),
+            actual_plan_sha256: "a".repeat(64),
             video_decodable: true,
             black_frame_at_ms: Some(1200),
             expected_unit_ids: vec!["u1".into()],
@@ -185,8 +185,8 @@ fn qc_stops_at_pending_primary_review_and_standalone_audio_checks_receipt_guard(
     ));
 
     let report = run_machine_qc(&QcCheckInput {
-        expected_plan_sha256: "abc".into(),
-        actual_plan_sha256: "abc".into(),
+        expected_plan_sha256: "a".repeat(64),
+        actual_plan_sha256: "a".repeat(64),
         video_decodable: true,
         black_frame_at_ms: None,
         expected_unit_ids: vec!["u1".into()],
@@ -196,15 +196,37 @@ fn qc_stops_at_pending_primary_review_and_standalone_audio_checks_receipt_guard(
     .unwrap();
     assert_eq!(report.next_state, "pending_primary_review");
 
+    use studio_media::audio_export::{mono_wave, EngineAudioReport};
+    let wav = mono_wave(48000, &[0, 8, 0, 248].repeat(24000)).unwrap();
+    let report = EngineAudioReport {
+        status: "AUDIO_QC_PASSED".into(),
+        units: 1,
+        speaker_id: "spk-test".into(),
+        wav_sha256: "wrong".into(),
+        mp3_sha256: "wrong".into(),
+        seconds: 1.0,
+        human_naturalness_acceptance_claimed: false,
+        network_socket_connections: "blocked".into(),
+        downloads: 0,
+    };
+    let input = AudioExportInput {
+        report: &report,
+        wav: &wav,
+        mp3: &[1],
+        speaker_id: "spk-test",
+        unit_count: 1,
+        full_script: "完整讲稿",
+    };
+    assert_eq!(
+        verify_standalone_audio(&input).unwrap_err(),
+        AudioExportError::ReceiptGuardFailed
+    );
     assert_eq!(
         verify_standalone_audio(&AudioExportInput {
-            receipt_guard_passed: false,
-            audio_bytes: vec![1, 2, 3],
-            duration_ms: 3000,
-            peak_amplitude: 0.5,
-            full_script: "完整讲稿".into(),
+            wav: b"RIFF$\0\0\0",
+            ..input
         })
         .unwrap_err(),
-        AudioExportError::ReceiptGuardFailed
+        AudioExportError::InvalidAudioSignal
     );
 }

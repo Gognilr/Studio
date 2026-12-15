@@ -6,6 +6,7 @@ pub mod deck;
 pub mod registry;
 pub mod runner;
 pub mod speaker;
+pub mod voice;
 
 pub use cache::{CacheKeyInput, HierarchicalCache};
 pub use deck::{

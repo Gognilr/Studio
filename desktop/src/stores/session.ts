@@ -3,7 +3,6 @@ import { computed, ref, watch } from 'vue';
 import { buildScope, scopeProblem, scopeSha, serviceHost, type ScopeDraft } from '../ipc/scope';
 import {
   createDemoSlides,
-  createDemoSpeakers,
   type DemoSlideMeta,
   type DemoSpeakerProfile,
 } from '../fixtures/demoCourse';
@@ -71,7 +70,8 @@ export const useImportSessionStore = defineStore('importSession', () => {
   const outputDir = ref('E:\\StudioOutput\\工业现场安全巡检');
 
   // Speaker state
-  const speakers = ref<DemoSpeakerProfile[]>(createDemoSpeakers());
+  // These are in-memory desktop attestations, not fixtures or project data.
+  const speakers = ref<Array<DemoSpeakerProfile & { speakerRev: number }>>([]);
   const selectedSpeakerId = ref<string | null>(null);
   const speakerDeferred = ref(false);
 
@@ -106,7 +106,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
   );
 
   const canSynthesizeVoice = computed(
-    () => Boolean(selectedSpeaker.value && selectedSpeaker.value.authorized)
+    () => Boolean(isTauriRuntime() && selectedSpeaker.value?.authorized && selectedSpeaker.value.speakerRev > 0)
   );
 
   const missingImagePages = computed(() => slides.value.filter((s) => s.missingImage));
@@ -179,7 +179,6 @@ export const useImportSessionStore = defineStore('importSession', () => {
     scriptSource.value = 'local_notes';
     selectedSpeakerId.value = null;
     speakerDeferred.value = false;
-    speakers.value = speakers.value.filter((s) => !s.id.startsWith('spk-demo-'));
     pageScopes.value = [];
     revokeScope();
     lastBackendError.value = null;
@@ -201,9 +200,6 @@ export const useImportSessionStore = defineStore('importSession', () => {
     demoMode.value = true;
     voiceOnlyMode.value = false;
     deckLoaded.value = true;
-    if (!speakers.value.some((sp) => sp.id.startsWith('spk-demo-'))) {
-      speakers.value = [...createDemoSpeakers(), ...speakers.value];
-    }
     audience.value = '一线班组长与新入职巡检员';
     glossaryTerms.value = 'MCP, MPa, PPE';
     outputDir.value = 'E:\\StudioOutput\\工业现场安全巡检';
@@ -547,43 +543,45 @@ export const useImportSessionStore = defineStore('importSession', () => {
     }
   }
 
-  function addSpeaker(profile: Omit<DemoSpeakerProfile, 'id'>) {
-    const id = `spk-${Date.now()}`;
-    speakers.value.push({ id, ...profile });
-    selectedSpeakerId.value = id;
-    speakerDeferred.value = false;
-  }
-
   async function syncSpeakerImportToBackend(
-    profile: Omit<DemoSpeakerProfile, 'id'>,
+    profile: Omit<DemoSpeakerProfile, 'id' | 'sampleDurationMs'>,
     operatorName: string,
     referenceAudioBytes: number[]
   ): Promise<boolean> {
-    const id = `spk-${Date.now()}`;
+    const id = 'spk-' + crypto.randomUUID();
     const ticket = generation;
     const res = await importSpeaker({
       input: {
         id,
         display_name: profile.name,
-        external_authorized_flag: profile.authorized,
+        external_authorized_flag: false,
         reference_text: profile.referenceText,
-        reference_duration_ms: profile.sampleDurationMs || 8500,
         reference_audio_bytes: referenceAudioBytes,
       },
       operator_confirmed: profile.authorized,
       operator_name: operatorName,
     });
-    if (generation !== ticket) return false;
+    if (generation !== ticket) {
+      if (res.ok) await revokeSpeaker(id);
+      return false;
+    }
     if (!res.ok) {
       lastBackendError.value = res.error.message;
       return false;
     }
+    if (res.data.id !== id || res.data.revoked || !Number.isInteger(res.data.speaker_rev) ||
+        res.data.speaker_rev < 1 || res.data.reference_text !== profile.referenceText ||
+        !/^[0-9a-f]{64}$/.test(res.data.reference_audio_sha256) ||
+        !(res.data.reference_duration_ms >= 3000 && res.data.reference_duration_ms <= 10000)) {
+      lastBackendError.value = '讲师授权结果无效，请重新核对录音。';
+      await revokeSpeaker(id);
+      return false;
+    }
     speakers.value.push({
-      id: res.data.id,
-      ...profile,
-      authorized: !res.data.revoked,
+      id, ...profile, authorized: true, speakerRev: res.data.speaker_rev,
+      sampleDurationMs: res.data.reference_duration_ms,
     });
-    selectedSpeakerId.value = res.data.id;
+    selectedSpeakerId.value = id;
     speakerDeferred.value = false;
     lastBackendError.value = null;
     return true;
@@ -598,6 +596,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     const target = speakers.value.find((s) => s.id === speakerId);
     if (target) {
       target.authorized = false;
+      speakers.value = speakers.value.filter((s) => s.id !== speakerId);
     }
     if (selectedSpeakerId.value === speakerId) {
       selectedSpeakerId.value = null;
@@ -612,11 +611,12 @@ export const useImportSessionStore = defineStore('importSession', () => {
   }
 
   function enterVoiceOnlyMode() {
+    const speaker = selectedSpeakerId.value;
     resetProject();
+    selectedSpeakerId.value = speaker;
     voiceOnlyMode.value = true;
-    demoMode.value = true;
     deckLoaded.value = true;
-    deckTitle.value = '纯配音工作台（无 PPT 演示）';
+    deckTitle.value = '纯配音工作台（无 PPT）';
     slides.value = [];
   }
 
@@ -688,7 +688,6 @@ export const useImportSessionStore = defineStore('importSession', () => {
     replaceApiKey,
     testModelConnection,
     authorizeCurrentScope,
-    addSpeaker,
     syncSpeakerImportToBackend,
     revokeSpeakerInBackend,
     deferSpeaker,
