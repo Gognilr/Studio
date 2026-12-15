@@ -1,5 +1,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
+import { useEditorStore } from './editor';
+import { useImportSessionStore } from './session';
 import {
   createDemoReviewIssues,
   createDemoReviewScenes,
@@ -7,16 +9,15 @@ import {
   type DemoReviewScene,
 } from '../fixtures/demoCourse';
 import {
-  deliverExportBundle,
   fetchJobEvents,
-  runMachineQc,
   startJob,
-  type BackendCollisionPolicy,
-  type QcReportResult,
+  type ProductionLock,
 } from '../ipc/client';
 
 export type ProductionRunState =
   | 'idle'
+  | 'checking'
+  | 'blocked'
   | 'running'
   | 'pausing'
   | 'paused'
@@ -35,13 +36,17 @@ export interface ProductionFailureItem {
 
 export const useProductionStore = defineStore('production', () => {
   let projectEpoch = 0;
+  const session = useImportSessionStore();
+  const editor = useEditorStore();
+  const demoProject = ref(false);
+  const isDemo = computed(() => demoProject.value && session.demoMode);
   const activeJobId = ref<string | null>(null);
   const state = ref<ProductionRunState>('idle');
   const currentStage = ref('准备任务');
   const currentUnitLabel = ref('等待启动');
-  const nextUnitLabel = ref('第 1 页 · u-01');
+  const nextUnitLabel = ref('尚未排队');
   const doneCount = ref(0);
-  const totalCount = ref<number | null>(10);
+  const totalCount = ref<number | null>(null);
   const requiredFreeGb = ref(2.4);
   const backgroundMode = ref(false);
   const showCloseGuard = ref(false);
@@ -51,17 +56,18 @@ export const useProductionStore = defineStore('production', () => {
   const lastBackendError = ref<string | null>(null);
 
   // Review state (ZK-08)
-  const issues = ref<DemoReviewIssue[]>(createDemoReviewIssues());
-  const scenes = ref<DemoReviewScene[]>(createDemoReviewScenes());
+  const issues = ref<DemoReviewIssue[]>([]);
+  const scenes = ref<DemoReviewScene[]>([]);
   const activeReviewSeekMs = ref<number | null>(null);
   const staleReportInvalidated = ref(false);
-  const lastQcReport = ref<QcReportResult | null>(null);
+  const demoRechecked = ref(false);
+  const demoExportCompleted = ref(false);
 
   // Export state (ZK-08)
-  const duplicateFileDetected = ref(true);
+  const duplicateFileDetected = ref(false);
   const collisionStrategy = ref<'new_version' | 'rename' | 'overwrite'>('new_version');
   const exportCompleted = ref(false);
-  const exportedFileName = ref('工业现场安全巡检_v2.mp4（M1 模拟清单）');
+  const exportedFileName = ref('');
   const lastExportTargetDir = ref<string | null>(null);
 
   const isActiveJob = computed(
@@ -81,103 +87,90 @@ export const useProductionStore = defineStore('production', () => {
     () => scenes.value.filter((s) => s.reviewed && !s.stale).length
   );
 
-  const canExport = computed(
-    () =>
-      unresolvedBlockingCount.value === 0 &&
-      scenes.value.length > 0 &&
-      reviewedSceneCount.value === scenes.value.length &&
-      !staleReportInvalidated.value
+  // Simulation unlocks only a preview. The native renderer must issue an actual
+  // scene manifest before any real project can enter review or claim a delivery.
+  const canReview = computed(() => isDemo.value && state.value === 'completed');
+  const canPreviewDemo = computed(
+    () => canReview.value && demoRechecked.value && !staleReportInvalidated.value &&
+      unresolvedBlockingCount.value === 0 && scenes.value.length > 0 &&
+      new Set(scenes.value.map((s) => s.id)).size === scenes.value.length &&
+      reviewedSceneCount.value === scenes.value.length
   );
 
-  async function startBackendJob(projectId: string, kind: string): Promise<boolean> {
-    lastBackendError.value = null;
+  async function startBackendJob(): Promise<boolean> {
+    if (session.demoMode || demoProject.value || state.value === 'checking') return false;
     const epoch = projectEpoch;
-    const res = await startJob(projectId, kind);
-    if (epoch !== projectEpoch) return false;
-    if (!res.ok) {
-      lastBackendError.value = res.error.message;
-      return false;
-    }
-    activeJobId.value = res.data.job_id;
-    lastSeq.value = res.data.last_seq;
-    state.value = 'running';
-    currentStage.value = `后台任务运行中（${res.data.kind}）`;
-
-    const eventsRes = await fetchJobEvents(res.data.job_id, 0);
-    if (epoch !== projectEpoch) return false;
-    if (eventsRes.ok && eventsRes.data.length > 0) {
-      const latest = eventsRes.data[eventsRes.data.length - 1];
-      if (latest) {
-        lastSeq.value = latest.seq;
-        currentUnitLabel.value = `${latest.stage} · ${latest.status}`;
+    lastBackendError.value = lastPreservedNote.value = activeJobId.value = null;
+    doneCount.value = lastSeq.value = 0;
+    totalCount.value = null;
+    state.value = 'checking';
+    currentStage.value = '正在核对本机项目与讲稿版本';
+    const block = (reason: string) => {
+      if (epoch === projectEpoch) {
+        state.value = 'blocked';
+        currentStage.value = '暂不能制作全课';
+        lastBackendError.value = reason;
       }
-    }
-    return true;
-  }
-
-  async function runBackendMachineQc(payload: {
-    expected_plan_sha256: string;
-    actual_plan_sha256: string;
-    video_decodable: boolean;
-    black_frame_at_ms: number | null;
-    expected_unit_ids: string[];
-    present_wav_unit_ids: string[];
-    srt_content: string;
-  }): Promise<boolean> {
-    lastBackendError.value = null;
-    const epoch = projectEpoch;
-    const res = await runMachineQc(payload);
-    if (epoch !== projectEpoch) return false;
-    if (!res.ok) {
-      lastQcReport.value = null;
-      lastBackendError.value = res.error.message;
       return false;
+    };
+    try {
+      if (editor.readOnly || session.sourceMissing || !editor.units.length || editor.unreviewedCount > 0) {
+        return block('请先恢复课件来源并核对全部讲稿。');
+      }
+      if (editor.hasUnsavedChanges && !await editor.saveCurrentDraft()) {
+        return block('当前讲稿尚未保存，未启动制作。');
+      }
+      if (epoch !== projectEpoch) return false;
+      const lock: ProductionLock = {
+        project_id: editor.projectId, base_revision: editor.activeRevision, draft_seq: editor.draftSeq,
+      };
+      if (!lock.project_id || !lock.base_revision || !lock.draft_seq || editor.hasUnsavedChanges) {
+        return block('尚无已保存的项目版本，未启动制作。');
+      }
+      const current = () => epoch === projectEpoch && !session.demoMode &&
+        lock.project_id === editor.projectId && lock.base_revision === editor.activeRevision &&
+        lock.draft_seq === editor.draftSeq && !editor.hasUnsavedChanges;
+      const started = await startJob(lock, 'full_render');
+      if (!current()) return block('讲稿版本已变化，请重新检查。');
+      if (!started.ok) return block(started.error.message);
+      const job = started.data;
+      if (started.revision !== lock.base_revision || started.draft_seq !== lock.draft_seq ||
+          job.project_id !== lock.project_id || job.revision !== lock.base_revision ||
+          job.kind !== 'full_render' || !job.job_id || !Number.isSafeInteger(job.last_seq) || job.last_seq < 1) {
+        return block('未收到当前项目的任务回执。');
+      }
+      activeJobId.value = job.job_id;
+      const events = await fetchJobEvents(lock, job.job_id, 0);
+      if (!current()) return block('讲稿版本已变化，请重新检查。');
+      if (!events.ok) return block(events.error.message);
+      const last = events.data[events.data.length - 1];
+      if (!last || events.revision !== lock.base_revision || events.draft_seq !== lock.draft_seq ||
+          events.data.length !== job.last_seq || last.status !== job.state ||
+          events.data.some((ev, i) => ev.v !== 1 || ev.job_id !== job.job_id ||
+            ev.project_id !== lock.project_id || ev.revision !== lock.base_revision || ev.seq !== i + 1 ||
+            !Number.isSafeInteger(ev.done) || ev.done < 0 ||
+            (ev.total !== null && (!Number.isSafeInteger(ev.total) || ev.total < ev.done)))) {
+        return block('制作事件缺失或不属于当前项目。');
+      }
+      lastSeq.value = last.seq;
+      doneCount.value = last.done;
+      totalCount.value = last.total;
+      // Neither an old "succeeded" row nor a queued snapshot is a verified MP4.
+      if (job.state === 'blocked' && job.error_code === 'FULL_RENDER_UNAVAILABLE' &&
+          last.event === job.error_code && last.stage === 'preflight' && last.done === 0 &&
+          last.total === editor.units.length) {
+        lastPreservedNote.value = `已核验本机讲稿版本 ${job.revision}（草稿 #${lock.draft_seq}），共 ${last.total} 段。任务记录 #${last.seq}。`;
+        return block('全课渲染尚未接入，未生成视频、字幕或复核回执。可以返回继续编辑讲稿。');
+      }
+      return block('未收到可核验的全课成片、字幕和场景回执，不能进入复核。');
+    } catch {
+      return block('本机制作服务未响应，未确认任何成片。');
     }
-    lastQcReport.value = res.data;
-    return res.data.passed;
-  }
-
-  async function runBackendExport(payload: {
-    bundleName: string;
-    sourceFiles: Array<[string, string]>;
-    outputParentDir: string;
-    mediaBundleSha256: string;
-    reviewer: string;
-  }): Promise<boolean> {
-    if (!canExport.value) {
-      lastBackendError.value = '尚未完成全部主审场景，禁止导出';
-      return false;
-    }
-    lastBackendError.value = null;
-    const policy: BackendCollisionPolicy =
-      collisionStrategy.value === 'overwrite' ? 'Overwrite' : 'NewVersion';
-    const epoch = projectEpoch;
-    const res = await deliverExportBundle({
-      bundle_name: payload.bundleName,
-      source_files: payload.sourceFiles,
-      output_parent_dir: payload.outputParentDir,
-      collision_policy: policy,
-      current_media_bundle_sha256: payload.mediaBundleSha256,
-      primary_review: {
-        reviewer: payload.reviewer,
-        approved: true,
-        reviewed_scene_count: reviewedSceneCount.value,
-        total_scene_count: scenes.value.length,
-        media_bundle_sha256: payload.mediaBundleSha256,
-      },
-    });
-    if (epoch !== projectEpoch) return false;
-    if (!res.ok) {
-      lastBackendError.value = res.error.message;
-      return false;
-    }
-    exportCompleted.value = true;
-    lastExportTargetDir.value = res.data.target_dir;
-    exportedFileName.value = res.data.target_dir;
-    return true;
   }
 
   function startSimulation(options?: { unknownTotal?: boolean }) {
+    if (!isDemo.value) return;
+    resetReviewAndExport();
     state.value = 'running';
     currentStage.value = '离线语音合成与画面渲染（M1 模拟）';
     doneCount.value = 3;
@@ -190,6 +183,7 @@ export const useProductionStore = defineStore('production', () => {
   }
 
   function advanceSimulatedStep() {
+    if (!isDemo.value) return;
     if (state.value !== 'running') return;
     doneCount.value += 1;
     lastSeq.value += 1;
@@ -205,20 +199,23 @@ export const useProductionStore = defineStore('production', () => {
   }
 
   function requestSafePause() {
+    if (!isDemo.value) return;
     if (state.value !== 'running') return;
     state.value = 'pausing';
     currentStage.value = '本段完成后暂停';
   }
 
   function finishSafePause() {
+    if (!isDemo.value) return;
     if (state.value === 'pausing') {
       state.value = 'paused';
       currentStage.value = '已在安全边界暂停';
-      lastPreservedNote.value = `已保留前 ${doneCount.value} 段成果，恢复后从下一段继续。`;
+      lastPreservedNote.value = `已暂停示例的前 ${doneCount.value} 段，恢复后从下一段继续。`;
     }
   }
 
   function resumeProduction() {
+    if (!isDemo.value) return;
     if (state.value === 'paused' || state.value === 'interrupted' || state.value === 'low_disk') {
       state.value = 'running';
       currentStage.value = '已从断点恢复（M1 模拟）';
@@ -227,6 +224,7 @@ export const useProductionStore = defineStore('production', () => {
   }
 
   function simulateInterruption() {
+    if (!isDemo.value) return;
     state.value = 'interrupted';
     currentStage.value = '任务意外中断，可从断点恢复';
     failures.value.push({
@@ -236,82 +234,105 @@ export const useProductionStore = defineStore('production', () => {
       reason: '子进程在渲染阶段异常退出（M1 故障演练）',
       logAnchor: 'logs/job-sim-001.log#L48',
     });
-    lastPreservedNote.value = `已完成的前 ${doneCount.value} 段已安全落盘，无需从头重跑。`;
+    lastPreservedNote.value = `示例已推进 ${doneCount.value} 段，可演示断点恢复。`;
   }
 
   function simulateLowDisk() {
+    if (!isDemo.value) return;
     state.value = 'low_disk';
     currentStage.value = `空间不足：还需约 ${requiredFreeGb.value.toFixed(1)} GB，可从本段继续`;
-    lastPreservedNote.value = `已保留前 ${doneCount.value} 段产物，释放空间或更换工作目录后可继续。`;
+    lastPreservedNote.value = `示例进度 ${doneCount.value} 段。真实任务遇到空间不足时应先释放磁盘空间。`;
   }
 
   function cancelKeepCompleted() {
+    if (!isDemo.value) return;
     state.value = 'cancelled';
     currentStage.value = '已取消后续任务';
-    lastPreservedNote.value = `已保留前 ${doneCount.value} 段已完成内容，未删除任何已有文件。`;
+    lastPreservedNote.value = `已取消示例制作，共推进 ${doneCount.value} 段，未写入任何文件。`;
     showCloseGuard.value = false;
   }
 
   function stayInBackground() {
+    if (!isDemo.value) return;
     backgroundMode.value = true;
     showCloseGuard.value = false;
   }
 
   function reopenFromBackground() {
+    if (!isDemo.value) return;
     backgroundMode.value = false;
   }
 
   function selectIssueForReview(issue: DemoReviewIssue) {
-    // Jump to [t - 2000ms, t + 2000ms] window (UI.md)
-    activeReviewSeekMs.value = Math.max(0, issue.timestampMs - 2000);
+    if (canReview.value) activeReviewSeekMs.value = Math.max(0, issue.timestampMs - 2000);
   }
 
-  function resolveIssue(issueId: string, resolution: 'redub' | 'edit_script' | 'confirmed_ok') {
+  function invalidateDemoReview() {
+    demoRechecked.value = demoExportCompleted.value = false;
+    staleReportInvalidated.value = true;
+    exportedFileName.value = '';
+    for (const sc of scenes.value) {
+      sc.stale = true;
+      sc.reviewed = false;
+    }
+  }
+
+  function requestRepair(issueId: string, action: 'redub' | 'edit_script') {
+    if (!canReview.value) return;
     const item = issues.value.find((i) => i.id === issueId);
     if (!item) return;
-    // Hard failure can NEVER be bypassed as "confirmed_ok" (UI.md / ZK-08)
-    if (item.hardFailure && resolution === 'confirmed_ok') {
-      return;
-    }
+    item.resolved = false;
+    item.resolution = action;
+    invalidateDemoReview();
+  }
+
+  function confirmOriginal(issueId: string) {
+    if (!canReview.value) return;
+    const item = issues.value.find((i) => i.id === issueId);
+    if (!item || item.hardFailure || item.resolution === 'redub' || item.resolution === 'edit_script') return;
     item.resolved = true;
-    item.resolution = resolution;
+    item.resolution = 'confirmed_ok';
+  }
+
+  // Explicitly a demo-only replacement render. Never sets native QC, approval,
+  // export or file state, and never carries scene checks to a new candidate.
+  function simulateRepairAndRecheck() {
+    if (!canReview.value) return;
+    invalidateDemoReview();
+    for (const issue of issues.value) {
+      if (issue.hardFailure || issue.resolution) issue.resolved = true;
+    }
+    for (const sc of scenes.value) sc.stale = false;
+    staleReportInvalidated.value = false;
+    demoRechecked.value = true;
   }
 
   function toggleSceneReviewed(sceneId: string) {
+    if (!canReview.value || staleReportInvalidated.value || !demoRechecked.value) return;
     const sc = scenes.value.find((s) => s.id === sceneId);
-    if (!sc) return;
+    if (!sc || sc.stale) return;
     sc.reviewed = !sc.reviewed;
-    if (sc.reviewed) {
-      sc.stale = false;
-    }
-    if (scenes.value.every((s) => !s.stale)) {
-      staleReportInvalidated.value = false;
-    }
+    demoExportCompleted.value = false;
   }
 
   function simulateStaleReportInvalidation() {
-    staleReportInvalidated.value = true;
-    for (const sc of scenes.value) {
-      if (sc.page >= 4) {
-        sc.stale = true;
-        sc.reviewed = false;
-      }
-    }
+    if (canReview.value) invalidateDemoReview();
   }
 
-  function runSimulatedExport() {
-    if (!canExport.value) return;
-    exportCompleted.value = true;
+  function runSimulatedExport(confirmedOverwrite: boolean) {
+    if (!canPreviewDemo.value || (collisionStrategy.value === 'overwrite' && !confirmedOverwrite)) return;
+    demoExportCompleted.value = true;
     exportedFileName.value =
       collisionStrategy.value === 'new_version'
-        ? '工业现场安全巡检_v2.mp4（M1 模拟清单）'
+        ? '工业现场安全巡检_v2.mp4（模拟清单）'
         : collisionStrategy.value === 'rename'
-          ? '工业现场安全巡检_修订版.mp4（M1 模拟清单）'
-          : '工业现场安全巡检.mp4（M1 模拟清单）';
+          ? '工业现场安全巡检_修订版.mp4（模拟清单）'
+          : '工业现场安全巡检.mp4（模拟清单）';
   }
 
   function resetForProject(demo: boolean) {
     projectEpoch++;
+    demoProject.value = demo;
     activeJobId.value = null;
     state.value = 'idle';
     currentStage.value = '准备任务';
@@ -323,19 +344,21 @@ export const useProductionStore = defineStore('production', () => {
     failures.value = [];
     lastPreservedNote.value = lastBackendError.value = null;
     activeReviewSeekMs.value = null;
-    lastQcReport.value = null;
+    demoRechecked.value = demoExportCompleted.value = false;
     issues.value = demo ? createDemoReviewIssues() : [];
     scenes.value = demo ? createDemoReviewScenes() : [];
     staleReportInvalidated.value = exportCompleted.value = false;
     duplicateFileDetected.value = demo;
     collisionStrategy.value = 'new_version';
-    exportedFileName.value = demo ? '工业现场安全巡检_v2.mp4（M1 模拟清单）' : '';
+    exportedFileName.value = '';
     lastExportTargetDir.value = null;
   }
 
   function resetReviewAndExport() {
-    issues.value = createDemoReviewIssues();
-    scenes.value = createDemoReviewScenes();
+    issues.value = isDemo.value ? createDemoReviewIssues() : [];
+    scenes.value = isDemo.value ? createDemoReviewScenes() : [];
+    demoRechecked.value = demoExportCompleted.value = false;
+    exportedFileName.value = '';
     staleReportInvalidated.value = false;
     exportCompleted.value = false;
     lastExportTargetDir.value = null;
@@ -361,10 +384,13 @@ export const useProductionStore = defineStore('production', () => {
     sortedIssues,
     activeReviewSeekMs,
     staleReportInvalidated,
-    lastQcReport,
+    isDemo,
+    demoRechecked,
+    demoExportCompleted,
     unresolvedBlockingCount,
     reviewedSceneCount,
-    canExport,
+    canReview,
+    canPreviewDemo,
     duplicateFileDetected,
     collisionStrategy,
     exportCompleted,
@@ -372,8 +398,6 @@ export const useProductionStore = defineStore('production', () => {
     lastExportTargetDir,
     isActiveJob,
     startBackendJob,
-    runBackendMachineQc,
-    runBackendExport,
     startSimulation,
     advanceSimulatedStep,
     requestSafePause,
@@ -385,7 +409,9 @@ export const useProductionStore = defineStore('production', () => {
     stayInBackground,
     reopenFromBackground,
     selectIssueForReview,
-    resolveIssue,
+    requestRepair,
+    confirmOriginal,
+    simulateRepairAndRecheck,
     toggleSceneReviewed,
     simulateStaleReportInvalidation,
     runSimulatedExport,

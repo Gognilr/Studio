@@ -1,32 +1,37 @@
-//! Verified primary-review gating, whitelist staging export, absolute-path scrubbing,
-//! SHA-256 verification, and collision-safe delivery (ZK-23).
-
+//! Publish only the exact local files covered by a native machine receipt and
+//! a subsequent scene-by-scene human review. IPC never deserializes this request.
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use tempfile::Builder;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ExportError {
     #[error("primary review is incomplete or missing; cannot deliver")]
     PrimaryReviewRequired,
-    #[error(
-        "primary review digest '{review_sha}' does not match current media digest '{media_sha}'"
-    )]
-    StaleReviewDigest {
-        review_sha: String,
-        media_sha: String,
-    },
-    #[error("file '{0}' is not in the delivery whitelist")]
-    NotWhitelisted(String),
-    #[error("source deliverable missing at {0}")]
-    MissingSourceFile(PathBuf),
-    #[error("exported file '{0}' failed post-copy SHA-256 verification")]
-    PostCopyChecksumMismatch(String),
+    #[error("machine recheck for this exact candidate is missing, blocked or superseded")]
+    MachineReviewRequired,
+    #[error("the plan or candidate files changed since verification")]
+    StaleReviewDigest,
+    #[error("empty, duplicate or incomplete delivery inventory")]
+    InvalidInventory,
+    #[error("invalid name or unsafe path in delivery")]
+    UnsafePath,
+    #[error("post-copy verification failed")]
+    PostCopyChecksumMismatch,
+    #[error("overwrite requires confirmation of the unchanged previous delivery")]
+    OverwriteConfirmationRequired,
+    #[error("could not restore the old delivery; preserved it at {0}")]
+    RestoreRequired(PathBuf),
     #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
+    #[error("invalid delivery manifest: {0}")]
+    Manifest(#[from] serde_json::Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,26 +41,55 @@ pub enum CollisionPolicy {
     Overwrite,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Taken from the frozen course, never inferred from the number of selected files.
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaPlan {
+    pub project_id: String,
+    pub revision: u32,
+    pub draft_seq: u32,
+    pub job_id: String,
+    pub course_plan_sha256: String,
+    pub chapter_ids: Vec<u32>,
+    pub scene_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MachineReview {
+    pub receipt_id: String,
+    pub media_bundle_sha256: String,
+    pub checked_scene_ids: Vec<String>,
+    pub passed: bool,
+    pub unresolved_blockers: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct PrimaryReviewAttestation {
     pub reviewer: String,
     pub approved: bool,
-    pub reviewed_scene_count: usize,
-    pub total_scene_count: usize,
+    pub reviewed_scene_ids: Vec<String>,
+    pub basis: String,
     pub media_bundle_sha256: String,
+    pub qc_receipt_id: String,
+    pub continuous_human_listening_performed: bool,
+    pub continuous_motion_watch_performed: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct ExportRequest {
     pub bundle_name: String,
+    pub plan: MediaPlan,
     pub source_files: Vec<(String, PathBuf)>,
     pub output_parent_dir: PathBuf,
     pub collision_policy: CollisionPolicy,
-    pub current_media_bundle_sha256: String,
+    /// Digest of the specific previous index the operator confirmed. A bool
+    /// would silently apply an old confirmation to a later, different bundle.
+    pub confirmed_index_sha256: Option<String>,
+    pub machine_review: MachineReview,
     pub primary_review: PrimaryReviewAttestation,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExportedFileEntry {
     pub relative_path: String,
     pub sha256: String,
@@ -63,6 +97,7 @@ pub struct ExportedFileEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeliveryIndex {
     pub bundle_name: String,
     pub exported_at: String,
@@ -71,133 +106,437 @@ pub struct DeliveryIndex {
     pub files: Vec<ExportedFileEntry>,
 }
 
-const ALLOWED_EXTENSIONS: &[&str] = &["mp4", "srt", "wav", "mp3", "json", "txt", "png"];
-
-fn is_whitelisted_filename(rel_name: &str) -> bool {
-    if rel_name.contains("..") || rel_name.starts_with('/') || rel_name.contains('\\') {
-        return false;
-    }
-    let ext = Path::new(rel_name)
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    ALLOWED_EXTENSIONS.contains(&ext.as_str())
+fn safe_id(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
-fn sha256_bytes(bytes: &[u8]) -> String {
+fn safe_bundle_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !name.is_empty()
+        && name.len() <= 180
+        && name == name.trim()
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name
+            .chars()
+            .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !["COM", "LPT"].iter().any(|p| {
+            stem.strip_prefix(p)
+                .is_some_and(|tail| tail.chars().count() == 1 && "0123456789¹²³".contains(tail))
+        })
+}
+
+fn safe_path(path: &Path) -> Result<(), ExportError> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ExportError::UnsafePath);
+    }
+    for part in path.ancestors() {
+        let meta = match fs::symlink_metadata(part) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if meta.is_symlink() {
+            return Err(ExportError::UnsafePath);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(ExportError::UnsafePath);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn same_coverage(expected: &[String], seen: &[String]) -> bool {
+    let ids: BTreeSet<_> = expected.iter().collect();
+    !ids.is_empty()
+        && ids.len() == expected.len()
+        && seen.len() == expected.len()
+        && expected.iter().all(|id| safe_id(id))
+        && seen.iter().collect::<BTreeSet<_>>() == ids
+}
+
+/// Use deterministic, flat aliases for media. Never copy arbitrary JSON, logs,
+/// profiles, keys or scripts merely because an extension is allowed.
+fn validate_inventory(plan: &MediaPlan, files: &[(String, PathBuf)]) -> Result<(), ExportError> {
+    if !safe_id(&plan.project_id)
+        || !safe_id(&plan.job_id)
+        || plan.revision == 0
+        || plan.draft_seq == 0
+        || plan.course_plan_sha256.len() != 64
+        || !plan
+            .course_plan_sha256
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        || !same_coverage(&plan.scene_ids, &plan.scene_ids)
+        || plan.chapter_ids.is_empty()
+        || plan.chapter_ids.contains(&0)
+    {
+        return Err(ExportError::InvalidInventory);
+    }
+    let mut required = BTreeSet::from(["course.mp4".to_owned(), "course.srt".to_owned()]);
+    for id in &plan.chapter_ids {
+        for ext in ["mp4", "srt"] {
+            if !required.insert(format!("chapter-{id}.{ext}")) {
+                return Err(ExportError::InvalidInventory);
+            }
+        }
+    }
+    let mut paths = BTreeSet::new();
+    for (name, path) in files {
+        if !required.remove(name) {
+            return Err(ExportError::InvalidInventory);
+        }
+        safe_path(path)?;
+        if !path.is_file() || !paths.insert(fs::canonicalize(path)?) {
+            return Err(ExportError::InvalidInventory);
+        }
+    }
+    if !required.is_empty() {
+        return Err(ExportError::InvalidInventory);
+    }
+    Ok(())
+}
+
+fn sha(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Stream large videos; never load an entire course into memory to hash it.
+fn transfer(
+    name: &str,
+    path: &Path,
+    mut dest: impl Write,
+) -> Result<ExportedFileEntry, ExportError> {
+    let mut src = File::open(path)?;
     let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
+    let mut bytes = 0;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        dest.write_all(&buf[..n])?;
+        bytes += n as u64;
+    }
+    if bytes == 0 {
+        return Err(ExportError::InvalidInventory);
+    }
+    Ok(ExportedFileEntry {
+        relative_path: name.to_owned(),
+        sha256: hex::encode(h.finalize()),
+        bytes,
+    })
 }
 
-/// Scrubs Windows/POSIX absolute local paths from exported text/JSON files (ZK-23).
+fn digest(plan: &MediaPlan, mut entries: Vec<ExportedFileEntry>) -> Result<String, ExportError> {
+    entries.sort_by(|l, r| l.relative_path.cmp(&r.relative_path));
+    Ok(sha(&serde_json::to_vec(&(
+        "studio-bundle-v1",
+        plan,
+        entries,
+    ))?))
+}
+
+/// Call from the native verifier at review time, then bind both receipts to it.
+pub fn media_bundle_sha256(
+    plan: &MediaPlan,
+    files: &[(String, PathBuf)],
+) -> Result<String, ExportError> {
+    validate_inventory(plan, files)?;
+    digest(
+        plan,
+        files
+            .iter()
+            .map(|(n, p)| transfer(n, p, io::sink()))
+            .collect::<Result<_, _>>()?,
+    )
+}
+
+/// Do not expose the remainder of a local path (including the username).
 pub fn scrub_absolute_paths(content: &str) -> String {
-    let mut out = String::with_capacity(content.len());
-    for line in content.lines() {
-        let mut cleaned = line.to_string();
-        if cleaned.contains(":\\") || cleaned.contains("/Users/") || cleaned.contains("/home/") {
-            cleaned = cleaned.replace(":\\", ":[REDACTED]\\");
-            cleaned = cleaned.replace("/Users/", "/[REDACTED]/");
-            cleaned = cleaned.replace("/home/", "/[REDACTED]/");
-        }
-        out.push_str(&cleaned);
-        out.push('\n');
+    if content.contains(['/', '\\', ':']) || content.chars().any(char::is_control) {
+        "[REDACTED]".to_owned()
+    } else {
+        content.to_owned()
     }
-    out
 }
 
-fn resolve_target_dir(parent: &Path, bundle_name: &str, policy: CollisionPolicy) -> PathBuf {
-    let base = parent.join(bundle_name);
-    if !base.exists() || policy == CollisionPolicy::Overwrite {
-        return base;
-    }
-    for v in 2..=999 {
-        let candidate = parent.join(format!("{bundle_name}_v{v}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    parent.join(format!("{bundle_name}_{}", Utc::now().timestamp()))
-}
-
-/// Executes whitelist-only staged export with path scrubbing, per-file SHA-256 verification,
-/// and collision-safe atomic directory commit (ZK-23).
-pub fn deliver_bundle(req: &ExportRequest) -> Result<(PathBuf, DeliveryIndex), ExportError> {
+fn verify_approvals(req: &ExportRequest, current: &str) -> Result<(), ExportError> {
+    let q = &req.machine_review;
     let r = &req.primary_review;
-    if !r.approved || r.reviewer.trim().is_empty() || r.reviewed_scene_count < r.total_scene_count {
+    if !q.passed
+        || q.unresolved_blockers != 0
+        || !safe_id(&q.receipt_id)
+        || !same_coverage(&req.plan.scene_ids, &q.checked_scene_ids)
+    {
+        return Err(ExportError::MachineReviewRequired);
+    }
+    if !r.approved
+        || r.reviewer.trim().is_empty()
+        || r.basis.trim().is_empty()
+        || !same_coverage(&req.plan.scene_ids, &r.reviewed_scene_ids)
+        || r.qc_receipt_id != q.receipt_id
+    {
         return Err(ExportError::PrimaryReviewRequired);
     }
-    if r.media_bundle_sha256 != req.current_media_bundle_sha256 {
-        return Err(ExportError::StaleReviewDigest {
-            review_sha: r.media_bundle_sha256.clone(),
-            media_sha: req.current_media_bundle_sha256.clone(),
-        });
+    if q.media_bundle_sha256 != current || r.media_bundle_sha256 != current {
+        return Err(ExportError::StaleReviewDigest);
     }
+    Ok(())
+}
 
+const INDEX: &str = "delivery-index.json";
+
+fn read_index(path: &Path) -> Result<(String, DeliveryIndex), ExportError> {
+    let file = path.join(INDEX);
+    safe_path(&file)?;
+    if !file.is_file() || file.metadata()?.len() > 4 * 1024 * 1024 {
+        return Err(ExportError::OverwriteConfirmationRequired);
+    }
+    let raw = fs::read(file)?;
+    Ok((sha(&raw), serde_json::from_slice(&raw)?))
+}
+
+/// Verify this is still exactly the previous Studio export, with no unrelated
+/// files. Only this digest can be used for an explicit overwrite confirmation.
+pub fn existing_index_sha256(path: &Path) -> Result<String, ExportError> {
+    let (hash, index) = read_index(path)?;
+    if path.file_name().and_then(|s| s.to_str()) != Some(&index.bundle_name)
+        || index.files.is_empty()
+        || fs::read_dir(path)?.count() != index.files.len() + 1
+    {
+        return Err(ExportError::OverwriteConfirmationRequired);
+    }
+    let mut names = BTreeSet::new();
+    for f in index.files {
+        let name = &f.relative_path;
+        if !matches!(name.as_str(), "course.mp4" | "course.srt" | "review.json")
+            && !name.strip_prefix("chapter-").is_some_and(|rest| {
+                rest.split_once('.').is_some_and(|(id, ext)| {
+                    id.parse::<u32>().is_ok() && matches!(ext, "srt" | "mp4")
+                })
+            })
+        {
+            return Err(ExportError::UnsafePath);
+        }
+        if !names.insert(name.clone()) {
+            return Err(ExportError::InvalidInventory);
+        }
+        let file = path.join(name);
+        safe_path(&file)?;
+        if !file.is_file() || transfer(name, &file, io::sink())? != f {
+            return Err(ExportError::OverwriteConfirmationRequired);
+        }
+    }
+    if !["course.mp4", "course.srt", "review.json"]
+        .iter()
+        .all(|name| names.contains(*name))
+    {
+        return Err(ExportError::InvalidInventory);
+    }
+    Ok(hash)
+}
+
+fn publish(
+    staged: &Path,
+    target: &Path,
+    confirmation: Option<&str>,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<(), ExportError> {
+    if !target.try_exists()? {
+        if confirmation.is_some() {
+            return Err(ExportError::OverwriteConfirmationRequired);
+        }
+        return Ok(rename(staged, target)?);
+    }
+    let confirmed = confirmation.ok_or(ExportError::OverwriteConfirmationRequired)?;
+    if !target.is_dir() || existing_index_sha256(target)? != confirmed {
+        return Err(ExportError::OverwriteConfirmationRequired);
+    }
+    // Move, never delete, the verified previous bundle before replacing it.
+    let mut backup = Builder::new()
+        .prefix(".studio-previous-")
+        .tempdir_in(staged.parent().ok_or(ExportError::UnsafePath)?)?;
+    let old = backup
+        .path()
+        .join(target.file_name().ok_or(ExportError::UnsafePath)?);
+    fs::rename(target, &old)?;
+    // Preserve the only old copy even if an I/O adapter panics.
+    backup.disable_cleanup(true);
+    // A failed publish or a race must leave the previous files recoverable.
+    let result = match existing_index_sha256(&old) {
+        Ok(hash) if hash == confirmed => rename(staged, target).map_err(ExportError::Io),
+        _ => Err(ExportError::OverwriteConfirmationRequired),
+    };
+    if result.is_err() && fs::rename(&old, target).is_err() {
+        return Err(ExportError::RestoreRequired(old));
+    }
+    backup.disable_cleanup(false);
+    result
+}
+
+fn stage_report(staged: &Path, req: &ExportRequest) -> Result<ExportedFileEntry, ExportError> {
+    let r = &req.primary_review;
+    // Export a typed summary, not the raw internal review file or local basis.
+    let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+        "reviewer":scrub_absolute_paths(&r.reviewer),
+        "media_bundle_sha256":r.media_bundle_sha256,
+        "reviewed_scene_count":r.reviewed_scene_ids.len(),
+        "course_plan_sha256":req.plan.course_plan_sha256,
+        "revision":req.plan.revision,
+        "draft_seq":req.plan.draft_seq,
+        "qc_receipt_id":r.qc_receipt_id,
+        "continuous_human_listening_performed":r.continuous_human_listening_performed,
+        "continuous_motion_watch_performed":r.continuous_motion_watch_performed
+    }))?;
+    write_checked(staged, "review.json", &bytes)
+}
+
+fn write_checked(dir: &Path, name: &str, bytes: &[u8]) -> Result<ExportedFileEntry, ExportError> {
+    let path = dir.join(name);
+    let mut f = File::create_new(&path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    let entry = transfer(name, &path, io::sink())?;
+    if entry.sha256 != sha(bytes) {
+        return Err(ExportError::PostCopyChecksumMismatch);
+    }
+    Ok(entry)
+}
+
+pub fn deliver_bundle(req: &ExportRequest) -> Result<(PathBuf, DeliveryIndex), ExportError> {
+    if !safe_bundle_name(&req.bundle_name) {
+        return Err(ExportError::UnsafePath);
+    }
+    safe_path(&req.output_parent_dir)?;
+    let expected = media_bundle_sha256(&req.plan, &req.source_files)?;
+    verify_approvals(req, &expected)?;
     fs::create_dir_all(&req.output_parent_dir)?;
-    let staging_dir = req.output_parent_dir.join(format!(
-        ".staging-{}-{}",
-        req.bundle_name,
-        Utc::now().timestamp_millis()
-    ));
-    fs::create_dir_all(&staging_dir)?;
-
-    let mut entries = Vec::new();
-    for (rel_name, src_path) in &req.source_files {
-        if !is_whitelisted_filename(rel_name) {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(ExportError::NotWhitelisted(rel_name.clone()));
+    let base = req.output_parent_dir.join(&req.bundle_name);
+    let target = match req.collision_policy {
+        CollisionPolicy::Overwrite => {
+            if req.confirmed_index_sha256.is_none() {
+                return Err(ExportError::OverwriteConfirmationRequired);
+            }
+            base
         }
-        if !src_path.exists() {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(ExportError::MissingSourceFile(src_path.clone()));
+        CollisionPolicy::NewVersion => {
+            let mut path = base;
+            let mut n = 1u32;
+            while path.try_exists()? {
+                n = n.checked_add(1).ok_or(ExportError::InvalidInventory)?;
+                path = req
+                    .output_parent_dir
+                    .join(format!("{}_v{n}", req.bundle_name));
+            }
+            path
         }
-        let raw = fs::read(src_path)?;
-        let out_bytes = if rel_name.ends_with(".json") || rel_name.ends_with(".txt") {
-            let text = String::from_utf8_lossy(&raw);
-            scrub_absolute_paths(&text).into_bytes()
-        } else {
-            raw
-        };
-        let expected_sha = sha256_bytes(&out_bytes);
-        let dst_file = staging_dir.join(rel_name);
-        if let Some(p) = dst_file.parent() {
-            fs::create_dir_all(p)?;
+    };
+    safe_path(&target)?;
+    if target.exists() {
+        let canonical = target.canonicalize()?;
+        for (_, src) in &req.source_files {
+            if src.canonicalize()?.starts_with(&canonical) {
+                return Err(ExportError::UnsafePath);
+            }
         }
-        fs::write(&dst_file, &out_bytes)?;
-
-        // Post-copy SHA-256 verification
-        let verified_sha = sha256_bytes(&fs::read(&dst_file)?);
-        if verified_sha != expected_sha {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(ExportError::PostCopyChecksumMismatch(rel_name.clone()));
-        }
-        entries.push(ExportedFileEntry {
-            relative_path: rel_name.clone(),
-            sha256: verified_sha,
-            bytes: out_bytes.len() as u64,
-        });
     }
-
+    let staging = Builder::new()
+        .prefix(".studio-staging-")
+        .tempdir_in(&req.output_parent_dir)?;
+    let mut entries = Vec::new();
+    for (name, src) in &req.source_files {
+        let path = staging.path().join(name);
+        let mut out = File::create_new(&path)?;
+        let entry = transfer(name, src, &mut out)?;
+        out.sync_all()?;
+        drop(out);
+        if transfer(name, &path, io::sink())? != entry {
+            return Err(ExportError::PostCopyChecksumMismatch);
+        }
+        entries.push(entry);
+    }
+    verify_approvals(req, &digest(&req.plan, entries.clone())?)?;
+    entries.push(stage_report(staging.path(), req)?);
     let index = DeliveryIndex {
-        bundle_name: req.bundle_name.clone(),
+        bundle_name: target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or(ExportError::UnsafePath)?
+            .to_owned(),
         exported_at: Utc::now().to_rfc3339(),
-        reviewer: r.reviewer.clone(),
-        media_bundle_sha256: req.current_media_bundle_sha256.clone(),
+        reviewer: scrub_absolute_paths(&req.primary_review.reviewer),
+        media_bundle_sha256: expected,
         files: entries,
     };
-    let index_json = serde_json::to_string_pretty(&index).unwrap_or_default();
-    fs::write(staging_dir.join("delivery-index.json"), index_json)?;
+    write_checked(staging.path(), INDEX, &serde_json::to_vec_pretty(&index)?)?;
+    let confirmation = if req.collision_policy == CollisionPolicy::Overwrite {
+        req.confirmed_index_sha256.as_deref()
+    } else {
+        None
+    };
+    publish(staging.path(), &target, confirmation, |a, b| {
+        fs::rename(a, b)
+    })?;
+    Ok((target, index))
+}
 
-    let target_dir = resolve_target_dir(
-        &req.output_parent_dir,
-        &req.bundle_name,
-        req.collision_policy,
-    );
-    if target_dir.exists() && req.collision_policy == CollisionPolicy::Overwrite {
-        fs::remove_dir_all(&target_dir)?;
+#[cfg(test)]
+mod rollback {
+    use super::*;
+
+    #[test]
+    fn failure_after_renaming_old_target_restores_the_old_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("bundle");
+        let staged = dir.path().join("stage");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&staged).unwrap();
+        let files = ["course.mp4", "course.srt", "review.json"]
+            .iter()
+            .map(|name| write_checked(&target, name, b"previous").unwrap())
+            .collect();
+        let index = DeliveryIndex {
+            bundle_name: "bundle".into(),
+            exported_at: "now".into(),
+            reviewer: "reviewer".into(),
+            media_bundle_sha256: "a".repeat(64),
+            files,
+        };
+        write_checked(&target, INDEX, &serde_json::to_vec(&index).unwrap()).unwrap();
+        let previous = existing_index_sha256(&target).unwrap();
+        let err = publish(&staged, &target, Some(&previous), |_, to| {
+            assert!(!to.exists()); // real previous bundle has already moved
+            Err(io::Error::other("injected publish failure"))
+        })
+        .unwrap_err();
+        assert!(matches!(err, ExportError::Io(_)));
+        assert_eq!(existing_index_sha256(&target).unwrap(), previous);
+        assert_eq!(fs::read(target.join("course.mp4")).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
-    fs::rename(&staging_dir, &target_dir)?;
-    Ok((target_dir, index))
 }

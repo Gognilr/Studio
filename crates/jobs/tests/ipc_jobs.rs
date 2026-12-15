@@ -180,3 +180,85 @@ fn file_token_rejects_expired_cross_project_and_escaping_paths() {
     let prod = ProductionEngineAdapter;
     assert!(!prod.is_fixture());
 }
+
+#[tokio::test]
+async fn production_check_is_auditable_not_a_phantom_render_and_ignores_stale_requests() {
+    let dir = tempdir().unwrap();
+    let store = StudioStore::open(dir.path()).await.unwrap().store;
+    let mut draft = dummy_draft();
+    let p = store
+        .create_project(&draft.title, &draft.source_sha256, &draft)
+        .await
+        .unwrap();
+    let manager = JobManager::new(store.clone());
+    assert!(matches!(
+        manager.production_preflight("wrong", &p.id, 1, 2).await,
+        Err(JobError::StaleCandidate)
+    ));
+    let (job, event) = manager
+        .production_preflight("check", &p.id, 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(job.state, "blocked");
+    assert_eq!(job.error_code.as_deref(), Some("FULL_RENDER_UNAVAILABLE"));
+    let event = event.unwrap();
+    assert_eq!(event.seq, job.last_seq);
+    assert_eq!((event.done, event.total), (0, Some(1)));
+    assert_eq!(
+        manager.events_after(&job.job_id, 0).await.unwrap(),
+        vec![event]
+    );
+    let (repeat, ev) = manager
+        .production_preflight("check", &p.id, 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(repeat, job);
+    assert!(ev.is_none());
+    assert_eq!(
+        manager
+            .current_production_job(&job.job_id, &p.id, 1, 1)
+            .await
+            .unwrap(),
+        job
+    );
+    assert!(manager
+        .current_production_job(&job.job_id, "other", 1, 1)
+        .await
+        .is_err());
+    assert!(matches!(
+        manager
+            .record_event(
+                &job.job_id,
+                "render",
+                "succeeded",
+                None,
+                1,
+                Some(1),
+                "job_done"
+            )
+            .await,
+        Err(JobError::Terminal)
+    ));
+    draft.units[0].narration = "changed".into();
+    store.save_draft(&p.id, 1, 1, &draft).await.unwrap();
+    for requested in [1, 2] {
+        assert!(manager
+            .current_production_job(&job.job_id, &p.id, 1, requested)
+            .await
+            .is_err());
+    }
+    assert!(matches!(
+        manager.production_preflight("check", &p.id, 1, 2).await,
+        Err(JobError::DedupConflict)
+    ));
+    store.fork_revision(&p.id, 1).await.unwrap();
+    assert!(matches!(
+        manager.production_preflight("old-rev", &p.id, 1, 2).await,
+        Err(JobError::StaleCandidate)
+    ));
+    store.archive_project(&p.id).await.unwrap();
+    assert!(manager
+        .production_preflight("archived", &p.id, 2, 1)
+        .await
+        .is_err());
+}

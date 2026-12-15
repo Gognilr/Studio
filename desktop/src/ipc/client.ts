@@ -98,14 +98,12 @@ export interface QcReportResult {
   checked_units: number;
 }
 
-export type BackendCollisionPolicy = 'NewVersion' | 'Overwrite';
+export type BackendCollisionPolicy = 'new_version' | 'overwrite';
 
-export interface PrimaryReviewAttestationPayload {
-  reviewer: string;
-  approved: boolean;
-  reviewed_scene_count: number;
-  total_scene_count: number;
-  media_bundle_sha256: string;
+export interface ProductionLock {
+  project_id: string;
+  base_revision: number;
+  draft_seq: number;
 }
 
 export interface ExportDeliverResult {
@@ -317,41 +315,24 @@ export async function saveDraft(
 }
 
 export async function startJob(
-  projectId: string,
-  kind: string
+  lock: ProductionLock,
+  kind: 'full_render'
 ): Promise<IpcResponse<JobSnapshotResult>> {
-  if (isTauriRuntime()) {
-    return invoke<IpcResponse<JobSnapshotResult>>('job_start', {
-      req: makeRequest({ kind }, { project_id: projectId }),
-    });
-  }
-  return {
-    ok: true,
-    revision: null,
-    draft_seq: null,
-    data: {
-      job_id: `job-preview-${Date.now()}`,
-      project_id: projectId,
-      revision: 1,
-      kind,
-      state: 'running',
-      attempt: 1,
-      last_seq: 1,
-      error_code: null,
-    },
-  };
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke<IpcResponse<JobSnapshotResult>>('job_start', {
+    req: makeRequest({ kind }, lock),
+  });
 }
 
 export async function fetchJobEvents(
+  lock: ProductionLock,
   jobId: string,
   afterSeq: number
 ): Promise<IpcResponse<JobEvent[]>> {
-  if (isTauriRuntime()) {
-    return invoke<IpcResponse<JobEvent[]>>('job_events', {
-      req: makeRequest({ job_id: jobId, after_seq: afterSeq }),
-    });
-  }
-  return { ok: true, data: [], revision: null, draft_seq: null };
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke<IpcResponse<JobEvent[]>>('job_events', {
+    req: makeRequest({ job_id: jobId, after_seq: afterSeq }, lock),
+  });
 }
 
 export async function snapshotDeck(
@@ -605,97 +586,29 @@ export async function selectSampleManifest(
   };
 }
 
-export async function runMachineQc(payload: {
-  expected_plan_sha256: string;
-  actual_plan_sha256: string;
-  video_decodable: boolean;
-  black_frame_at_ms: number | null;
-  expected_unit_ids: string[];
-  present_wav_unit_ids: string[];
-  srt_content: string;
-}): Promise<IpcResponse<QcReportResult>> {
-  if (isTauriRuntime()) {
-    return invoke<IpcResponse<QcReportResult>>('media_run_qc', {
-      req: makeRequest(payload),
-    });
-  }
-  if (!payload.video_decodable || payload.black_frame_at_ms !== null) {
-    return {
-      ok: false,
-      error: {
-        code: 'QC_FAILED',
-        stage: 'qc',
-        retryable: false,
-        page: null,
-        unit_id: null,
-        message: '检测到视频不可解码或存在黑帧',
-        action: '请查看质检项并重新渲染问题片段',
-        trace_id: 'browser-preview',
-      },
-    };
-  }
-  return {
-    ok: true,
-    revision: null,
-    draft_seq: null,
-    data: {
-      passed: true,
-      next_state: 'pending_primary_review',
-      checked_units: payload.expected_unit_ids.length,
-    },
-  };
+// Decoder findings, media paths, and approval records belong to native receipt
+// storage. Browser preview has no such authority; never mint synthetic success.
+export async function runMachineQc(
+  lock: ProductionLock, jobId: string
+): Promise<IpcResponse<QcReportResult>> {
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke<IpcResponse<QcReportResult>>('media_run_qc', {
+    req: makeRequest({ job_id: jobId }, lock),
+  });
 }
 
-export async function deliverExportBundle(payload: {
+export async function deliverExportBundle(lock: ProductionLock, payload: {
+  job_id: string;
   bundle_name: string;
-  source_files: Array<[string, string]>;
-  output_parent_dir: string;
+  output_dir_token: string;
   collision_policy: BackendCollisionPolicy;
-  current_media_bundle_sha256: string;
-  primary_review: PrimaryReviewAttestationPayload;
+  confirmed_index_sha256: string | null;
+  qc_receipt_id: string;
 }): Promise<IpcResponse<ExportDeliverResult>> {
-  if (isTauriRuntime()) {
-    return invoke<IpcResponse<ExportDeliverResult>>('export_deliver_bundle', {
-      req: makeRequest(payload),
-    });
-  }
-  if (
-    !payload.primary_review.approved ||
-    payload.primary_review.reviewed_scene_count < payload.primary_review.total_scene_count
-  ) {
-    return {
-      ok: false,
-      error: {
-        code: 'EXPORT_BLOCKED',
-        stage: 'export',
-        retryable: false,
-        page: null,
-        unit_id: null,
-        message: '主审场景尚未全部确认，禁止导出',
-        action: '请完成全部主审场景后再导出',
-        trace_id: 'browser-preview',
-      },
-    };
-  }
-  return {
-    ok: true,
-    revision: null,
-    draft_seq: null,
-    data: {
-      target_dir: `${payload.output_parent_dir}/${payload.bundle_name}`,
-      index: {
-        bundle_name: payload.bundle_name,
-        exported_at: new Date().toISOString(),
-        reviewer: payload.primary_review.reviewer,
-        media_bundle_sha256: payload.current_media_bundle_sha256,
-        files: payload.source_files.map(([rel]) => ({
-          relative_path: rel,
-          sha256: `preview-file-sha-${rel}`,
-          bytes: 4096,
-        })),
-      },
-    },
-  };
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke<IpcResponse<ExportDeliverResult>>('export_deliver_bundle', {
+    req: makeRequest(payload, lock),
+  });
 }
 
 export async function synthesizePreviewAudio(payload: SpeakerBinding & {

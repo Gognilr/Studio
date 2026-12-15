@@ -2,6 +2,7 @@
 //! idempotent job orchestration with monotonic `studio://job` event sequencing.
 
 pub mod graph;
+mod preflight;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -9,7 +10,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use studio_domain::sha256_hex;
 use studio_store::{StoreError, StudioStore};
 use thiserror::Error;
 use uuid::Uuid;
@@ -237,6 +237,12 @@ pub struct JobSnapshot {
 
 #[derive(Debug, Error)]
 pub enum JobError {
+    #[error("REVISION_CONFLICT: project revision or draft sequence changed")]
+    StaleCandidate,
+    #[error("INVALID_JOB: invalid or read-only project, request or draft")]
+    InvalidJob,
+    #[error("JOB_CLOSED: cannot amend a terminal job")]
+    Terminal,
     #[error("DEDUP_CONFLICT: request_id already used with different payload")]
     DedupConflict,
     #[error("JOB_NOT_FOUND: {0}")]
@@ -299,7 +305,10 @@ impl JobManager {
         revision: u32,
         kind: &str,
     ) -> Result<(JobSnapshot, bool), JobError> {
-        let payload_fp = sha256_hex(format!("{project_id}:{revision}:{kind}").as_bytes());
+        if self.store.is_read_only() || request_id.trim().is_empty() || kind.trim().is_empty() {
+            return Err(JobError::InvalidJob);
+        }
+        let mut tx = self.store.pool().begin_with("BEGIN IMMEDIATE").await?;
         let dedup_key = format!("req:{request_id}");
 
         let existing = sqlx::query(
@@ -307,15 +316,14 @@ impl JobManager {
              FROM jobs WHERE dedup_key = ?1",
         )
         .bind(&dedup_key)
-        .fetch_optional(self.store.pool())
+        .fetch_optional(&mut *tx)
         .await?;
 
         if let Some(row) = existing {
             let ex_proj: String = row.get("project_id");
             let ex_rev = row.get::<i64, _>("rev") as u32;
             let ex_kind: String = row.get("kind");
-            let ex_fp = sha256_hex(format!("{ex_proj}:{ex_rev}:{ex_kind}").as_bytes());
-            if ex_fp != payload_fp {
+            if ex_proj != project_id || ex_rev != revision || ex_kind != kind {
                 return Err(JobError::DedupConflict);
             }
             return Ok((
@@ -335,7 +343,15 @@ impl JobManager {
 
         let job_id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        let mut tx = self.store.pool().begin().await?;
+        let current = sqlx::query_scalar::<_, i64>(
+            "SELECT active_rev FROM projects WHERE id=?1 AND archived_at IS NULL",
+        )
+        .bind(project_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current != Some(i64::from(revision)) {
+            return Err(JobError::StaleCandidate);
+        }
         sqlx::query(
             "INSERT INTO jobs (id, project_id, rev, kind, state, attempt, dedup_key, cancel_mode, last_seq, error_code, started_at, ended_at)
              VALUES (?1, ?2, ?3, ?4, 'queued', 1, ?5, NULL, 0, NULL, ?6, NULL)",
@@ -376,13 +392,19 @@ impl JobManager {
         event_name: &str,
     ) -> Result<JobEvent, JobError> {
         let now = Utc::now();
-        let mut tx = self.store.pool().begin().await?;
-        let row = sqlx::query("SELECT project_id, rev, last_seq FROM jobs WHERE id = ?1")
+        if self.store.is_read_only() {
+            return Err(JobError::InvalidJob);
+        }
+        let mut tx = self.store.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query("SELECT project_id, rev, last_seq, ended_at FROM jobs WHERE id = ?1")
             .bind(job_id)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| JobError::NotFound(job_id.to_string()))?;
 
+        if row.try_get::<Option<String>, _>("ended_at")?.is_some() {
+            return Err(JobError::Terminal);
+        }
         let project_id: String = row.get("project_id");
         let revision = row.get::<i64, _>("rev") as u32;
         let next_seq = (row.get::<i64, _>("last_seq") + 1) as u64;

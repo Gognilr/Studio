@@ -13,15 +13,34 @@ const progressPercent = computed(() => {
 
 <template>
   <section class="production-view" aria-labelledby="prod-title">
+    <div v-if="!prod.isDemo" class="prod-card">
+      <div class="prod-head">
+        <div>
+          <h1 id="prod-title" class="step-title">{{ prod.currentStage }}</h1>
+          <p class="prod-sub">本机可检查已保存的讲稿版本。全课渲染尚未接入，不能生成成片。</p>
+        </div>
+        <span class="status-pill warn">未就绪</span>
+      </div>
+      <div v-if="prod.lastPreservedNote" class="preserved-box" role="status">
+        {{ prod.lastPreservedNote }}
+      </div>
+      <p v-if="prod.lastBackendError" role="alert">{{ prod.lastBackendError }}</p>
+      <div class="control-row">
+        <button type="button" class="btn-secondary" :disabled="prod.state === 'checking'" @click="prod.startBackendJob()">
+          {{ prod.state === 'checking' ? '正在检查…' : '检查制作条件' }}
+        </button>
+      </div>
+    </div>
+    <template v-else>
     <div class="demo-disclaimer" role="note">
-      <span class="status-pill demo">M1 交互模拟</span>
+      <span class="status-pill demo">流程演示</span>
       <span>当前仅演练事件流、暂停边界、中断恢复与低磁盘处理，不产生也不登记真实成片。</span>
     </div>
 
     <div v-if="prod.backgroundMode" class="bg-banner" role="status">
       <div>
-        <strong>任务已转入后台托盘（仅限主进程停留托盘，退出应用不承诺继续）</strong>
-        <p class="muted">回到前台后将从持久化快照（seq #{{ prod.lastSeq }}）恢复当前状态。</p>
+        <strong>正在演示切换至后台，不会启动托盘任务</strong>
+        <p class="muted">返回后会显示当前示例进度（#{{ prod.lastSeq }}），关闭应用不会保留。</p>
       </div>
       <button type="button" class="btn-primary" @click="prod.reopenFromBackground()">
         回到前台查看
@@ -180,7 +199,7 @@ const progressPercent = computed(() => {
         </header>
         <div class="modal-body">
           <p>
-            您可以将主进程留在系统托盘继续执行，或先保存当前进度并安全停止（已完成的 {{ prod.doneCount }} 段会被保留）。直接退出应用不会继续后台制作。
+            当前为示例演练，已推进 {{ prod.doneCount }} 段。可演示转入后台或停止，均不写入文件。
           </p>
         </div>
         <footer class="modal-footer">
@@ -190,6 +209,7 @@ const progressPercent = computed(() => {
         </footer>
       </div>
     </div>
+    </template>
   </section>
 </template>
 

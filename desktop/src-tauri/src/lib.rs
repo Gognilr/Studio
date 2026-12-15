@@ -1,6 +1,7 @@
 //! Tauri 2 backend exposing strictly named, versioned IPC commands wired to
 //! all 8 core Studio crates (domain, store, jobs, engine, models, director, media, export).
 
+mod delivery;
 mod project;
 
 use serde::{Deserialize, Serialize};
@@ -164,24 +165,18 @@ pub struct SampleSelectBody {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineQcBody {
-    pub expected_plan_sha256: String,
-    pub actual_plan_sha256: String,
-    pub video_decodable: bool,
-    pub black_frame_at_ms: Option<u64>,
-    pub expected_unit_ids: Vec<String>,
-    pub present_wav_unit_ids: Vec<String>,
-    pub srt_content: String,
+    pub job_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportDeliverBody {
+    pub job_id: String,
     pub bundle_name: String,
-    pub source_files: Vec<(String, String)>,
-    pub output_parent_dir: String,
+    pub output_dir_token: String,
     pub collision_policy: CollisionPolicy,
-    pub current_media_bundle_sha256: String,
-    pub primary_review: PrimaryReviewAttestation,
+    pub confirmed_index_sha256: Option<String>,
+    pub qc_receipt_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -495,46 +490,11 @@ async fn job_start(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<JobStartBody>,
 ) -> Result<IpcResponse<JobSnapshot>, String> {
-    let (Some(project_id), Some(rev)) = (req.project_id.as_deref(), req.base_revision) else {
-        return Ok(IpcResponse::failure(
-            "INVALID_ARGS",
-            "project_id and base_revision are required",
-            false,
-            None,
-        ));
-    };
-    match state
-        .jobs
-        .start_job(&req.request_id, project_id, rev, &req.body.kind)
-        .await
-    {
-        Ok((snap, replayed)) => {
-            if !replayed {
-                if let Ok(ev) = state
-                    .jobs
-                    .record_event(
-                        &snap.job_id,
-                        "queued",
-                        "queued",
-                        None,
-                        0,
-                        None,
-                        "job_queued",
-                    )
-                    .await
-                {
-                    let _ = app.emit("studio://job", &ev);
-                }
-            }
-            Ok(IpcResponse::success(snap, Some(rev), None))
-        }
-        Err(e) => Ok(IpcResponse::failure(
-            "JOB_START_FAILED",
-            e.to_string(),
-            false,
-            None,
-        )),
+    let (response, event) = delivery::start(&state.jobs, req).await;
+    if let Some(ev) = event {
+        let _ = app.emit("studio://job", &ev);
     }
+    Ok(response)
 }
 
 #[tauri::command]
@@ -542,19 +502,7 @@ async fn job_events(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<JobEventsBody>,
 ) -> Result<IpcResponse<Vec<JobEvent>>, String> {
-    match state
-        .jobs
-        .events_after(&req.body.job_id, req.body.after_seq)
-        .await
-    {
-        Ok(events) => Ok(IpcResponse::success(events, None, None)),
-        Err(e) => Ok(IpcResponse::failure(
-            "JOB_EVENTS_FAILED",
-            e.to_string(),
-            true,
-            None,
-        )),
-    }
+    Ok(delivery::events(&state.jobs, req).await)
 }
 
 #[tauri::command]
@@ -941,59 +889,21 @@ async fn media_select_sample(
 }
 
 #[tauri::command]
-async fn media_run_qc(req: IpcRequest<MachineQcBody>) -> Result<IpcResponse<QcReport>, String> {
-    match run_machine_qc(&QcCheckInput {
-        expected_plan_sha256: req.body.expected_plan_sha256,
-        actual_plan_sha256: req.body.actual_plan_sha256,
-        video_decodable: req.body.video_decodable,
-        black_frame_at_ms: req.body.black_frame_at_ms,
-        expected_unit_ids: req.body.expected_unit_ids,
-        present_wav_unit_ids: req.body.present_wav_unit_ids,
-        srt_content: req.body.srt_content,
-    }) {
-        Ok(report) => Ok(IpcResponse::success(report, None, None)),
-        Err(e) => Ok(IpcResponse::failure(
-            "QC_BLOCKED",
-            e.to_string(),
-            false,
-            Some("修复阻塞项后重新运行机器终检"),
-        )),
-    }
+async fn media_run_qc(
+    state: State<'_, Arc<AppState>>,
+    receipts: State<'_, delivery::NativeReceipts>,
+    req: IpcRequest<MachineQcBody>,
+) -> Result<IpcResponse<QcReport>, String> {
+    Ok(delivery::recheck(&state.jobs, &receipts, req).await)
 }
 
 #[tauri::command]
 async fn export_deliver_bundle(
+    state: State<'_, Arc<AppState>>,
+    receipts: State<'_, delivery::NativeReceipts>,
     req: IpcRequest<ExportDeliverBody>,
 ) -> Result<IpcResponse<ExportDeliverResult>, String> {
-    let source_files = req
-        .body
-        .source_files
-        .into_iter()
-        .map(|(rel, p)| (rel, PathBuf::from(p)))
-        .collect();
-    match deliver_bundle(&ExportRequest {
-        bundle_name: req.body.bundle_name,
-        source_files,
-        output_parent_dir: PathBuf::from(req.body.output_parent_dir),
-        collision_policy: req.body.collision_policy,
-        current_media_bundle_sha256: req.body.current_media_bundle_sha256,
-        primary_review: req.body.primary_review,
-    }) {
-        Ok((target_dir, index)) => Ok(IpcResponse::success(
-            ExportDeliverResult {
-                target_dir: target_dir.to_string_lossy().to_string(),
-                index,
-            },
-            None,
-            None,
-        )),
-        Err(e) => Ok(IpcResponse::failure(
-            "EXPORT_BLOCKED",
-            e.to_string(),
-            false,
-            Some("请完成全部主审场景并确认文件清单"),
-        )),
-    }
+    Ok(delivery::export(&state.jobs, &receipts, &state.tokens, req).await)
 }
 
 #[tauri::command]
@@ -1152,6 +1062,7 @@ pub fn run() {
                 .expect("failed to open studio local SQLite store");
             let store = opened.store;
             let jobs = JobManager::new(store.clone());
+            app.manage(delivery::NativeReceipts::default());
             app.manage(Arc::new(AppState {
                 store,
                 jobs,

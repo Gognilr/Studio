@@ -154,6 +154,8 @@ describe('M1 Interactive Flows (ZK-05 to ZK-08)', () => {
   it('ZK-08: indeterminate progress, interruption recovery, hard-failure block, and stale report invalidation', async () => {
     const prod = useProductionStore();
 
+    useImportSessionStore().loadDemoDeck();
+    prod.resetForProject(true);
     // Unknown total never fabricates a percentage
     prod.startSimulation({ unknownTotal: true });
     const prodView = mount(ProductionView);
@@ -172,24 +174,40 @@ describe('M1 Interactive Flows (ZK-05 to ZK-08)', () => {
     expect(prod.state).toBe('running');
     prodView.unmount();
 
+    prod.startSimulation();
+    while (prod.state === 'running') prod.advanceSimulatedStep();
     // Review hard failure cannot be bypassed with confirmed_ok
     const reviewView = mount(ReviewView);
-    expect(prod.canExport).toBe(false);
+    expect(prod.canPreviewDemo).toBe(false);
     const hardIssue = prod.issues.find((i) => i.hardFailure)!;
-    prod.resolveIssue(hardIssue.id, 'confirmed_ok');
+    prod.confirmOriginal(hardIssue.id);
     expect(hardIssue.resolved).toBe(false);
 
-    // Resolving via script edit + reviewing all scenes unlocks export
-    prod.resolveIssue(hardIssue.id, 'edit_script');
+    // The actual repair button navigates but cannot sign away a blocker.
+    await reviewView.find('.issue-card.blocking .btn-secondary').trigger('click');
+    expect(reviewView.emitted('jumpToScriptUnit')).toBeTruthy();
+    expect(hardIssue.resolved).toBe(false);
+    for (const sc of prod.scenes) prod.toggleSceneReviewed(sc.id);
+    expect(prod.canPreviewDemo).toBe(false);
+    expect(prod.reviewedSceneCount).toBe(0);
+    expect(reviewView.text()).toContain('待复检');
+    await reviewView.find('.review-header-actions .btn-secondary').trigger('click');
+    expect(prod.unresolvedBlockingCount).toBe(0);
+    expect(prod.canPreviewDemo).toBe(false);
     for (const sc of prod.scenes) {
       if (!sc.reviewed) prod.toggleSceneReviewed(sc.id);
     }
-    expect(prod.canExport).toBe(true);
+    expect(prod.canPreviewDemo).toBe(true);
 
     // Stale report invalidation re-blocks export
+    prod.requestRepair('iss-audio-1', 'redub');
+    prod.confirmOriginal('iss-audio-1');
+    expect(prod.issues.find((i) => i.id === 'iss-audio-1')?.resolved).toBe(false);
+    expect(prod.canPreviewDemo).toBe(false);
+    prod.simulateRepairAndRecheck();
     prod.simulateStaleReportInvalidation();
     expect(prod.staleReportInvalidated).toBe(true);
-    expect(prod.canExport).toBe(false);
+    expect(prod.canPreviewDemo).toBe(false);
     reviewView.unmount();
   });
 });

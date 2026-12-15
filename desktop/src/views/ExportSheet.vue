@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useProductionStore } from '../stores/production';
 import { useImportSessionStore } from '../stores/session';
 
@@ -16,6 +16,8 @@ const prod = useProductionStore();
 const session = useImportSessionStore();
 const dialogRef = ref<HTMLElement | null>(null);
 const folderNotice = ref(false);
+const confirmedOverwrite = ref(false);
+watch(() => [prod.collisionStrategy, prod.canPreviewDemo], () => { confirmedOverwrite.value = false; });
 
 function closeAndRestoreFocus() {
   emit('close');
@@ -40,7 +42,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="modal-backdrop" @click.self="closeAndRestoreFocus">
+  <div v-if="prod.canPreviewDemo" class="modal-backdrop" @click.self="closeAndRestoreFocus">
     <div
       ref="dialogRef"
       class="modal-card"
@@ -60,7 +62,7 @@ onBeforeUnmount(() => {
       </header>
 
       <div class="modal-body export-stack">
-        <template v-if="!prod.exportCompleted">
+        <template v-if="!prod.demoExportCompleted">
           <div class="manifest-box">
             <strong>预计交付成品（模拟估算约 68.4 MB）</strong>
             <ul class="manifest-list">
@@ -71,7 +73,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="prod.duplicateFileDetected" class="collision-box" role="alert">
-            <strong>目标位置已存在同名文件</strong>
+            <strong>演示情形：同名文件已存在</strong>
             <p class="muted">默认另存新版本，避免静默覆盖已有交付件。</p>
             <div class="radio-group">
               <label class="radio-opt">
@@ -87,6 +89,10 @@ onBeforeUnmount(() => {
                 <span>覆盖同名文件</span>
               </label>
             </div>
+            <label v-if="prod.collisionStrategy === 'overwrite'" class="radio-opt">
+              <input v-model="confirmedOverwrite" type="checkbox" />
+              <span>确认演示覆盖同名文件（不会写入磁盘）</span>
+            </label>
           </div>
         </template>
 
@@ -94,15 +100,15 @@ onBeforeUnmount(() => {
           <span class="status-pill ok">模拟导出流程已完成（M1 不登记真实成片）</span>
           <p class="done-file">{{ prod.exportedFileName }}</p>
           <p v-if="folderNotice" class="muted">
-            M1 演示模式不打开系统文件夹，真实交付将在 M4（ZK-22）接入。
+            演示模式未写入任何文件，不会打开系统文件夹。
           </p>
         </div>
       </div>
 
       <footer class="modal-footer">
-        <template v-if="!prod.exportCompleted">
+        <template v-if="!prod.demoExportCompleted">
           <button type="button" class="btn-secondary" @click="closeAndRestoreFocus">取消</button>
-          <button type="button" class="btn-primary" @click="prod.runSimulatedExport()">
+          <button type="button" class="btn-primary" :disabled="prod.collisionStrategy === 'overwrite' && !confirmedOverwrite" @click="prod.runSimulatedExport(confirmedOverwrite)">
             确认模拟导出
           </button>
         </template>
@@ -111,7 +117,7 @@ onBeforeUnmount(() => {
             打开输出文件夹
           </button>
           <button type="button" class="btn-primary" @click="emit('continueEditCopy'); closeAndRestoreFocus()">
-            继续编辑副本
+            返回编辑示例
           </button>
         </template>
       </footer>

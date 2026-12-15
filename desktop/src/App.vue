@@ -51,6 +51,7 @@ const activeModal = ref<'speaker' | 'settings' | 'scope' | 'export' | null>(null
 const modalTriggerEl = ref<HTMLElement | null>(null);
 
 function openModal(kind: 'speaker' | 'settings' | 'scope' | 'export', trigger: HTMLElement | null) {
+  if (kind === 'export' && !prod.canPreviewDemo) return;
   modalTriggerEl.value = trigger;
   activeModal.value = kind;
 }
@@ -112,6 +113,7 @@ async function goHome() {
 function enterStep(step: CourseStage) {
   const idx = stepToIndex(step);
   if (prod.isActiveJob && step !== 'produce') return;
+  if (idx === 5 && !prod.canReview) return;
   if (idx > 2 && (editor.readOnly || session.sourceMissing || editor.unreviewedCount > 0)) return;
   if (idx > maxUnlockedIndex.value) maxUnlockedIndex.value = idx;
   studio.activeStep = step;
@@ -253,36 +255,35 @@ const footerConfig = computed(() => {
     case 'sample':
       return {
         statusText: session.canSynthesizeVoice
-          ? '已确认样片读音与节奏，可进入全课制作'
+          ? session.demoMode ? '示例课可进入制作演示' : '可检查本机制作条件，尚未生成全课成片'
           : '当前未授权讲师声音，无法合成配音',
         statusTone: session.canSynthesizeVoice ? ('ok' as const) : ('warn' as const),
         backLabel: '上一步：编排讲稿',
-        primaryLabel: session.canSynthesizeVoice ? '进入全课制作' : '先授权讲师声音',
+        primaryLabel: session.canSynthesizeVoice ? (session.demoMode ? '进入全课制作' : '查看制作条件') : '先授权讲师声音',
         primaryDisabled: false,
         secondaryHint: null,
       };
     case 'produce':
       return {
-        statusText:
-          prod.state === 'completed'
-            ? '模拟制作已完成，可进入检查交付'
-            : `当前状态：${prod.currentStage}`,
-        statusTone: prod.state === 'interrupted' ? ('block' as const) : ('normal' as const),
+        statusText: !prod.isDemo ? '全课渲染尚未接入，暂无可核验成片'
+          : prod.canReview ? '模拟制作已完成，可演示检查交付' : `演示：${prod.currentStage}`,
+        statusTone: !prod.isDemo || prod.state === 'interrupted' ? ('warn' as const) : ('normal' as const),
         backLabel: '上一步：预览样片',
         primaryLabel: '进入检查交付',
-        primaryDisabled: prod.state !== 'completed',
-        secondaryHint: prod.state !== 'completed' ? '需完成或推进模拟制作后进入复核' : null,
+        primaryDisabled: !prod.canReview,
+        secondaryHint: prod.isDemo && !prod.canReview ? '请先完成制作演示' : null,
       };
     case 'review':
     default:
       return {
-        statusText: prod.canExport
-          ? '阻塞项已清零且全部场景已复看，可预览交付清单'
-          : `还有 ${prod.unresolvedBlockingCount} 个阻塞项，${prod.scenes.length - prod.reviewedSceneCount} 个场景待复看`,
-        statusTone: prod.canExport ? ('ok' as const) : ('warn' as const),
+        statusText: !prod.canReview ? '暂无当前版本可核验的成片'
+          : prod.canPreviewDemo ? '演示复核完成，可预览模拟清单'
+          : !prod.demoRechecked ? '演示：待重新制作与复检'
+          : `演示：还有 ${prod.unresolvedBlockingCount} 个阻塞项，${prod.scenes.length - prod.reviewedSceneCount} 个场景待复看`,
+        statusTone: prod.canPreviewDemo ? ('ok' as const) : ('warn' as const),
         backLabel: '上一步：制作全课',
-        primaryLabel: '导出交付清单',
-        primaryDisabled: !prod.canExport,
+        primaryLabel: prod.isDemo ? '预览模拟清单' : '导出交付清单',
+        primaryDisabled: !prod.canPreviewDemo,
         secondaryHint: null,
       };
   }
@@ -347,12 +348,12 @@ function handleFooterPrimary() {
       }
       break;
     case 'produce':
-      if (prod.state === 'completed') {
+      if (prod.canReview) {
         enterStep('review');
       }
       break;
     case 'review':
-      if (prod.canExport) {
+      if (prod.canPreviewDemo) {
         openModal('export', null);
       }
       break;
@@ -467,7 +468,7 @@ onMounted(async () => {
     />
 
     <ExportSheet
-      v-if="activeModal === 'export'"
+      v-if="activeModal === 'export' && prod.canPreviewDemo"
       :trigger-el="modalTriggerEl"
       @close="closeModal"
       @continue-edit-copy="enterStep('script')"

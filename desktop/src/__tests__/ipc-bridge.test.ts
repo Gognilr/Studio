@@ -92,8 +92,12 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
     });
     await createProject({ title: '测试课', source_sha256: 'abc', draft: sampleCourse });
     await saveDraft('proj-1', 1, 2, sampleCourse);
-    await startJob('proj-1', 'full_render');
-    await fetchJobEvents('job-1', 0);
+    const lock = { project_id: 'proj-1', base_revision: 3, draft_seq: 7 };
+    await startJob(lock, 'full_render');
+    await fetchJobEvents(lock, 'job-1', 0);
+    expect(invokeMock).toHaveBeenCalledWith('job_start', {
+      req: expect.objectContaining({ ...lock, body: { kind: 'full_render' } }),
+    });
     await snapshotDeck('E:\\slides\\demo.pptx', 'demo-slug');
     await importDeckBytes('真实课件.pptx', 'UEsDBAo=', 'real-slug');
     await importSpeaker({
@@ -131,28 +135,13 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
     });
     await freezeCourse({ course: sampleCourse, reviewer: '王审校', reviewed_pages: [1] });
     await selectSampleManifest(sampleCourse, []);
-    await runMachineQc({
-      expected_plan_sha256: 'sha-1',
-      actual_plan_sha256: 'sha-1',
-      video_decodable: true,
-      black_frame_at_ms: null,
-      expected_unit_ids: ['u-01'],
-      present_wav_unit_ids: ['u-01'],
-      srt_content: '1\n00:00:00,000 --> 00:00:04,200\n进入作业区前先核对气体检测仪读数。\n',
+    await runMachineQc(lock, 'job-1');
+    await deliverExportBundle(lock, {
+      job_id: 'job-1', bundle_name: 'safe_course', output_dir_token: 'token',
+      collision_policy: 'new_version', confirmed_index_sha256: null, qc_receipt_id: 'qc-1',
     });
-    await deliverExportBundle({
-      bundle_name: 'safe_course',
-      source_files: [['course.mp4', 'E:\\tmp\\course.mp4']],
-      output_parent_dir: 'E:\\StudioOutput',
-      collision_policy: 'NewVersion',
-      current_media_bundle_sha256: 'media-sha-1',
-      primary_review: {
-        reviewer: '王审校',
-        approved: true,
-        reviewed_scene_count: 3,
-        total_scene_count: 3,
-        media_bundle_sha256: 'media-sha-1',
-      },
+    expect(invokeMock).toHaveBeenCalledWith('export_deliver_bundle', {
+      req: expect.objectContaining({ ...lock, body: expect.objectContaining({ collision_policy: 'new_version' }) }),
     });
     await synthesizePreviewAudio({
       speaker_id: 'spk-1', speaker_rev: 1,
@@ -211,30 +200,12 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
       expect(httpsOk.data.masked_hint).toBe('****1234');
     }
 
-    const qcBlocked = await runMachineQc({
-      expected_plan_sha256: 'a',
-      actual_plan_sha256: 'a',
-      video_decodable: true,
-      black_frame_at_ms: 1200,
-      expected_unit_ids: ['u-01'],
-      present_wav_unit_ids: ['u-01'],
-      srt_content: '',
-    });
-    expect(qcBlocked.ok).toBe(false);
-
-    const exportBlocked = await deliverExportBundle({
-      bundle_name: 'demo',
-      source_files: [],
-      output_parent_dir: 'E:\\Out',
-      collision_policy: 'NewVersion',
-      current_media_bundle_sha256: 'sha',
-      primary_review: {
-        reviewer: '主审',
-        approved: true,
-        reviewed_scene_count: 1,
-        total_scene_count: 3,
-        media_bundle_sha256: 'sha',
-      },
+    const lock = { project_id: 'p', base_revision: 1, draft_seq: 2 };
+    expect((await startJob(lock, 'full_render')).ok).toBe(false);
+    expect((await runMachineQc(lock, 'job')).ok).toBe(false);
+    const exportBlocked = await deliverExportBundle(lock, {
+      job_id: 'job', bundle_name: 'demo', output_dir_token: 't',
+      collision_policy: 'new_version', confirmed_index_sha256: null, qc_receipt_id: 'qc',
     });
     expect(exportBlocked.ok).toBe(false);
   });
@@ -298,37 +269,14 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
     expect(session.deckLoaded).toBe(false);
     expect(session.slides).toHaveLength(0);
 
-    // Resolve all blocking issues and scenes, then call runBackendExport
-    for (const issue of production.issues) {
-      if (issue.hardFailure) production.resolveIssue(issue.id, 'redub');
-    }
-    for (const sc of production.scenes) {
-      if (!sc.reviewed) production.toggleSceneReviewed(sc.id);
-    }
-    invokeMock.mockResolvedValueOnce({
-      ok: true,
-      revision: null,
-      draft_seq: null,
-      data: {
-        target_dir: 'E:\\StudioOutput\\safe_course_v2',
-        index: {
-          bundle_name: 'safe_course',
-          exported_at: '2026-12-14T12:00:00Z',
-          reviewer: '主审员',
-          media_bundle_sha256: 'media-sha',
-          files: [],
-        },
-      },
-    });
-    const exported = await production.runBackendExport({
-      bundleName: 'safe_course',
-      sourceFiles: [['course.mp4', 'E:\\tmp\\course.mp4']],
-      outputParentDir: 'E:\\StudioOutput',
-      mediaBundleSha256: 'media-sha',
-      reviewer: '主审员',
-    });
-    expect(exported).toBe(true);
-    expect(production.lastExportTargetDir).toBe('E:\\StudioOutput\\safe_course_v2');
+    // Browser/demo scene selections can never authorize a native delivery.
+    production.resetForProject(false);
+    production.simulateRepairAndRecheck();
+    production.runSimulatedExport(true);
+    expect(production.canPreviewDemo).toBe(false);
+    expect(production.exportCompleted).toBe(false);
+    expect(production.lastExportTargetDir).toBeNull();
+    expect(invokeMock.mock.calls.map(([name]) => name)).not.toContain('export_deliver_bundle');
   });
 
   it('blocks simulated browser audio and permits legacy inspection in LibraryView', async () => {

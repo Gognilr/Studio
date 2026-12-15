@@ -27,31 +27,39 @@ function sceneKindLabel(kind: string): string {
 
 <template>
   <section class="review-view" aria-labelledby="review-heading">
+    <div v-if="!prod.canReview" class="alert-block" role="alert">
+      <h1 id="review-heading" class="step-title">暂无可核验成片</h1>
+      <span>没有当前版本的制作和机器检查回执，不能复核或交付。</span>
+    </div>
+    <template v-else>
     <div class="review-header">
       <div>
-        <h1 id="review-heading" class="step-title">检查与交付复核</h1>
+        <h1 id="review-heading" class="step-title">检查与交付复核（演示）</h1>
         <p class="review-sub">
-          按阻塞、待听、待看排序。必须逐场景核对，禁止一键代签或放行机器硬失败。
+          仅演示处理流程，不产生真实机检或主审回执。复检后仍需逐场景核对。
         </p>
       </div>
       <div class="review-header-actions">
+        <button v-if="!prod.demoRechecked" type="button" class="btn-secondary" @click="prod.simulateRepairAndRecheck()">
+          演示修复后重新制作与复检
+        </button>
         <button type="button" class="btn-ghost" @click="prod.simulateStaleReportInvalidation()">
           演示旧报告失效
         </button>
         <button
           type="button"
           class="btn-primary"
-          :disabled="!prod.canExport"
+          :disabled="!prod.canPreviewDemo"
           @click="emit('openExport', $event.currentTarget as HTMLElement)"
         >
-          预览交付清单
+          预览模拟清单
         </button>
       </div>
     </div>
 
     <div v-if="prod.staleReportInvalidated" class="alert-block" role="alert">
-      <strong>检测到讲稿已变更，第 4 页及之后的旧复核证据已失效</strong>
-      <span>请重新核对标记为「旧证据失效」的场景后再导出。</span>
+      <strong>待重新制作与复检，旧复核证据已失效</strong>
+      <span>修改讲稿、申请重配音都不代表已修复。复检通过后才能重新核对场景。</span>
     </div>
 
     <div v-if="prod.activeReviewSeekMs !== null" class="seek-banner tabular-nums" role="status">
@@ -83,6 +91,8 @@ function sceneKindLabel(kind: string): string {
               <span class="tabular-nums muted">第 {{ issue.page }} 页 · {{ (issue.timestampMs / 1000).toFixed(1) }}s</span>
             </div>
             <div class="issue-title">{{ issue.title }}</div>
+            <span v-if="issue.resolved" class="status-pill ok">演示已处理</span>
+            <span v-else-if="issue.resolution" class="status-pill warn">待复检</span>
             <p class="issue-detail">{{ issue.detail }}</p>
             <div class="issue-actions">
               <button type="button" class="btn-ghost" @click="prod.selectIssueForReview(issue)">
@@ -91,7 +101,7 @@ function sceneKindLabel(kind: string): string {
               <button
                 type="button"
                 class="btn-secondary"
-                @click="prod.resolveIssue(issue.id, 'edit_script'); emit('jumpToScriptUnit', issue.unitId)"
+                @click="prod.requestRepair(issue.id, 'edit_script'); emit('jumpToScriptUnit', issue.unitId)"
               >
                 修改讲稿
               </button>
@@ -99,16 +109,16 @@ function sceneKindLabel(kind: string): string {
                 v-if="issue.severity === 'audio'"
                 type="button"
                 class="btn-secondary"
-                @click="prod.resolveIssue(issue.id, 'redub')"
+                @click="prod.requestRepair(issue.id, 'redub')"
               >
                 重新配音
               </button>
               <!-- Machine hard failure NEVER exposes "confirm ok" bypass (UI.md / ZK-08) -->
               <button
-                v-if="!issue.hardFailure"
+                v-if="!issue.hardFailure && !issue.resolution"
                 type="button"
                 class="btn-ghost"
-                @click="prod.resolveIssue(issue.id, 'confirmed_ok')"
+                @click="prod.confirmOriginal(issue.id)"
               >
                 确认原音无误
               </button>
@@ -142,6 +152,7 @@ function sceneKindLabel(kind: string): string {
               type="button"
               class="btn-secondary"
               :aria-pressed="sc.reviewed && !sc.stale"
+              :disabled="sc.stale || !prod.demoRechecked"
               @click="prod.toggleSceneReviewed(sc.id)"
             >
               {{ sc.reviewed && !sc.stale ? '已复看' : '标记已复看' }}
@@ -150,6 +161,7 @@ function sceneKindLabel(kind: string): string {
         </ul>
       </div>
     </div>
+    </template>
   </section>
 </template>
 
