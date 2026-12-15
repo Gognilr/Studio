@@ -287,7 +287,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="lesson-desk" :class="{ 'lesson-desk--script': props.mode === 'script' }" :aria-label="props.mode === 'script' ? '编排讲稿工作台' : '预览样片工作台'">
+  <section class="lesson-desk" :class="'lesson-desk--' + props.mode" :aria-label="props.mode === 'script' ? '编排讲稿工作台' : '预览样片工作台'">
     <SlideRail
       v-if="!session.voiceOnlyMode"
       :slides="session.slides"
@@ -315,7 +315,7 @@ onBeforeUnmount(() => {
             :disabled="!canGenerate || session.slides.length === 0"
             @click="handleGenerateRepresentativeSamples"
           >
-            {{ isSynthesizing ? '正在合成语音...' : '抽查生成 3 页试听（首/中/尾）' }}
+            {{ isSynthesizing ? '正在合成语音...' : '生成首中尾 3 页' }}
           </button>
           <button
             type="button"
@@ -323,7 +323,7 @@ onBeforeUnmount(() => {
             :disabled="!currentSlide || !canGenerate"
             @click="currentSlide && handleGenerateSamplePage(currentSlide.page)"
           >
-            生成第 {{ editor.selectedPage }} 页试听
+            生成第 {{ editor.selectedPage }} 页
           </button>
           <button
             type="button"
@@ -334,7 +334,7 @@ onBeforeUnmount(() => {
           >
             {{
               !canAuditionCurrentPage
-                ? '试听当前页（未生成）'
+                ? '本页未生成'
                 : editor.isPlaying
                   ? '暂停试听'
                   : '试听当前页'
@@ -469,7 +469,8 @@ onBeforeUnmount(() => {
 }
 
 /* The text is the editing surface; the center remains an independent scroll pane. */
-.lesson-desk--script {
+.lesson-desk--script,
+.lesson-desk--sample {
   --rail-left-width: clamp(148px, 14.2vw, 208px);
   --rail-right-width: clamp(328px, 28vw, 420px);
 }
@@ -479,5 +480,20 @@ onBeforeUnmount(() => {
 }
 @media (min-width: 991px) and (max-width: 1160px) {
   .lesson-desk--script .center-stage { gap: 10px; padding: 12px; }
+}
+
+.lesson-desk--sample .sample-guide-bar {
+  box-shadow: none;
+  border-color: var(--border-subtle);
+  gap: 8px 12px;
+  padding: 12px;
+}
+.lesson-desk--sample .sample-guide-info { gap: 3px; }
+.lesson-desk--sample .sample-guide-actions { gap: 6px; }
+.lesson-desk--sample .sample-guide-actions > button { padding-inline: 12px; }
+@media (max-height: 730px) {
+  .lesson-desk--sample .center-stage { gap: 8px; padding: 10px 12px; }
+  .lesson-desk--sample .sample-guide-bar { padding: 8px 10px; }
+  .lesson-desk--sample .sample-guide-actions > button { min-height: 36px; }
 }
 </style>

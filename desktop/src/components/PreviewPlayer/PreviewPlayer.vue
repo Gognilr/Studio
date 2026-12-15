@@ -863,12 +863,14 @@ onBeforeUnmount(() => {
 }
 
 .sample-preview .stage-frame {
+  min-height: 0;
   background: #141824;
   border-color: #30394b;
   box-shadow: none;
 }
 
 .sample-preview .slide-canvas {
+  max-width: min(820px, calc(32vh * 16 / 9));
   border: 0;
   box-shadow: none;
 }
@@ -933,7 +935,7 @@ onBeforeUnmount(() => {
 
 @media (max-height: 730px) {
   .sample-preview { gap: 8px; }
-  .sample-preview .slide-canvas { max-width: min(820px, calc(33vh * 16 / 9)); }
+  .sample-preview .slide-canvas { max-width: min(820px, calc(27vh * 16 / 9)); }
   .sample-preview .play-circle { width: 44px; height: 44px; }
 }
 
