@@ -4,6 +4,7 @@
   "description": "Minimal capability for the main local desktop window (no shell, fs, or sql plugins).",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-destroy"
   ]
 }

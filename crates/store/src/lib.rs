@@ -3,6 +3,7 @@
 
 mod backup;
 pub mod legacy;
+pub mod voice_draft;
 mod snapshot;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};

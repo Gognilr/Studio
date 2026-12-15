@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { CourseStage, ProjectSummary } from './ipc/types';
+import { useVoiceDraftStore } from './stores/voiceDraft';
 import { useStudioStore } from './stores/studio';
 import { useImportSessionStore } from './stores/session';
 import { useEditorStore } from './stores/editor';
@@ -24,6 +25,7 @@ const studio = useStudioStore();
 const session = useImportSessionStore();
 const editor = useEditorStore();
 const prod = useProductionStore();
+const voiceDraft = useVoiceDraftStore();
 
 const activeSurface = ref<'start' | 'workspace' | 'audio_only' | 'library'>('start');
 const theme = ref<'light' | 'dark'>(
@@ -89,6 +91,14 @@ async function canLeaveProject() {
   if (prod.isActiveJob) {
     prod.showCloseGuard = true;
     return false;
+  }
+  if (activeSurface.value === 'audio_only') {
+    leaving.value = true;
+    try {
+      return await voiceDraft.flush() && !voiceDraft.dirty;
+    } finally {
+      leaving.value = false;
+    }
   }
   if (!editor.hasUnsavedChanges) return true;
   leaving.value = true;
@@ -361,7 +371,7 @@ function handleFooterPrimary() {
 }
 
 function beforeUnload(event: BeforeUnloadEvent) {
-  if (!editor.hasUnsavedChanges) return;
+  if (!editor.hasUnsavedChanges && !voiceDraft.dirty) return;
   event.preventDefault();
   event.returnValue = true;
 }

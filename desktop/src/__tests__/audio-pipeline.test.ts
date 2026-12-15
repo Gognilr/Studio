@@ -107,7 +107,11 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
 
   it('sends the original unabridged text and no fake result fields, and rejects an unbound success', async () => {
     selectFixture();
+    invoke.mockResolvedValueOnce({ ok: true, draft_seq: 0, data: { script: '', glossary: '' } });
     const view = mount(AudioOnlyView);
+    await flushPromises();
+    expect(invoke.mock.calls[0]?.[0]).toBe('voice_draft_load');
+    invoke.mockClear();
     const script = '  🍃第一句。\n\n' + '长段落。'.repeat(500) + ' 尾句  ';
     await view.get('#audio-script').setValue(script);
     await view.get('#audio-glossary').setValue('MCP => M-C-P');
@@ -124,6 +128,9 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     await flushPromises();
     expect(view.text()).toContain('本机配音请求未完成');
     expect(view.get('button.btn-primary').attributes('disabled')).toBeUndefined();
+    invoke.mockResolvedValueOnce({ ok: true, draft_seq: 1, data: null });
+    const { useVoiceDraftStore } = await import('../stores/voiceDraft');
+    expect(await useVoiceDraftStore().flush()).toBe(true);
     view.unmount();
   });
 

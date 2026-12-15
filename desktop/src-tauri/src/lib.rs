@@ -3,6 +3,7 @@
 
 mod delivery;
 mod project;
+mod voice_draft;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -1075,6 +1076,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            voice_draft::voice_draft_load,
+            voice_draft::voice_draft_save,
             runtime_probe,
             project_list,
             project_open,

@@ -1,11 +1,57 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { storeToRefs } from 'pinia';
+import { useVoiceDraftStore } from '../stores/voiceDraft';
 import { exportStandaloneAudio, type AudioExportReceiptResult } from '../ipc/client';
 import { useImportSessionStore } from '../stores/session';
 
 const session = useImportSessionStore();
-const rawScript = ref('');
-const glossaryNote = ref('');
+const draft = useVoiceDraftStore();
+const { script: rawScript, glossary: glossaryNote } = storeToRefs(draft);
+const confirmDiscard = ref(false);
+const closeWarning = ref('');
+void draft.open();
+
+function saveShortcut(event: KeyboardEvent) {
+  if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's' || event.isComposing) return;
+  event.preventDefault();
+  void draft.flush();
+}
+
+function discard() {
+  if (!confirmDiscard.value) {
+    confirmDiscard.value = true;
+  } else if (draft.discardAfterConfirmation()) {
+    confirmDiscard.value = false;
+    void draft.open();
+  }
+}
+
+watch([rawScript, glossaryNote, () => draft.error], () => { confirmDiscard.value = false; });
+let stopClose: (() => void) | undefined;
+let disposed = false;
+onMounted(async () => {
+  window.addEventListener('keydown', saveShortcut);
+  if (!('__TAURI_INTERNALS__' in window)) return;
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    if (disposed) return;
+    // Tauri awaits this callback, then destroys the window unless we cancel.
+    const off = await getCurrentWindow().onCloseRequested(async event => {
+      if (disposed || !draft.dirty) return;
+      if (!await draft.flush() || draft.dirty) event.preventDefault();
+    });
+    if (disposed) off();
+    else stopClose = off;
+  } catch {
+    closeWarning.value = '关闭保护不可用，请确认草稿已保存再退出。';
+  }
+});
+onBeforeUnmount(() => {
+  disposed = true;
+  stopClose?.();
+  window.removeEventListener('keydown', saveShortcut);
+});
 const running = ref(false);
 const receipt = ref<AudioExportReceiptResult | null>(null);
 const errorMessage = ref<string | null>(null);
@@ -22,7 +68,7 @@ onBeforeUnmount(() => { revision++; });
 async function loadText(event: Event) {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
-  if (!file || running.value) return;
+  if (!file || running.value || !draft.ready) return;
   const ticket = ++revision;
   receipt.value = null;
   errorMessage.value = null;
@@ -40,7 +86,7 @@ async function loadText(event: Event) {
 
 async function runStandalonePipeline() {
   const speaker = session.selectedSpeaker;
-  if (running.value || !session.canSynthesizeVoice || !speaker || !segments.value.length) return;
+  if (!draft.ready || running.value || !session.canSynthesizeVoice || !speaker || !segments.value.length) return;
   const ticket = ++revision;
   const script = rawScript.value;
   const payload = {
@@ -87,17 +133,25 @@ async function runStandalonePipeline() {
           导入或粘贴讲稿，使用已授权的讲师录音在本机生成 WAV、MP3 和完整讲稿。
         </p>
       </div>
+      <div class="draft-status" :class="{ warn: draft.error || closeWarning }">
+        <span role="status" aria-live="polite">{{ draft.status }}</span>
+        <span v-if="closeWarning">{{ closeWarning }}</span>
+        <button v-if="draft.error" type="button" class="btn-ghost" @click="draft.ready ? draft.flush() : draft.open()">重试</button>
+        <button v-if="draft.error && draft.dirty" type="button" class="btn-ghost" @click="discard">
+          {{ confirmDiscard ? '确认放弃并重新读取' : '放弃本次修改' }}
+        </button>
+      </div>
       <span class="status-pill">{{ session.selectedSpeaker?.name ?? '尚未选择讲师' }}</span>
     </div>
 
     <div class="grid">
       <div class="panel">
         <label class="label" for="audio-import">导入 UTF-8 文本（最多 30000 字）</label>
-        <input id="audio-import" type="file" accept=".txt,text/plain" :disabled="running" @change="loadText" />
+        <input id="audio-import" type="file" accept=".txt,text/plain" :disabled="running || !draft.ready" @change="loadText" />
         <label class="label" for="audio-script">完整讲稿（合成时按语义分段，导出保留原文）</label>
-        <textarea id="audio-script" v-model="rawScript" :disabled="running" rows="8" placeholder="粘贴讲稿或在上方选择文本文件" class="textarea" />
+        <textarea id="audio-script" v-model="rawScript" :disabled="running || !draft.ready" rows="8" placeholder="粘贴讲稿或在上方选择文本文件" class="textarea" />
         <label class="label" for="audio-glossary">发音词表（可选）</label>
-        <input id="audio-glossary" v-model="glossaryNote" :disabled="running" placeholder="例如：MCP => M-C-P" type="text" class="input" />
+        <input id="audio-glossary" v-model="glossaryNote" :disabled="running || !draft.ready" placeholder="例如：MCP => M-C-P" type="text" class="input" />
       </div>
 
       <div class="panel">
@@ -109,7 +163,7 @@ async function runStandalonePipeline() {
           <button
             type="button"
             class="btn-primary"
-            :disabled="!session.canSynthesizeVoice || segments.length === 0 || running"
+            :disabled="!draft.ready || !session.canSynthesizeVoice || segments.length === 0 || running"
             @click="runStandalonePipeline"
           >
             {{ running ? '正在本机合成并校验…' : '执行配音与回执校验' }}
@@ -140,6 +194,8 @@ async function runStandalonePipeline() {
   align-items: flex-start;
   gap: var(--space-3);
 }
+.draft-status { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.draft-status.warn { color: var(--text-primary); }
 .step-title {
   margin: 0;
   font-size: var(--text-step);
