@@ -1,0 +1,839 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import type { AnnotationBox, AnnotationKind, DemoSlideMeta, DemoUnitExtended } from '../../fixtures/demoCourse';
+
+const props = defineProps<{
+  slide: DemoSlideMeta | null;
+  unit: DemoUnitExtended | null;
+  mode: 'script' | 'sample';
+  isPlaying: boolean;
+  playbackRate: 0.75 | 1 | 1.25 | 1.5;
+  subtitleMode: 'soft_track' | 'burned';
+  showSubtitles: boolean;
+  annotations: AnnotationBox[];
+}>();
+
+const emit = defineEmits<{
+  togglePlay: [];
+  setRate: [rate: 0.75 | 1 | 1.25 | 1.5];
+  toggleSubtitles: [];
+  setSubtitleMode: [mode: 'soft_track' | 'burned'];
+  updateAnnotation: [id: string, patch: Partial<Pick<AnnotationBox, 'x' | 'y' | 'w' | 'h' | 'triggerWord'>>];
+  addAnnotation: [page: number, unitId: string, kind: AnnotationKind];
+  addAnnotationAt: [page: number, unitId: string, kind: AnnotationKind, rect: { x: number; y: number; w: number; h: number }];
+  removeAnnotation: [id: string];
+}>();
+
+const showVisualTools = ref(false);
+const activeBrush = ref<AnnotationKind | null>(null);
+const canvasInnerRef = ref<HTMLElement | null>(null);
+const audioRef = ref<HTMLAudioElement | null>(null);
+const audioError = ref<string | null>(null);
+let activeBlobUrl: string | null = null;
+
+interface DragState {
+  startX: number;
+  startY: number;
+  currX: number;
+  currY: number;
+}
+const dragState = ref<DragState | null>(null);
+
+const pageAnnotations = computed(() =>
+  props.slide ? props.annotations.filter((a) => a.page === props.slide?.page) : []
+);
+
+const canPlay = computed(() => {
+  if (props.mode !== 'sample') return true;
+  return Boolean(props.slide?.sampleGenerated && props.unit?.audioDataUrl);
+});
+
+const brushTools: Array<{ kind: AnnotationKind; label: string }> = [
+  { kind: 'circle', label: '红圈' },
+  { kind: 'underline', label: '下划线' },
+  { kind: 'highlight', label: '高亮框' },
+  { kind: 'arrow', label: '箭头' },
+];
+
+const rates: Array<0.75 | 1 | 1.25 | 1.5> = [0.75, 1, 1.25, 1.5];
+
+const draftBox = computed(() => {
+  if (!dragState.value) return null;
+  const x = Math.min(dragState.value.startX, dragState.value.currX);
+  const y = Math.min(dragState.value.startY, dragState.value.currY);
+  const w = Math.abs(dragState.value.currX - dragState.value.startX);
+  const h = Math.abs(dragState.value.currY - dragState.value.startY);
+  return { x, y, w, h };
+});
+
+function toggleBrush(kind: AnnotationKind) {
+  activeBrush.value = activeBrush.value === kind ? null : kind;
+}
+
+function getNormalizedPoint(e: PointerEvent): { x: number; y: number } | null {
+  const el = canvasInnerRef.value;
+  if (!el) return null;
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+  return { x, y };
+}
+
+function onCanvasPointerDown(e: PointerEvent) {
+  if (!activeBrush.value || !props.slide) return;
+  if ((e.target as HTMLElement | null)?.closest('.ann-remove-btn')) return;
+  const pt = getNormalizedPoint(e);
+  if (!pt) return;
+  e.preventDefault();
+  dragState.value = { startX: pt.x, startY: pt.y, currX: pt.x, currY: pt.y };
+}
+
+function onCanvasPointerMove(e: PointerEvent) {
+  if (!dragState.value) return;
+  const pt = getNormalizedPoint(e);
+  if (!pt) return;
+  dragState.value = { ...dragState.value, currX: pt.x, currY: pt.y };
+}
+
+function onCanvasPointerUp() {
+  if (!dragState.value || !activeBrush.value || !props.slide) {
+    dragState.value = null;
+    return;
+  }
+  const box = draftBox.value;
+  const kind = activeBrush.value;
+  const page = props.slide.page;
+  const unitId = props.unit?.id || 'u-01';
+  dragState.value = null;
+
+  if (!box) return;
+  if (box.w < 0.025 && box.h < 0.025) {
+    // Quick click: drop a sensibly sized mark centered at cursor
+    const defaultW = kind === 'underline' ? 0.28 : 0.22;
+    const defaultH = kind === 'underline' ? 0.04 : 0.14;
+    const cx = Math.max(0.02, Math.min(1 - defaultW - 0.02, box.x - defaultW / 2));
+    const cy = Math.max(0.02, Math.min(1 - defaultH - 0.02, box.y - defaultH / 2));
+    emit('addAnnotationAt', page, unitId, kind, { x: cx, y: cy, w: defaultW, h: defaultH });
+  } else {
+    emit('addAnnotationAt', page, unitId, kind, {
+      x: box.x,
+      y: box.y,
+      w: Math.max(0.04, box.w),
+      h: Math.max(kind === 'underline' ? 0.025 : 0.04, box.h),
+    });
+  }
+}
+
+function revokeActiveBlobUrl() {
+  if (activeBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    URL.revokeObjectURL(activeBlobUrl);
+    activeBlobUrl = null;
+  }
+}
+
+function toPlayableAudioUrl(dataUrl: string): string {
+  if (!dataUrl.startsWith('data:')) return dataUrl;
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) return dataUrl;
+  const header = dataUrl.slice(5, commaIdx);
+  const mime = header.split(';')[0] || 'audio/wav';
+  const b64 = dataUrl.slice(commaIdx + 1);
+  if (typeof atob !== 'function' || typeof Blob === 'undefined' || typeof URL?.createObjectURL !== 'function') {
+    return dataUrl;
+  }
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  revokeActiveBlobUrl();
+  activeBlobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+  return activeBlobUrl;
+}
+
+function stopAudioPlayback() {
+  if (audioRef.value) {
+    audioRef.value.pause();
+    audioRef.value.currentTime = 0;
+  }
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+  }
+}
+
+function handleAudioEnded() {
+  if (props.isPlaying) {
+    emit('togglePlay');
+  }
+}
+
+function handleAudioError() {
+  if (!props.isPlaying) return;
+  const code = audioRef.value?.error?.code;
+  audioError.value = `音频解码或播放失败（错误码 ${code ?? 'unknown'}），请重新生成本页试听。`;
+  emit('togglePlay');
+}
+
+watch(
+  [() => props.isPlaying, () => props.unit?.id, () => props.unit?.audioDataUrl, () => props.playbackRate],
+  ([playing, , audioUrl, rate]) => {
+    stopAudioPlayback();
+    audioError.value = null;
+    if (!playing) return;
+
+    if (audioUrl && audioRef.value) {
+      try {
+        const playableUrl = toPlayableAudioUrl(audioUrl);
+        audioRef.value.src = playableUrl;
+        audioRef.value.muted = false;
+        audioRef.value.volume = 1.0;
+        audioRef.value.playbackRate = rate;
+        audioRef.value.load();
+        const playPromise = audioRef.value.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            audioError.value = `浏览器阻止或无法播放音频：${msg}`;
+            if (props.isPlaying) emit('togglePlay');
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        audioError.value = `音频装载失败：${msg}`;
+        if (props.isPlaying) emit('togglePlay');
+      }
+      return;
+    }
+
+    // Fallback in script mode when no synthesized WAV exists yet
+    const narration = props.unit?.narration;
+    if (
+      props.mode !== 'sample' &&
+      narration?.trim() &&
+      typeof window !== 'undefined' &&
+      'speechSynthesis' in window &&
+      typeof SpeechSynthesisUtterance !== 'undefined'
+    ) {
+      const utter = new SpeechSynthesisUtterance(narration);
+      utter.lang = 'zh-CN';
+      utter.rate = rate;
+      utter.onend = () => {
+        if (props.isPlaying) emit('togglePlay');
+      };
+      window.speechSynthesis.speak(utter);
+    }
+  }
+);
+
+onBeforeUnmount(() => {
+  stopAudioPlayback();
+  revokeActiveBlobUrl();
+});
+</script>
+
+<template>
+  <div class="preview-player">
+    <audio ref="audioRef" class="hidden-audio" preload="auto" @ended="handleAudioEnded" @error="handleAudioError" />
+
+    <div class="stage-toolbar">
+      <div class="stage-meta">
+        <span v-if="slide" class="tabular-nums stage-page">第 {{ slide.page }} 页</span>
+        <span class="stage-title">{{ slide?.title ?? '纯配音工作区' }}</span>
+      </div>
+      <div class="stage-controls">
+        <div class="quick-brush-group" role="group" aria-label="画笔工具">
+          <button
+            v-for="tool in brushTools"
+            :key="tool.kind"
+            type="button"
+            class="btn-ghost brush-pill"
+            :class="{ active: activeBrush === tool.kind }"
+            :disabled="!slide"
+            @click="toggleBrush(tool.kind)"
+          >
+            {{ activeBrush === tool.kind ? `画笔:${tool.label}` : `+ ${tool.label}` }}
+          </button>
+          <button
+            v-if="activeBrush"
+            type="button"
+            class="btn-ghost brush-exit"
+            @click="activeBrush = null"
+          >
+            完成绘制
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="btn-secondary"
+          :aria-expanded="showVisualTools"
+          @click="showVisualTools = !showVisualTools"
+        >
+          {{ showVisualTools ? '收起微调' : `标注列表 (${pageAnnotations.length})` }}
+        </button>
+        <button
+          type="button"
+          class="btn-ghost"
+          :disabled="subtitleMode === 'burned'"
+          :title="subtitleMode === 'burned' ? '当前样片为硬烧录字幕，不可单独关闭' : '切换字幕轨道显示'"
+          @click="emit('toggleSubtitles')"
+        >
+          {{ subtitleMode === 'burned' ? '硬字幕' : showSubtitles ? '字幕：开' : '字幕：关' }}
+        </button>
+      </div>
+    </div>
+
+    <div v-if="activeBrush" class="brush-hint-bar" role="status">
+      画笔已开启：直接在下方 PPT 画面上<strong>按住鼠标拖拽框选</strong>（或单击放置），画错可直接点标注右上角 <strong>×</strong> 删除。
+    </div>
+
+    <!-- 16:9 contain stage: never crops slide content (UI.md) -->
+    <div class="stage-frame">
+      <div class="slide-canvas" role="img" :aria-label="slide ? `第 ${slide.page} 页画面：${slide.title}` : '纯配音预览区'">
+        <div
+          ref="canvasInnerRef"
+          class="slide-inner"
+          :class="{ 'brush-drawing': activeBrush !== null }"
+          @pointerdown="onCanvasPointerDown"
+          @pointermove="onCanvasPointerMove"
+          @pointerup="onCanvasPointerUp"
+          @pointerleave="onCanvasPointerUp"
+        >
+          <div class="slide-kicker">
+            <span v-if="mode === 'sample' && slide && !slide.sampleGenerated" class="status-pill warn">
+              未生成试听语音 · 请先点击上方生成
+            </span>
+            <span v-else-if="mode === 'sample' && slide?.sampleGenerated && unit?.audioDataUrl" class="status-pill ok">
+              本页试听语音已就绪
+            </span>
+            <span v-else-if="slide?.hasStaticizedAnimation" class="status-pill">
+              原动画已静态化
+            </span>
+          </div>
+          <img
+            v-if="slide?.imageDataUrl"
+            :src="slide.imageDataUrl"
+            :alt="`第 ${slide.page} 页：${slide.title}`"
+            class="stage-slide-img"
+            draggable="false"
+          />
+          <div v-else class="slide-fallback-text">
+            <h2 class="slide-heading">{{ slide?.title ?? '纯配音模式（无幻灯片画面）' }}</h2>
+            <p class="slide-body">{{ slide?.bodyText ?? unit?.narration ?? '' }}</p>
+          </div>
+
+          <!-- Normalized annotation boxes (0..1 coordinates, invariant to resize) -->
+          <div
+            v-for="ann in pageAnnotations"
+            :key="ann.id"
+            class="ann-overlay"
+            :class="`ann-${ann.kind || 'circle'}`"
+            :style="{
+              left: `${ann.x * 100}%`,
+              top: `${ann.y * 100}%`,
+              width: `${ann.w * 100}%`,
+              height: `${ann.h * 100}%`,
+            }"
+          >
+            <span class="ann-badge">
+              {{ ann.label }}
+              <button
+                type="button"
+                class="ann-remove-btn"
+                title="删除此标注"
+                aria-label="删除此标注"
+                @click.stop="emit('removeAnnotation', ann.id)"
+              >
+                ×
+              </button>
+            </span>
+          </div>
+
+          <!-- Live drag preview -->
+          <div
+            v-if="draftBox && activeBrush"
+            class="ann-overlay ann-draft"
+            :class="`ann-${activeBrush}`"
+            :style="{
+              left: `${draftBox.x * 100}%`,
+              top: `${draftBox.y * 100}%`,
+              width: `${draftBox.w * 100}%`,
+              height: `${draftBox.h * 100}%`,
+            }"
+          />
+        </div>
+
+        <div v-if="(showSubtitles || subtitleMode === 'burned') && unit" class="subtitle-bar" :title="unit.narration">
+          {{ unit.narration }}
+        </div>
+      </div>
+    </div>
+
+    <!-- Keyboard-accessible coordinate editor for annotations (UI.md accessibility requirement) -->
+    <div v-if="showVisualTools" class="visual-drawer" aria-label="画面标注坐标编辑">
+      <div class="visual-head">
+        <strong>标注微调（也可直接点上方画笔在画面拖拽）</strong>
+        <label class="mode-switch">
+          <span>字幕轨道：</span>
+          <select
+            :value="subtitleMode"
+            class="mini-select"
+            @change="emit('setSubtitleMode', ($event.target as HTMLSelectElement).value as 'soft_track' | 'burned')"
+          >
+            <option value="soft_track">可切换软字幕</option>
+            <option value="burned">硬烧录字幕</option>
+          </select>
+        </label>
+      </div>
+      <div v-if="pageAnnotations.length === 0" class="muted">
+        当前页暂无标注。点击上方「+ 红圈 / + 下划线 / + 高亮框 / + 箭头」后直接在 PPT 画面拖拽即可。
+      </div>
+      <div v-for="ann in pageAnnotations" :key="ann.id" class="coord-row">
+        <span class="coord-name">{{ ann.label }}</span>
+        <button type="button" class="btn-ghost" @click="emit('removeAnnotation', ann.id)">删除</button>
+        <label class="coord-field">
+          <span>X</span>
+          <input
+            type="number"
+            step="0.02"
+            min="0"
+            max="1"
+            :value="ann.x"
+            class="mini-input tabular-nums"
+            @input="emit('updateAnnotation', ann.id, { x: Number(($event.target as HTMLInputElement).value) })"
+          />
+        </label>
+        <label class="coord-field">
+          <span>Y</span>
+          <input
+            type="number"
+            step="0.02"
+            min="0"
+            max="1"
+            :value="ann.y"
+            class="mini-input tabular-nums"
+            @input="emit('updateAnnotation', ann.id, { y: Number(($event.target as HTMLInputElement).value) })"
+          />
+        </label>
+        <label class="coord-field">
+          <span>触发词</span>
+          <input
+            type="text"
+            :value="ann.triggerWord"
+            class="mini-input"
+            @input="emit('updateAnnotation', ann.id, { triggerWord: ($event.target as HTMLInputElement).value })"
+          />
+        </label>
+      </div>
+    </div>
+
+    <!-- Transport bar -->
+    <div class="transport-bar">
+      <button
+        type="button"
+        class="play-circle"
+        :disabled="!canPlay"
+        :aria-label="isPlaying ? '暂停播放' : '开始播放'"
+        :title="canPlay ? (isPlaying ? '暂停播放' : '开始播放') : '请先生成本页试听语音后再播放'"
+        @click="canPlay && emit('togglePlay')"
+      >
+        {{ isPlaying ? '暂停' : '播放' }}
+      </button>
+
+      <div class="rate-group" role="group" aria-label="播放倍速（仅改变播放，不改变配音语速）">
+        <button
+          v-for="r in rates"
+          :key="r"
+          type="button"
+          class="btn-ghost rate-btn tabular-nums"
+          :class="{ active: playbackRate === r }"
+          @click="emit('setRate', r)"
+        >
+          {{ r }}x
+        </button>
+      </div>
+
+      <span v-if="mode === 'sample' && !canPlay" class="play-lock-hint">
+        请先点击上方「生成第 {{ slide?.page ?? 1 }} 页试听」后再播放
+      </span>
+      <span v-else-if="mode === 'sample' && isPlaying" class="play-live-hint">
+        正在播放本页试听语音...
+      </span>
+      <span v-if="audioError" class="play-error-hint" role="alert">
+        {{ audioError }}
+      </span>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.hidden-audio {
+  display: none;
+}
+
+.preview-player {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-height: 0;
+  flex: 1;
+}
+
+.stage-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.stage-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.stage-page {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-active-cue);
+  color: var(--accent-primary);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.stage-title {
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.quick-brush-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-track);
+  border: 1px solid var(--border-subtle);
+}
+
+.brush-pill {
+  min-height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+  border-radius: var(--radius-pill);
+}
+
+.brush-pill.active {
+  background: var(--accent-primary);
+  color: var(--accent-primary-ink);
+  font-weight: 600;
+}
+
+.brush-exit {
+  min-height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+
+.brush-hint-bar {
+  padding: 6px 12px;
+  border-radius: var(--radius-input);
+  background: var(--surface-active-cue);
+  border: 1px solid var(--accent-border);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.stage-frame {
+  flex: 1;
+  min-height: 260px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-shell);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-stage);
+  padding: var(--space-3);
+  overflow: hidden;
+}
+
+.slide-canvas {
+  position: relative;
+  width: 100%;
+  max-width: 820px;
+  aspect-ratio: 16 / 9;
+  background: var(--surface-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+}
+
+.slide-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.slide-inner.brush-drawing {
+  cursor: crosshair;
+  user-select: none;
+  touch-action: none;
+}
+
+.slide-kicker {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.slide-fallback-text {
+  padding: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.slide-heading {
+  margin: 0;
+  font-size: clamp(16px, 1.8vw, 22px);
+  line-height: 1.35;
+}
+
+.slide-body {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-secondary);
+}
+
+.stage-slide-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #ffffff;
+  pointer-events: none;
+}
+
+.ann-overlay {
+  position: absolute;
+  z-index: 2;
+  border: 2px solid var(--status-ok);
+  border-radius: 6px;
+  background: var(--status-ok-bg);
+  pointer-events: none;
+}
+
+.ann-draft {
+  opacity: 0.7;
+  border-style: dashed !important;
+}
+
+.ann-badge {
+  position: absolute;
+  top: -24px;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(24, 24, 27, 0.86);
+  color: #ffffff;
+  white-space: nowrap;
+  pointer-events: auto;
+}
+
+.ann-remove-btn {
+  border: none;
+  background: transparent;
+  color: #fca5a5;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.ann-remove-btn:hover {
+  color: #ffffff;
+}
+
+/* Compact 2-line movie-style bottom caption bar: never covers the slide */
+.subtitle-bar {
+  position: absolute;
+  left: 5%;
+  right: 5%;
+  bottom: 10px;
+  z-index: 4;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: rgba(24, 24, 27, 0.8);
+  color: #ffffff;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  pointer-events: none;
+  backdrop-filter: blur(4px);
+}
+
+.visual-drawer {
+  padding: var(--space-3);
+  border-radius: var(--radius-input);
+  background: var(--surface-panel);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  font-size: 12px;
+}
+
+.visual-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.coord-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.coord-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mini-input,
+.mini-select {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-track);
+  width: 84px;
+}
+
+.mini-select {
+  width: auto;
+}
+
+.muted {
+  color: var(--text-secondary);
+}
+
+.transport-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-4);
+}
+
+.play-circle {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  border: none;
+  background: var(--accent-primary);
+  color: var(--accent-primary-ink);
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.play-circle:disabled {
+  background: var(--surface-track);
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
+  cursor: not-allowed;
+}
+
+.play-lock-hint {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.play-live-hint {
+  font-size: 12px;
+  color: var(--status-ok);
+  font-weight: 600;
+}
+
+.play-error-hint {
+  font-size: 12px;
+  color: var(--status-err);
+  font-weight: 600;
+}
+
+.rate-group {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-track);
+  border: 1px solid var(--border-subtle);
+}
+
+.rate-btn {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: var(--radius-pill);
+}
+
+.rate-btn.active {
+  background: var(--surface-active-cue);
+  color: var(--accent-primary);
+}
+
+.ann-overlay.ann-circle {
+  border: 2.5px solid #c96442;
+  border-radius: 999px;
+  background: rgba(201, 100, 66, 0.08);
+}
+.ann-overlay.ann-underline {
+  border: none;
+  border-bottom: 4px solid #c96442;
+  background: transparent;
+}
+.ann-overlay.ann-highlight {
+  border: 1.5px solid #d97706;
+  background: rgba(251, 191, 36, 0.24);
+  border-radius: 6px;
+}
+.ann-overlay.ann-arrow {
+  border: 2px dashed #16794b;
+  background: rgba(22, 121, 75, 0.08);
+  border-radius: 8px;
+}
+</style>

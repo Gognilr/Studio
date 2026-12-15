@@ -3,13 +3,13 @@
  "files": [
   {
    "file": "check.cmd",
-   "bytes": 177,
-   "sha256": "d15ed31a419d0b0e613eed5656f0c3633cd646a4ab828a83682d89dd1b3b9bbe"
+   "bytes": 173,
+   "sha256": "7c6c3b0a510c965a600929e058391ba231e05689910c3edbdcfe2316baf31707"
   },
   {
    "file": "launch.cmd",
-   "bytes": 215,
-   "sha256": "ac7cf81b9319259b3c4f3c9129ceb34eb2a7550387cce7cdf1f8eca051f23d93"
+   "bytes": 206,
+   "sha256": "cfdec9ae37365e6a05462cd050ba03be37cc64852e809518363449936c78d8e1"
   },
   {
    "file": "开始使用.txt",

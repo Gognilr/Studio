@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+    "crates/store",
+    "crates/jobs",
+    "crates/engine",
+    "crates/models",
+    "crates/director",
+    "crates/media",
+    "crates/export",
+    "desktop/src-tauri",
+]
+default-members = [
+    "crates/domain",
+    "crates/store",
+    "crates/jobs",
+    "crates/engine",
+    "crates/models",
+    "crates/director",
+    "crates/media",
+    "crates/export",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "2.0"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { version = "1.41", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "process", "io-util"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+tempfile = "3.13"
+studio-domain = { path = "crates/domain" }
+studio-store = { path = "crates/store" }
+studio-jobs = { path = "crates/jobs" }
+studio-engine = { path = "crates/engine" }
+studio-models = { path = "crates/models" }
+studio-director = { path = "crates/director" }
+studio-media = { path = "crates/media" }
+studio-export = { path = "crates/export" }

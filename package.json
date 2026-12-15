@@ -1,0 +1,13 @@
+{
+  "name": "zhike-studio-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@9.15.9",
+  "scripts": {
+    "dev": "pnpm --filter @studio/desktop dev",
+    "typecheck": "pnpm --filter @studio/desktop typecheck",
+    "build": "pnpm --filter @studio/desktop build",
+    "test:unit": "pnpm --filter @studio/desktop test:unit",
+    "test:e2e": "pnpm --filter @studio/desktop test:e2e"
+  }
+}

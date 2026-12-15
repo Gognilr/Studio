@@ -1,0 +1,22 @@
+[package]
+name = "studio-jobs"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+fixture-adapter = []
+
+[dependencies]
+studio-domain.workspace = true
+studio-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

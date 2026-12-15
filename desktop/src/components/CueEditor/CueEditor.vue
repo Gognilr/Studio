@@ -1,0 +1,614 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue';
+import type { DemoSlideMeta } from '../../fixtures/demoCourse';
+import type { VoiceTone } from '../../ipc/types';
+import { useEditorStore } from '../../stores/editor';
+
+const props = defineProps<{
+  slide: DemoSlideMeta | null;
+  mode: 'script' | 'sample';
+  canSynthesizeVoice: boolean;
+}>();
+
+const emit = defineEmits<{
+  openSpeaker: [trigger: HTMLElement | null];
+}>();
+
+const editor = useEditorStore();
+const listScrollRef = ref<HTMLElement | null>(null);
+const scrollTop = ref(0);
+const isComposing = ref(false);
+const showSourceNotes = ref(false);
+
+// Simple windowing for long lessons (155+ units) while keeping selected unit always reachable
+const ROW_ESTIMATE = 128;
+const VIEWPORT_ROWS = 14;
+
+const activeUnitIndex = computed(() =>
+  editor.units.findIndex((u) => u.id === editor.selectedUnitId)
+);
+
+const visibleRange = computed(() => {
+  const total = editor.units.length;
+  if (total <= 30) {
+    return { start: 0, end: total };
+  }
+  const start = Math.max(0, Math.floor(scrollTop.value / ROW_ESTIMATE) - 3);
+  const end = Math.min(total, start + VIEWPORT_ROWS + 6);
+  return { start, end };
+});
+
+const visibleUnits = computed(() =>
+  editor.units.slice(visibleRange.value.start, visibleRange.value.end)
+);
+
+const topSpacerHeight = computed(() => visibleRange.value.start * ROW_ESTIMATE);
+const bottomSpacerHeight = computed(
+  () => Math.max(0, editor.units.length - visibleRange.value.end) * ROW_ESTIMATE
+);
+
+// Sample-mode segment tuning controls
+const adjustTone = ref<VoiceTone>('emphasis');
+const adjustSpeed = ref(1.0);
+const adjustPauseMs = ref(500);
+
+function handleListScroll(e: Event) {
+  const el = e.target as HTMLElement;
+  scrollTop.value = el.scrollTop;
+  if (editor.autoFollow) {
+    editor.autoFollow = false;
+  }
+}
+
+function scrollBackToSelected() {
+  editor.autoFollow = true;
+  if (listScrollRef.value && activeUnitIndex.value >= 0) {
+    listScrollRef.value.scrollTop = Math.max(0, activeUnitIndex.value * ROW_ESTIMATE - 60);
+    scrollTop.value = listScrollRef.value.scrollTop;
+  }
+}
+
+function onNarrationInput(unitId: string, event: Event) {
+  if (isComposing.value) return;
+  const val = (event.target as HTMLTextAreaElement).value;
+  editor.updateUnitNarration(unitId, val);
+}
+
+function onCompositionEnd(unitId: string, event: CompositionEvent) {
+  isComposing.value = false;
+  const val = (event.target as HTMLTextAreaElement).value;
+  editor.updateUnitNarration(unitId, val);
+}
+
+function onTtsInput(unitId: string, event: Event) {
+  if (isComposing.value) return;
+  const val = (event.target as HTMLInputElement).value;
+  editor.updateUnitTtsInput(unitId, val);
+}
+
+function triggerSegmentRedub() {
+  if (!editor.selectedUnit || !props.canSynthesizeVoice) return;
+  editor.startSegmentRedub(
+    editor.selectedUnit.id,
+    adjustTone.value,
+    adjustSpeed.value,
+    adjustPauseMs.value
+  );
+}
+</script>
+
+<template>
+  <aside class="cue-editor" aria-label="讲稿与语段编辑工作区">
+    <!-- Read-only source notes for active page -->
+    <div class="source-note-box">
+      <div class="box-head">
+        <button
+          type="button"
+          class="btn-ghost note-toggle-btn"
+          @click="showSourceNotes = !showSourceNotes"
+        >
+          {{ showSourceNotes ? '收起原页备注' : '展开原页备注（只读）' }}
+        </button>
+        <span class="save-badge" :class="editor.saveState">
+          {{
+            editor.saveState === 'saved'
+              ? '已保存'
+              : editor.saveState === 'conflict'
+                ? '版本冲突（已保留本地草稿）'
+                : '编辑中'
+          }}
+        </span>
+      </div>
+      <template v-if="showSourceNotes">
+        <p v-if="slide?.sourceNotes" class="source-note-text">{{ slide.sourceNotes }}</p>
+        <p v-else class="source-note-empty">
+          第 {{ editor.selectedPage }} 页没有备注，已保留页内文字。
+        </p>
+      </template>
+    </div>
+
+    <!-- Conflict banner preserving local draft -->
+    <div v-if="editor.conflictLocalDraft" class="conflict-box" role="alert">
+      <strong>讲稿已有新版，本次建议尚未应用</strong>
+      <p class="muted">本地修改已保留，不会静默覆盖。</p>
+      <button type="button" class="btn-secondary" @click="editor.resolveConflictKeepLocal()">
+        保留当前本地草稿
+      </button>
+    </div>
+
+    <!-- Impact notice after edit -->
+    <div v-if="editor.impactNotice" class="impact-banner" role="status">
+      {{ editor.impactNotice }}
+    </div>
+
+    <!-- Toolbar: Jump back to active cue & undo -->
+    <div class="cue-toolbar">
+      <span class="tabular-nums cue-stats">
+        共 {{ editor.units.length }} 句 · 待核 {{ editor.unreviewedCount }}
+      </span>
+      <div class="toolbar-actions">
+        <button
+          v-if="editor.unreviewedCount > 0"
+          type="button"
+          class="btn-secondary"
+          @click="editor.markAllUnitsReviewed()"
+        >
+          全部标为已核
+        </button>
+        <button
+          v-if="!editor.autoFollow"
+          type="button"
+          class="btn-secondary"
+          @click="scrollBackToSelected"
+        >
+          回到当前句
+        </button>
+        <button
+          type="button"
+          class="btn-ghost"
+          :disabled="editor.undoStack.length === 0"
+          @click="editor.undoLastEdit()"
+        >
+          撤销
+        </button>
+      </div>
+    </div>
+
+    <!-- Virtualized Cue List -->
+    <div
+      ref="listScrollRef"
+      class="cue-list-scroll"
+      role="list"
+      aria-label="课程讲稿语段列表"
+      @scroll="handleListScroll"
+    >
+      <div :style="{ height: `${topSpacerHeight}px` }" aria-hidden="true" />
+      <article
+        v-for="unit in visibleUnits"
+        :key="unit.id"
+        role="listitem"
+        class="cue-card"
+        :class="{ active: unit.id === editor.selectedUnitId, locked: unit.locked }"
+        @click="editor.selectUnit(unit.id)"
+      >
+        <div class="cue-head">
+          <span class="tabular-nums cue-id">P{{ unit.page }} · {{ unit.id }}</span>
+          <div class="cue-badges">
+            <span class="tabular-nums dur-pill">{{ (unit.duration_ms / 1000).toFixed(1) }}s</span>
+            <button
+              type="button"
+              class="mini-btn"
+              :aria-pressed="unit.locked"
+              @click.stop="editor.toggleUnitLock(unit.id)"
+            >
+              {{ unit.locked ? '已锁定' : '锁定' }}
+            </button>
+            <button
+              type="button"
+              class="mini-btn"
+              :class="{ ok: unit.reviewed }"
+              :aria-pressed="unit.reviewed"
+              @click.stop="editor.markUnitReviewed(unit.id, !unit.reviewed)"
+            >
+              {{ unit.reviewed ? '已核对' : '标为已核' }}
+            </button>
+          </div>
+        </div>
+
+        <textarea
+          :value="unit.narration"
+          rows="5"
+          class="cue-textarea"
+          :disabled="unit.locked"
+          :aria-label="`第 ${unit.page} 页 ${unit.id} 讲稿正文`"
+          @compositionstart="isComposing = true"
+          @compositionend="onCompositionEnd(unit.id, $event)"
+          @input="onNarrationInput(unit.id, $event)"
+        />
+
+        <!-- Separate pronunciation field (narration vs tts_input) -->
+        <div class="tts-row">
+          <label class="tts-label" :for="`tts-${unit.id}`">发音</label>
+          <input
+            :id="`tts-${unit.id}`"
+            type="text"
+            class="tts-input"
+            :value="unit.tts_input ?? ''"
+            :disabled="unit.locked"
+            placeholder="留空则按正文朗读（例如：AI 写作 => A-I 写作）"
+            @compositionstart="isComposing = true"
+            @compositionend="isComposing = false; onTtsInput(unit.id, $event)"
+            @input="onTtsInput(unit.id, $event)"
+          />
+        </div>
+
+        <!-- AI diff suggestion (never overwrites user text automatically) -->
+        <div v-if="unit.ai_suggestion" class="diff-box">
+          <div class="diff-reason">AI 改稿建议：{{ unit.ai_suggestion.reason }}</div>
+          <div class="diff-preview">{{ unit.ai_suggestion.narration }}</div>
+          <div class="diff-actions">
+            <button type="button" class="btn-secondary" @click.stop="editor.acceptAiSuggestion(unit.id)">
+              采纳建议
+            </button>
+            <button type="button" class="btn-ghost" @click.stop="editor.dismissAiSuggestion(unit.id)">
+              忽略
+            </button>
+          </div>
+        </div>
+      </article>
+      <div :style="{ height: `${bottomSpacerHeight}px` }" aria-hidden="true" />
+    </div>
+
+    <!-- Sample-mode local segment tuning & A/B compare (ZK-07) -->
+    <div v-if="mode === 'sample' && editor.selectedUnit" class="sample-tune-box">
+      <div class="box-head">
+        <span class="box-title">调整本段（仅影响当前语段）</span>
+        <span v-if="!canSynthesizeVoice" class="status-pill warn">需先授权讲师</span>
+      </div>
+
+      <div class="tune-grid">
+        <label class="tune-field">
+          <span>语气</span>
+          <select v-model="adjustTone" class="mini-select">
+            <option value="neutral">平稳</option>
+            <option value="explanation">讲解</option>
+            <option value="emphasis">强调</option>
+            <option value="question">提问</option>
+            <option value="terms">术语清晰</option>
+            <option value="closing">收束</option>
+          </select>
+        </label>
+        <label class="tune-field">
+          <span>语速</span>
+          <input v-model.number="adjustSpeed" type="number" step="0.05" min="0.7" max="1.4" class="mini-select tabular-nums" />
+        </label>
+        <label class="tune-field">
+          <span>停顿 ms</span>
+          <input v-model.number="adjustPauseMs" type="number" step="100" min="0" max="5000" class="mini-select tabular-nums" />
+        </label>
+      </div>
+
+      <div class="tune-actions">
+        <button
+          v-if="canSynthesizeVoice"
+          type="button"
+          class="btn-secondary"
+          @click="triggerSegmentRedub"
+        >
+          局部重做本段（模拟）
+        </button>
+        <button
+          v-else
+          type="button"
+          class="btn-secondary"
+          @click="emit('openSpeaker', $event.currentTarget as HTMLElement)"
+        >
+          先授权讲师声音
+        </button>
+      </div>
+
+      <div v-if="editor.pendingRedub" class="ab-box">
+        <div class="muted">{{ editor.pendingRedub.impactSummary }}</div>
+        <div class="ab-actions">
+          <button
+            type="button"
+            class="btn-ghost"
+            @click="editor.pendingRedub.activeTrack = editor.pendingRedub.activeTrack === 'A' ? 'B' : 'A'"
+          >
+            切换 A/B 试听（当前：{{ editor.pendingRedub.activeTrack }} 版）
+          </button>
+          <button type="button" class="btn-primary" @click="editor.acceptPendingRedub()">
+            沿用这版
+          </button>
+          <button type="button" class="btn-ghost" @click="editor.discardPendingRedub()">
+            放弃
+          </button>
+        </div>
+      </div>
+    </div>
+  </aside>
+</template>
+
+<style scoped>
+.cue-editor {
+  width: var(--rail-right-width);
+  flex-shrink: 0;
+  background: var(--surface-panel);
+  border-left: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-height: 0;
+}
+
+.source-note-box {
+  padding: var(--space-3);
+  border-radius: var(--radius-input);
+  background: var(--surface-track);
+  border: 1px solid var(--border-subtle);
+}
+
+.box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: 6px;
+}
+
+.box-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.save-badge {
+  font-size: 11px;
+  color: var(--status-ok);
+}
+
+.save-badge.conflict {
+  color: var(--status-block);
+}
+
+.source-note-text,
+.source-note-empty {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.source-note-empty {
+  color: var(--status-warn);
+}
+
+.conflict-box,
+.impact-banner {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-input);
+  font-size: 12px;
+}
+
+.conflict-box {
+  border: 1px solid var(--status-block-border);
+  background: var(--status-block-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.impact-banner {
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+}
+
+.cue-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.toolbar-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.cue-list-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-right: 4px;
+}
+
+.cue-card {
+  padding: var(--space-3);
+  border-radius: var(--radius-input);
+  background: var(--surface-track);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.cue-card.active {
+  background: var(--surface-active-cue);
+  border-color: var(--accent-primary);
+}
+
+.cue-card.locked {
+  opacity: 0.78;
+}
+
+.cue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.cue-id {
+  font-size: 12px;
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+
+.cue-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dur-pill {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.mini-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--control-bg);
+  color: var(--text-primary);
+  font-size: 11px;
+}
+
+.mini-btn.ok {
+  border-color: var(--status-ok-border);
+  color: var(--status-ok);
+}
+
+.cue-textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-shell);
+  font-size: var(--text-script);
+  line-height: 1.75;
+  resize: vertical;
+}
+
+.tts-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tts-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.tts-input {
+  flex: 1;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-shell);
+  font-size: 12px;
+}
+
+.diff-box {
+  padding: var(--space-2);
+  border-radius: 6px;
+  background: var(--status-ok-bg);
+  border: 1px solid var(--status-ok-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.diff-reason {
+  color: var(--status-ok);
+  font-weight: 600;
+}
+
+.diff-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.sample-tune-box {
+  padding: var(--space-3);
+  border-radius: var(--radius-input);
+  background: var(--surface-track);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.tune-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: var(--space-2);
+}
+
+.tune-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.mini-select {
+  width: 100%;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-shell);
+  font-size: 12px;
+}
+
+.ab-box {
+  margin-top: 4px;
+  padding: var(--space-2);
+  border-radius: 6px;
+  background: var(--surface-shell);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.ab-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.muted {
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+@media (max-width: 760px) {
+  .cue-editor {
+    width: 100%;
+    border-left: none;
+    border-top: 1px solid var(--border-subtle);
+  }
+}
+.note-toggle-btn {
+  padding: 2px 8px;
+  min-height: 26px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.cue-textarea,
+textarea {
+  min-height: 112px;
+  line-height: 1.65;
+}
+</style>

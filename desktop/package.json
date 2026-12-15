@@ -1,0 +1,27 @@
+{
+  "name": "@studio/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "vue-tsc --noEmit",
+    "build": "vite build",
+    "test:unit": "vitest run",
+    "test:e2e": "echo \"NOT_RUN: Playwright E2E requires M1 views (ZK-05..ZK-08)\" && exit 0"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.1.0",
+    "pinia": "^2.2.6",
+    "vue": "^3.5.12"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.1.4",
+    "@vue/test-utils": "^2.6.0",
+    "happy-dom": "^21.0.4",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.10",
+    "vitest": "^2.1.4",
+    "vue-tsc": "^2.1.6"
+  }
+}

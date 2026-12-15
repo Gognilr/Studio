@@ -1,0 +1,182 @@
+use studio_domain::{
+    sha256_hex, DraftChapter, DraftCoreItem, DraftCourse, DraftUnit, UnitKind, VoiceTone,
+};
+use studio_jobs::{
+    EngineAdapter, FileRefRegistry, FileTokenPurpose, JobError, JobManager,
+    ProductionEngineAdapter, TokenError,
+};
+use studio_store::StudioStore;
+use tempfile::tempdir;
+
+fn dummy_draft() -> DraftCourse {
+    DraftCourse {
+        schema_version: 1,
+        title: "任务恢复测试".to_string(),
+        audience: "新员工".to_string(),
+        source_sha256: sha256_hex(b"pptx"),
+        page_count: 1,
+        chapters: vec![DraftChapter {
+            id: 1,
+            title: "一".to_string(),
+        }],
+        core_items: vec![DraftCoreItem {
+            id: "c1".to_string(),
+            page: 1,
+            text: "要点".to_string(),
+            source_id: None,
+            quote: None,
+        }],
+        units: vec![DraftUnit {
+            id: "p0001_u001".to_string(),
+            page: 1,
+            chapter: 1,
+            kind: UnitKind::Lecture,
+            narration: "测试".to_string(),
+            tts_input: None,
+            core_ids: vec!["c1".to_string()],
+            reference: VoiceTone::Neutral,
+            speed: 0.98,
+            temperature: 0.85,
+            pause_after_ms: 400,
+            thinking_ms: 0,
+            seed: 42,
+            locked: false,
+            question_id: None,
+            card: None,
+            visual: None,
+        }],
+        critical_phrases: vec![],
+        protected_terms: vec![],
+    }
+}
+
+#[tokio::test]
+async fn duplicate_job_start_is_idempotent_and_payload_mismatch_conflicts() {
+    let dir = tempdir().unwrap();
+    let store = StudioStore::open(dir.path()).await.unwrap().store;
+    let draft = dummy_draft();
+    let proj = store
+        .create_project(&draft.title, &draft.source_sha256, &draft)
+        .await
+        .unwrap();
+
+    let mgr = JobManager::new(store);
+    let (j1, replayed1) = mgr
+        .start_job("req-100", &proj.id, 1, "sample")
+        .await
+        .unwrap();
+    assert!(!replayed1);
+
+    // Exact replay returns same job without spawning a second run.
+    let (j2, replayed2) = mgr
+        .start_job("req-100", &proj.id, 1, "sample")
+        .await
+        .unwrap();
+    assert!(replayed2);
+    assert_eq!(j1.job_id, j2.job_id);
+
+    // Same request_id with different kind returns DEDUP_CONFLICT.
+    let conflict = mgr
+        .start_job("req-100", &proj.id, 1, "produce")
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict, JobError::DedupConflict));
+
+    // Monotonic seq and gap replay
+    let e1 = mgr
+        .record_event(
+            &j1.job_id,
+            "voice",
+            "running",
+            Some("p0001_u001"),
+            1,
+            Some(1),
+            "unit_ready",
+        )
+        .await
+        .unwrap();
+    let e2 = mgr
+        .record_event(
+            &j1.job_id,
+            "render",
+            "succeeded",
+            None,
+            1,
+            Some(1),
+            "job_done",
+        )
+        .await
+        .unwrap();
+    assert_eq!(e1.seq, 1);
+    assert_eq!(e2.seq, 2);
+
+    let replayed_events = mgr.events_after(&j1.job_id, 1).await.unwrap();
+    assert_eq!(replayed_events.len(), 1);
+    assert_eq!(replayed_events[0].seq, 2);
+}
+
+#[test]
+fn file_token_rejects_expired_cross_project_and_escaping_paths() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let ok_file = root.path().join("slide_001.png");
+    let bad_file = outside.path().join("secret.txt");
+    std::fs::write(&ok_file, b"png").unwrap();
+    std::fs::write(&bad_file, b"secret").unwrap();
+
+    let reg = FileRefRegistry::new();
+    // Escaping path rejected
+    let esc = reg.register(
+        &bad_file,
+        Some(root.path()),
+        FileTokenPurpose::MediaReadOnly,
+        Some("proj-a".to_string()),
+        60,
+    );
+    assert!(matches!(esc, Err(TokenError::UnsafePath(_))));
+
+    // Valid token enforces project scope and purpose
+    let tok = reg
+        .register(
+            &ok_file,
+            Some(root.path()),
+            FileTokenPurpose::MediaReadOnly,
+            Some("proj-a".to_string()),
+            60,
+        )
+        .unwrap();
+    assert!(reg
+        .resolve(&tok, FileTokenPurpose::MediaReadOnly, Some("proj-a"))
+        .is_ok());
+    assert!(matches!(
+        reg.resolve(&tok, FileTokenPurpose::MediaReadOnly, Some("proj-b")),
+        Err(TokenError::ScopeMismatch)
+    ));
+    assert!(matches!(
+        reg.resolve(&tok, FileTokenPurpose::ExportDir, Some("proj-a")),
+        Err(TokenError::ScopeMismatch)
+    ));
+
+    // Expired token rejected
+    let expired_tok = reg
+        .register(
+            &ok_file,
+            Some(root.path()),
+            FileTokenPurpose::MediaReadOnly,
+            Some("proj-a".to_string()),
+            -1,
+        )
+        .unwrap();
+    assert!(matches!(
+        reg.resolve(
+            &expired_tok,
+            FileTokenPurpose::MediaReadOnly,
+            Some("proj-a")
+        ),
+        Err(TokenError::Expired)
+    ));
+
+    // Production adapter never claims fixture
+    let prod = ProductionEngineAdapter;
+    assert!(!prod.is_fixture());
+}

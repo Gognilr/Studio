@@ -1,0 +1,23 @@
+//! Speech synthesis planning, alignment cache, representative sample selection,
+//! stroke/board/quiz layout validation, SRT/QC verification, and standalone audio
+//! export (ZK-13, ZK-14, ZK-20, ZK-22, ZK-24).
+
+pub mod audio_export;
+pub mod layout;
+pub mod qc;
+pub mod sample;
+pub mod speech;
+
+pub use audio_export::{
+    verify_standalone_audio, AudioExportError, AudioExportInput, AudioExportReceipt,
+};
+pub use layout::{
+    validate_board_phrases, validate_quiz_pair, validate_strokes, BoardPhraseCheck, LayoutError,
+    QuizPairCheck, StrokeAction,
+};
+pub use qc::{build_srt, run_machine_qc, QcCheckInput, QcError, QcReport, SrtCue};
+pub use sample::{select_representative_units, SampleManifest};
+pub use speech::{
+    compute_blast_radius, prepare_speech_segments, AlignmentCacheKey, BlastRadius, SpeechError,
+    SpeechSegmentPlan,
+};
