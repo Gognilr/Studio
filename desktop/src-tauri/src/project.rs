@@ -409,6 +409,27 @@ mod tests {
         assert!(matches!(res, IpcResponse::Err { error, .. } if error.code == code));
     }
 
+    async fn close_fixture_store(store: StudioStore) {
+        let pool = store.pool();
+        // SQLx 0.8.6 returns connections asynchronously on drop. A pending
+        // return can race the final idle-queue drain. Yield to those tasks and
+        // explicitly drain late handles before reopening/removing the fixture:
+        // Windows keeps the database and WAL locked while they are live.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                pool.close().await;
+                if pool.size() == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fixture SQLite connections failed to close");
+        assert_eq!(pool.size(), 0, "fixture SQLite connection is still live");
+        drop(store);
+    }
+
     #[tokio::test]
     async fn reopen_exact_draft_and_workspace_and_fail_closed_on_stale_or_missing_evidence() {
         let parent = std::env::temp_dir().canonicalize().unwrap();
@@ -515,7 +536,7 @@ mod tests {
             ok(save_workspace(&store, request(id, 2, workspace())).await, 2),
             2
         );
-        store.pool().close().await;
+        close_fixture_store(store).await;
 
         let store = StudioStore::open(&root).await.unwrap().store;
         let reopen = || request(id, 0, OpenBody {});
@@ -552,7 +573,7 @@ mod tests {
             open(&store, request("../bad", 0, OpenBody {})).await,
             "INVALID_PROJECT",
         );
-        store.pool().close().await;
+        close_fixture_store(store).await;
         let verified = child(&parent, &name).unwrap();
         assert_eq!(verified, root);
         std::fs::remove_dir_all(verified).unwrap();
@@ -693,7 +714,7 @@ mod tests {
         );
         // A staged but unselected image must not rewrite any saved revision.
         images::stage(&root, image(263, 2, WIDE, &sha)).unwrap();
-        store.pool().close().await;
+        close_fixture_store(store).await;
         let store = StudioStore::open(&root).await.unwrap().store;
         let restored = ok(open(&store, request(id, 0, OpenBody {})).await, 1);
         assert_eq!(
@@ -720,7 +741,7 @@ mod tests {
             !pages[0].missing_image && pages[1].missing_image && pages[1].image_data_url.is_none()
         );
         assert_eq!(damaged.draft.units[1].narration, "正文");
-        store.pool().close().await;
+        close_fixture_store(store).await;
         let verified = child(&parent, &name).unwrap();
         assert_eq!(verified, root);
         std::fs::remove_dir_all(verified).unwrap();
