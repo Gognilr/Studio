@@ -78,7 +78,7 @@ function onSliderInput(e: Event) {
   <div class="wave-rail">
     <div class="wave-meta tabular-nums">
       <span>{{ formatMs(timeMs) }}</span>
-      <span class="wave-hint">点击或拖动波形定位（非编辑态支持 ← / → 键微调）</span>
+      <span class="wave-hint">讲稿定位（示意波形）</span>
       <span>{{ formatMs(totalDurationMs) }}</span>
     </div>
 
@@ -99,7 +99,7 @@ function onSliderInput(e: Event) {
           width="6"
           :height="Math.max(4, peak * 52)"
           rx="2"
-          :fill="(i / downsampledBars.length) * 100 <= playheadPercent ? 'var(--wave-played)' : 'var(--wave-unplayed)'"
+          :fill="(i / downsampledBars.length) * 100 < playheadPercent ? 'var(--wave-played)' : 'var(--wave-unplayed)'"
         />
       </svg>
 
@@ -112,7 +112,7 @@ function onSliderInput(e: Event) {
         :style="{ left: `${totalDurationMs > 0 ? (span.startMs / totalDurationMs) * 100 : 0}%` }"
       />
 
-      <div class="playhead" :style="{ left: `${playheadPercent}%` }" />
+      <div v-if="totalDurationMs > 0" class="playhead" aria-hidden="true" :style="{ left: `${playheadPercent}%` }" />
     </div>
 
     <!-- Accessible range input synced with waveform -->
@@ -122,6 +122,8 @@ function onSliderInput(e: Event) {
       :min="0"
       :max="totalDurationMs"
       :value="timeMs"
+      :disabled="totalDurationMs <= 0"
+      :aria-valuetext="formatMs(timeMs)"
       aria-label="播放时间轴定位"
       @input="onSliderInput"
     />
@@ -129,6 +131,24 @@ function onSliderInput(e: Event) {
 </template>
 
 <style scoped>
+.wave-rail {
+  --wave-unplayed: #78859a;
+}
+
+.wave-slider:focus-visible {
+  outline: 2px solid var(--focus-ring, #4f5bd5);
+  outline-offset: 2px;
+}
+
+.playhead::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -3px;
+  border-inline: 4px solid transparent;
+  border-top: 5px solid var(--focus-ring, #4f5bd5);
+}
+
 .wave-rail {
   padding: var(--space-3) var(--space-4);
   background: var(--surface-panel);
@@ -149,13 +169,14 @@ function onSliderInput(e: Event) {
 
 .wave-hint {
   font-family: var(--font-ui);
+  text-align: center;
 }
 
 .wave-track {
   position: relative;
-  height: 56px;
+  height: 46px;
   border-radius: 8px;
-  background: var(--surface-track);
+  background: var(--surface-shell);
   cursor: pointer;
   overflow: hidden;
   user-select: none;

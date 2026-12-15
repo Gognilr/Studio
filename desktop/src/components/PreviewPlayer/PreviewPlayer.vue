@@ -228,7 +228,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="preview-player">
+  <div class="preview-player" :class="{ 'sample-preview': mode === 'sample' }">
     <audio ref="audioRef" class="hidden-audio" preload="auto" @ended="handleAudioEnded" @error="handleAudioError" />
 
     <div class="stage-toolbar">
@@ -244,6 +244,7 @@ onBeforeUnmount(() => {
             type="button"
             class="btn-ghost brush-pill"
             :class="{ active: activeBrush === tool.kind }"
+            :aria-pressed="activeBrush === tool.kind"
             :disabled="!slide"
             @click="toggleBrush(tool.kind)"
           >
@@ -271,6 +272,7 @@ onBeforeUnmount(() => {
           type="button"
           class="btn-ghost"
           :disabled="subtitleMode === 'burned'"
+          :aria-pressed="subtitleMode === 'burned' || showSubtitles"
           :title="subtitleMode === 'burned' ? '当前样片为硬烧录字幕，不可单独关闭' : '切换字幕轨道显示'"
           @click="emit('toggleSubtitles')"
         >
@@ -359,10 +361,18 @@ onBeforeUnmount(() => {
           />
         </div>
 
-        <div v-if="(showSubtitles || subtitleMode === 'burned') && unit" class="subtitle-bar" :title="unit.narration">
+        <div v-if="mode === 'script' && (showSubtitles || subtitleMode === 'burned') && unit" class="subtitle-bar" :title="unit.narration">
           {{ unit.narration }}
         </div>
       </div>
+    </div>
+
+    <div
+      v-if="mode === 'sample' && (showSubtitles || subtitleMode === 'burned') && unit"
+      class="subtitle-bar sample-caption"
+      :title="unit.narration"
+    >
+      {{ unit.narration }}
     </div>
 
     <!-- Keyboard-accessible coordinate editor for annotations (UI.md accessibility requirement) -->
@@ -443,16 +453,17 @@ onBeforeUnmount(() => {
           type="button"
           class="btn-ghost rate-btn tabular-nums"
           :class="{ active: playbackRate === r }"
+          :aria-pressed="playbackRate === r"
           @click="emit('setRate', r)"
         >
           {{ r }}x
         </button>
       </div>
 
-      <span v-if="mode === 'sample' && !canPlay" class="play-lock-hint">
+      <span v-if="mode === 'sample' && !canPlay" class="play-lock-hint" role="status">
         请先点击上方「生成第 {{ slide?.page ?? 1 }} 页试听」后再播放
       </span>
-      <span v-else-if="mode === 'sample' && isPlaying" class="play-live-hint">
+      <span v-else-if="mode === 'sample' && isPlaying" class="play-live-hint" role="status">
         正在播放本页试听语音...
       </span>
       <span v-if="audioError" class="play-error-hint" role="alert">
@@ -677,7 +688,7 @@ onBeforeUnmount(() => {
   color: #ffffff;
 }
 
-/* Compact 2-line movie-style bottom caption bar: never covers the slide */
+/* Keep the script-mode caption as an overlay; sample mode reserves a separate band. */
 .subtitle-bar {
   position: absolute;
   left: 5%;
@@ -696,7 +707,6 @@ onBeforeUnmount(() => {
   -webkit-box-orient: vertical;
   overflow: hidden;
   pointer-events: none;
-  backdrop-filter: blur(4px);
 }
 
 .visual-drawer {
@@ -841,5 +851,96 @@ onBeforeUnmount(() => {
 @media (max-height: 730px) {
   .stage-frame { padding: 8px; }
   .slide-canvas { max-width: min(820px, calc(37vh * 16 / 9)); }
+}
+
+.preview-player :is(button, input, select):focus-visible {
+  outline: 2px solid var(--focus-ring, #4f5bd5);
+  outline-offset: 2px;
+}
+
+.sample-preview {
+  gap: 10px;
+}
+
+.sample-preview .stage-frame {
+  background: #141824;
+  border-color: #30394b;
+  box-shadow: none;
+}
+
+.sample-preview .slide-canvas {
+  border: 0;
+  box-shadow: none;
+}
+
+.sample-preview .stage-toolbar {
+  padding: 0 2px;
+}
+
+.sample-preview .stage-title {
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.sample-preview .stage-controls > button[aria-pressed="true"] {
+  color: var(--accent-primary);
+  background: var(--surface-active-cue);
+}
+
+.sample-preview .sample-caption {
+  position: relative;
+  inset: auto;
+  margin: 0 auto;
+  max-width: min(100%, 820px);
+  color: #fff;
+  background: #252c3a;
+  padding: 7px 14px;
+  border-radius: 8px;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+
+.sample-preview .transport-bar {
+  padding: 7px 10px;
+  gap: 8px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-stage);
+  background: var(--surface-panel);
+}
+
+.sample-preview .rate-group {
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+}
+
+.sample-preview .rate-btn {
+  border-radius: 7px;
+  min-height: 32px;
+}
+
+.sample-preview .rate-btn.active {
+  background: var(--accent-primary);
+  color: var(--accent-primary-ink);
+}
+
+.sample-preview .play-lock-hint,
+.sample-preview .play-error-hint {
+  flex-basis: 100%;
+  text-align: center;
+  line-height: 1.4;
+}
+
+@media (max-height: 730px) {
+  .sample-preview { gap: 8px; }
+  .sample-preview .slide-canvas { max-width: min(820px, calc(33vh * 16 / 9)); }
+  .sample-preview .play-circle { width: 44px; height: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .preview-player *, .preview-player *::before, .preview-player *::after {
+    transition: none !important;
+    animation: none !important;
+  }
 }
 </style>
