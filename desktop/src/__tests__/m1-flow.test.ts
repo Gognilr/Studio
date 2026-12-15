@@ -124,7 +124,9 @@ describe('M1 Interactive Flows (ZK-05 to ZK-08)', () => {
     expect(editor.saveState).toBe('conflict');
     expect(editor.conflictLocalDraft?.unitId).toBe('u-01');
     editor.resolveConflictKeepLocal();
-    expect(editor.saveState).toBe('saved');
+    expect(editor.saveState).toBe('dirty'); // Acknowledging a conflict is NOT a save receipt.
+    expect(editor.units[0]!.narration).toBe(origText);
+    expect(editor.saveMessage).toContain('不落盘');
 
     // Space inside textarea does NOT toggle playback; Space on window DOES
     const desk = mount(LessonDesk, {

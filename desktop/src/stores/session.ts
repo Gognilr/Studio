@@ -14,7 +14,11 @@ import {
   revokeSpeaker,
   snapshotDeck,
   storeModelKey,
+  type OpenProjectResult,
+  type ParsedDeckResult,
 } from '../ipc/client';
+
+import type { ProjectSummary } from '../ipc/types';
 
 export type ScriptSourceProvider = 'local_notes' | 'deepseek' | 'openai_compatible';
 
@@ -53,6 +57,12 @@ export const useImportSessionStore = defineStore('importSession', () => {
   const deckTitle = ref('');
   const deckSha256 = ref('');
   const deckSnapshotPath = ref('');
+  const sourceSlug = ref<string | null>(null);
+  const sourceMissing = ref(false);
+  const workspaceMissing = ref(false);
+  const readOnly = ref(false);
+  let generation = 0;
+  let pendingImport: { deck: ParsedDeckResult; slug: string } | null = null;
   const slides = ref<DemoSlideMeta[]>([]);
   const duplicateConflict = ref<DuplicateConflict | null>(null);
 
@@ -107,6 +117,30 @@ export const useImportSessionStore = defineStore('importSession', () => {
     return authorizedProvider.value !== scriptSource.value;
   });
 
+  function resetProject() {
+    generation++;
+    pendingImport = null;
+    parsing.value = false;
+    duplicateConflict.value = null;
+    demoMode.value = voiceOnlyMode.value = deckLoaded.value = false;
+    parsedPages.value = 0;
+    deckFileName.value = deckTitle.value = deckSha256.value = deckSnapshotPath.value = '';
+    sourceSlug.value = null;
+    sourceMissing.value = workspaceMissing.value = readOnly.value = false;
+    slides.value = [];
+    audience.value = glossaryTerms.value = extraRequirements.value = outputDir.value = '';
+    teachingStyle.value = 'practical';
+    scriptSource.value = 'local_notes';
+    selectedSpeakerId.value = null;
+    speakerDeferred.value = false;
+    speakers.value = speakers.value.filter((s) => !s.id.startsWith('spk-demo-'));
+    pageScopes.value = [];
+    authorizedProvider.value = null;
+    lastScopeSha.value = null;
+    sendRecords.value = [];
+    lastBackendError.value = null;
+  }
+
   function loadDemoDeck(options?: { duplicateOf?: { id: string; title: string } }) {
     const demoSlides = createDemoSlides();
     const sha = 'demo-sha256-9a7c31b2e4d801f6629b7e1c4a558f30';
@@ -119,7 +153,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
       };
       return;
     }
-    duplicateConflict.value = null;
+    resetProject();
     demoMode.value = true;
     voiceOnlyMode.value = false;
     deckLoaded.value = true;
@@ -143,33 +177,71 @@ export const useImportSessionStore = defineStore('importSession', () => {
     }));
   }
 
-  function startCustomDeckIntake(fileName: string, existingMatch?: { id: string; title: string }) {
-    const simulatedSha = `sha256-${fileName.length}-${fileName.slice(0, 8)}`;
-    if (existingMatch) {
-      duplicateConflict.value = {
-        fileName,
-        sha256: simulatedSha,
-        existingProjectId: existingMatch.id,
-        existingTitle: existingMatch.title,
-      };
-      return;
-    }
-    duplicateConflict.value = null;
-    demoMode.value = !isTauriRuntime();
-    voiceOnlyMode.value = false;
-    deckLoaded.value = true;
-    deckFileName.value = fileName;
-    deckTitle.value = fileName.replace(/\.(pptx?|pdf)$/i, '');
-    deckSha256.value = simulatedSha;
-    const demoSlides = createDemoSlides();
-    slides.value = demoSlides;
-    parsedPages.value = demoSlides.length;
-    pageScopes.value = demoSlides.map((s) => ({
-      page: s.page,
-      title: s.title,
+  function setSlides(items: DemoSlideMeta[]) {
+    slides.value = items;
+    parsedPages.value = items.length;
+    pageScopes.value = items.map((sl) => ({
+      page: sl.page,
+      title: sl.title,
       includeText: true,
-      includeImage: s.hasChart,
+      includeImage: sl.hasChart && !sl.missingImage,
     }));
+  }
+
+  function setParsedDeck(deck: ParsedDeckResult, slug: string, copy = false) {
+    resetProject();
+    deckFileName.value = deck.snapshot.original_name;
+    deckTitle.value = deckFileName.value.replace(/\.pptx$/i, '') + (copy ? '-副本' : '');
+    deckSha256.value = deck.snapshot.sha256;
+    deckSnapshotPath.value = deck.snapshot.snapshot_path;
+    sourceSlug.value = slug;
+    setSlides(deck.slides.map((sl) => ({
+      page: sl.page,
+      title: sl.title,
+      sourceNotes: sl.source_notes,
+      bodyText: sl.body_text,
+      hasChart: sl.has_chart,
+      hasStaticizedAnimation: sl.has_staticized_animation,
+      missingImage: !sl.image_data_url,
+      sampleGenerated: false,
+      imageDataUrl: sl.image_data_url ?? undefined,
+    })));
+    deckLoaded.value = true;
+  }
+
+  function restoreProject(data: OpenProjectResult) {
+    const { draft, workspace, deck } = data;
+    if (deck && workspace?.source_slug && deck.snapshot.sha256 === draft.source_sha256) {
+      setParsedDeck(deck, workspace.source_slug);
+    } else {
+      resetProject();
+      sourceMissing.value = true;
+      sourceSlug.value = workspace?.source_slug ?? null;
+      deckFileName.value = '课件快照缺失或校验失败，仅恢复讲稿';
+      deckSha256.value = draft.source_sha256;
+      // Only the verified draft is available. Neither core items nor narration
+      // are presented to the user as original PowerPoint notes or rendered pages.
+      const titles = new Map<number, string>();
+      for (const item of draft.core_items) {
+        if (!titles.has(item.page)) titles.set(item.page, item.text);
+      }
+      setSlides(Array.from({ length: draft.page_count }, (_, idx) => ({
+        page: idx + 1,
+        title: titles.get(idx + 1) || `第 ${idx + 1} 页`,
+        bodyText: '',
+        sourceNotes: '',
+        hasChart: false,
+        hasStaticizedAnimation: false,
+        missingImage: true,
+        sampleGenerated: false,
+      })));
+      deckLoaded.value = true;
+    }
+    deckTitle.value = draft.title;
+    audience.value = draft.audience;
+    teachingStyle.value = workspace?.teaching_style ?? 'practical';
+    readOnly.value = data.read_only;
+    workspaceMissing.value = !workspace;
   }
 
   function arrayBufferToBase64(buffer: ArrayBuffer): string {
@@ -183,104 +255,88 @@ export const useImportSessionStore = defineStore('importSession', () => {
     return btoa(binary);
   }
 
-  async function importDeckFile(
-    file: File,
-    existingMatch?: { id: string; title: string }
-  ): Promise<boolean> {
+  async function importDeckFile(file: File, projects: ProjectSummary[] = []): Promise<boolean> {
+    const ticket = ++generation;
     parsing.value = true;
     lastBackendError.value = null;
-    duplicateConflict.value = null;
+    dismissDuplicate();
     try {
+      if (!isTauriRuntime()) {
+        lastBackendError.value = '浏览器预览不能解析或保存真实课件，请使用桌面端。';
+        return false;
+      }
       const buf = await file.arrayBuffer();
-      const base64 = arrayBufferToBase64(buf);
-      const slug = `deck-${Date.now()}`;
-      const res = await importDeckBytes(file.name, base64, slug);
-      parsing.value = false;
+      if (ticket !== generation) return false;
+      const slug = `deck-${crypto.randomUUID()}`;
+      const res = await importDeckBytes(file.name, arrayBufferToBase64(buf), slug);
+      if (ticket !== generation) return false;
       if (!res.ok) {
         lastBackendError.value = res.error.message;
         return false;
       }
-      if (existingMatch) {
+      if (!res.data.slides.length || res.data.page_count !== res.data.slides.length) {
+        lastBackendError.value = '未获得完整的课件页面，未创建项目。';
+        return false;
+      }
+      const existing = projects.find((p) => !p.archived_at && p.source_sha === res.data.snapshot.sha256);
+      if (existing) {
+        pendingImport = { deck: res.data, slug };
         duplicateConflict.value = {
           fileName: file.name,
           sha256: res.data.snapshot.sha256,
-          existingProjectId: existingMatch.id,
-          existingTitle: existingMatch.title,
+          existingProjectId: existing.id,
+          existingTitle: existing.title,
         };
         return false;
       }
-      demoMode.value = false;
-      voiceOnlyMode.value = false;
-      deckLoaded.value = true;
-      deckFileName.value = res.data.snapshot.original_name;
-      deckTitle.value = res.data.snapshot.original_name.replace(/\.(pptx?|pdf)$/i, '');
-      deckSha256.value = res.data.snapshot.sha256;
-      deckSnapshotPath.value = res.data.snapshot.snapshot_path;
-      audience.value = '';
-      glossaryTerms.value = '';
-      outputDir.value = `E:\\StudioOutput\\${deckTitle.value}`;
-      // Clear demo speakers so real imported courses never show fake demo voices
-      speakers.value = speakers.value.filter((sp) => !sp.id.startsWith('spk-demo-'));
-      if (selectedSpeakerId.value?.startsWith('spk-demo-')) {
-        selectedSpeakerId.value = null;
-      }
-      slides.value = res.data.slides.map((sl) => ({
-        page: sl.page,
-        title: sl.title,
-        sourceNotes: sl.source_notes,
-        bodyText: sl.body_text,
-        hasChart: sl.has_chart,
-        hasStaticizedAnimation: sl.has_staticized_animation,
-        missingImage: sl.missing_image,
-        sampleGenerated: false,
-        imageDataUrl: sl.image_data_url ?? undefined,
-      }));
-      parsedPages.value = slides.value.length;
-      pageScopes.value = slides.value.map((sl) => ({
-        page: sl.page,
-        title: sl.title,
-        includeText: true,
-        includeImage: sl.hasChart,
-      }));
+      setParsedDeck(res.data, slug);
       return true;
     } catch (err) {
-      parsing.value = false;
-      lastBackendError.value = err instanceof Error ? err.message : '读取课件文件失败';
+      if (ticket === generation) lastBackendError.value = err instanceof Error ? err.message : '读取课件文件失败';
       return false;
+    } finally {
+      if (ticket === generation) parsing.value = false;
     }
   }
 
+  // This IPC only makes a snapshot; callers must not treat that as parsed slides.
   async function importDeckFromPath(sourcePath: string, projectSlug = 'course'): Promise<boolean> {
+    resetProject();
+    const ticket = generation;
     parsing.value = true;
-    lastBackendError.value = null;
-    const res = await snapshotDeck(sourcePath, projectSlug);
-    parsing.value = false;
-    if (!res.ok) {
-      lastBackendError.value = res.error.message;
+    try {
+      if (!isTauriRuntime()) {
+        lastBackendError.value = '浏览器预览无法建立本机课件快照。';
+        return false;
+      }
+      const res = await snapshotDeck(sourcePath, projectSlug);
+      if (ticket !== generation) return false;
+      if (!res.ok) {
+        lastBackendError.value = res.error.message;
+        return false;
+      }
+      deckSha256.value = res.data.sha256;
+      deckSnapshotPath.value = res.data.snapshot_path;
+      deckFileName.value = res.data.original_name;
+      lastBackendError.value = '已创建快照，尚未解析页面；请通过选择课件导入。';
+      return true;
+    } catch (err) {
+      if (ticket === generation) lastBackendError.value = String(err);
       return false;
+    } finally {
+      if (ticket === generation) parsing.value = false;
     }
-    startCustomDeckIntake(res.data.original_name);
-    deckSha256.value = res.data.sha256;
-    deckSnapshotPath.value = res.data.snapshot_path;
+  }
+
+  function resolveDuplicateAsCopy(): boolean {
+    if (!duplicateConflict.value || !pendingImport) return false;
+    setParsedDeck(pendingImport.deck, pendingImport.slug, true);
     return true;
   }
 
-  function resolveDuplicateAsCopy() {
-    if (!duplicateConflict.value) return;
-    const name = duplicateConflict.value.fileName;
-    duplicateConflict.value = null;
-    startCustomDeckIntake(`${name.replace(/\.pptx$/i, '')}-副本.pptx`);
-  }
-
   function dismissDuplicate() {
+    pendingImport = null;
     duplicateConflict.value = null;
-  }
-
-  function supplementPageImage(page: number) {
-    const slide = slides.value.find((s) => s.page === page);
-    if (slide) {
-      slide.missingImage = false;
-    }
   }
 
   /**
@@ -360,6 +416,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
         .split(/[,，\n]+/)
         .map((t) => t.trim())
         .filter(Boolean);
+      const ticket = generation;
       void authorizeOutboundScope({
         provider: scriptSource.value,
         model: modelName.value,
@@ -374,6 +431,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
         max_retries: 2,
         budget_usd_cents: Math.round(budgetUsd.value * 100),
       }).then((res) => {
+        if (generation !== ticket) return;
         if (res.ok) {
           lastScopeSha.value = res.data.scope_sha;
           const target = sendRecords.value.find((r) => r.id === recordId);
@@ -399,6 +457,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     referenceAudioBytes: number[]
   ): Promise<boolean> {
     const id = `spk-${Date.now()}`;
+    const ticket = generation;
     const res = await importSpeaker({
       input: {
         id,
@@ -411,6 +470,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
       operator_confirmed: profile.authorized,
       operator_name: operatorName,
     });
+    if (generation !== ticket) return false;
     if (!res.ok) {
       lastBackendError.value = res.error.message;
       return false;
@@ -449,6 +509,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
   }
 
   function enterVoiceOnlyMode() {
+    resetProject();
     voiceOnlyMode.value = true;
     demoMode.value = true;
     deckLoaded.value = true;
@@ -466,6 +527,10 @@ export const useImportSessionStore = defineStore('importSession', () => {
     deckTitle,
     deckSha256,
     deckSnapshotPath,
+    sourceSlug,
+    sourceMissing,
+    workspaceMissing,
+    readOnly,
     slides,
     duplicateConflict,
     audience,
@@ -499,12 +564,12 @@ export const useImportSessionStore = defineStore('importSession', () => {
     chartPages,
     staticizedPages,
     loadDemoDeck,
-    startCustomDeckIntake,
+    resetProject,
+    restoreProject,
     importDeckFile,
     importDeckFromPath,
     resolveDuplicateAsCopy,
     dismissDuplicate,
-    supplementPageImage,
     setScriptSource,
     setOfflineMode,
     replaceApiKey,

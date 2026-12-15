@@ -22,6 +22,7 @@ const editor = useEditorStore();
 const isSynthesizing = ref(false);
 const synthStatus = ref('');
 const synthError = ref('');
+let disposed = false;
 
 const currentSlide = computed(
   () => session.slides.find((s) => s.page === editor.selectedPage) ?? null
@@ -60,7 +61,7 @@ function handleKeydown(e: KeyboardEvent) {
 
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
     e.preventDefault();
-    editor.saveState = 'saved';
+    void editor.saveCurrentDraft();
     return;
   }
 
@@ -91,7 +92,10 @@ const generatedSampleCount = computed(
 
 async function synthesizePageAudio(page: number): Promise<{ ok: boolean; engine?: string; durationMs?: number }> {
   const slide = session.slides.find((s) => s.page === page);
-  if (!slide) return { ok: false };
+  if (!slide || disposed || editor.readOnly || session.sourceMissing) return { ok: false };
+  const version = editor.contentVersion;
+  const currentSpeaker = session.selectedSpeakerId;
+  const received: Array<{ id: string; url: string; duration: number }> = [];
   const pageUnits = editor.units.filter((u) => u.page === page);
   if (pageUnits.length === 0) return { ok: false };
 
@@ -105,14 +109,17 @@ async function synthesizePageAudio(page: number): Promise<{ ok: boolean; engine?
       text: speakText,
       speed: u.speed || 1.0,
     });
+    if (disposed || version !== editor.contentVersion || currentSpeaker !== session.selectedSpeakerId ||
+        slide !== session.slides.find((s) => s.page === page)) return { ok: false };
     if (!res.ok) {
       synthError.value = `第 ${page} 页语音合成失败：${res.error.message}`;
       return { ok: false };
     }
     lastEngine = res.data.engine;
     totalMs += res.data.duration_ms;
-    editor.setUnitAudio(u.id, res.data.audio_data_url, res.data.duration_ms);
+    received.push({ id: u.id, url: res.data.audio_data_url, duration: res.data.duration_ms });
   }
+  for (const audio of received) editor.setUnitAudio(audio.id, audio.url, audio.duration);
   slide.sampleGenerated = true;
   return { ok: true, engine: lastEngine, durationMs: totalMs };
 }
@@ -123,8 +130,9 @@ async function handleGenerateSamplePage(page: number) {
   synthError.value = '';
   synthStatus.value = `正在合成第 ${page} 页试听语音...`;
   try {
+    const version = editor.contentVersion;
     const res = await synthesizePageAudio(page);
-    if (res.ok) {
+    if (res.ok && !disposed && version === editor.contentVersion) {
       const sec = ((res.durationMs ?? 0) / 1000).toFixed(1);
       editor.impactNotice = `第 ${page} 页试听语音已生成（${res.engine || '本地语音'}，约 ${sec} 秒），点击「试听当前页」即可播放`;
     }
@@ -139,6 +147,7 @@ async function handleGenerateRepresentativeSamples() {
   isSynthesizing.value = true;
   synthError.value = '';
   try {
+    const version = editor.contentVersion;
     const total = session.slides.length;
     const targetPages = Array.from(new Set<number>([1, Math.ceil(total / 2), total])).sort(
       (a, b) => a - b
@@ -149,6 +158,7 @@ async function handleGenerateRepresentativeSamples() {
       if (p === undefined) continue;
       synthStatus.value = `正在合成抽查页：第 ${p} 页 (${idx + 1}/${targetPages.length})...`;
       const res = await synthesizePageAudio(p);
+      if (disposed || version !== editor.contentVersion) return;
       if (res.ok) donePages.push(p);
     }
     const firstDone = donePages[0];
@@ -172,6 +182,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
   window.removeEventListener('keydown', handleKeydown);
 });
 </script>

@@ -7,6 +7,7 @@ import {
   type JobEvent,
   type JobSnapshot,
   type ProjectSummary,
+  type ProjectWorkspace,
   type RuntimeProbeResult,
 } from './types';
 
@@ -229,6 +230,49 @@ export async function listProjects(): Promise<IpcResponse<ProjectSummary[]>> {
   return { ok: true, data: [], revision: null, draft_seq: null };
 }
 
+export interface OpenProjectResult {
+  project: ProjectSummary;
+  draft: DraftCourse;
+  read_only: boolean;
+  workspace: ProjectWorkspace | null;
+  deck: ParsedDeckResult | null;
+}
+
+function noProjectStore(): IpcResponse<never> {
+  return {
+    ok: false,
+    error: {
+      code: 'NO_PROJECT_STORE',
+      stage: 'project',
+      retryable: false,
+      page: null,
+      unit_id: null,
+      message: '浏览器预览未连接本机项目库，无法读取或保存项目。',
+      action: '请在桌面端打开。',
+      trace_id: 'browser-preview',
+    },
+  };
+}
+
+export async function openProject(projectId: string): Promise<IpcResponse<OpenProjectResult>> {
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke<IpcResponse<OpenProjectResult>>('project_open', {
+    req: makeRequest({}, { project_id: projectId }),
+  });
+}
+
+export async function saveProjectWorkspace(
+  projectId: string,
+  revision: number,
+  draftSeq: number,
+  workspace: ProjectWorkspace
+): Promise<IpcResponse<number>> {
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke<IpcResponse<number>>('project_save_workspace', {
+    req: makeRequest(workspace, { project_id: projectId, base_revision: revision, draft_seq: draftSeq }),
+  });
+}
+
 export async function createProject(payload: {
   title: string;
   source_sha256: string;
@@ -239,24 +283,7 @@ export async function createProject(payload: {
       req: makeRequest(payload),
     });
   }
-  const now = new Date().toISOString();
-  return {
-    ok: true,
-    revision: 1,
-    draft_seq: 0,
-    data: {
-      id: `proj-preview-${Date.now()}`,
-      title: payload.title,
-      root_ref: `preview://projects/${Date.now()}`,
-      source_sha: payload.source_sha256,
-      active_rev: 1,
-      last_good_rev: null,
-      last_step: 'intake',
-      last_unit: null,
-      updated_at: now,
-      archived_at: null,
-    },
-  };
+  return noProjectStore();
 }
 
 export async function saveDraft(
@@ -273,13 +300,7 @@ export async function saveDraft(
       ),
     });
   }
-  const nextRev = baseRevision + 1;
-  return {
-    ok: true,
-    revision: nextRev,
-    draft_seq: draftSeq,
-    data: nextRev,
-  };
+  return noProjectStore();
 }
 
 export async function startJob(
@@ -357,32 +378,7 @@ export async function importDeckBytes(
       }),
     });
   }
-  const cleanTitle = fileName.replace(/\.pptx$/i, '') || '未命名课件';
-  return {
-    ok: true,
-    revision: null,
-    draft_seq: null,
-    data: {
-      snapshot: {
-        original_name: fileName,
-        snapshot_path: `preview://decks/${projectSlug}/${fileName}`,
-        sha256: `preview-bytes-sha-${fileName.length}-${bytesBase64.length}`,
-        bytes: Math.floor((bytesBase64.length * 3) / 4),
-      },
-      page_count: 1,
-      slides: [
-        {
-          page: 1,
-          title: cleanTitle,
-          body_text: '浏览器预览模式无法解压本地 PPTX，请在 Windows 桌面端打开以解析真实幻灯片内容。',
-          source_notes: '',
-          has_chart: false,
-          has_staticized_animation: false,
-          missing_image: false,
-        },
-      ],
-    },
-  };
+  return noProjectStore();
 }
 
 export async function importSpeaker(payload: {

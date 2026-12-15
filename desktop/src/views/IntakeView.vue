@@ -48,6 +48,7 @@ function onProviderChange(event: Event) {
             <strong class="health-val tabular-nums">{{ session.missingNotePages.length }} 页</strong>
             <span class="health-sub">
               {{
+                session.sourceMissing ? '原课件快照不可用，无法读取页面备注' :
                 session.missingNotePages.length > 0
                   ? `第 ${session.missingNotePages.map((p) => p.page).join('、')} 页无备注，已保留页内文字`
                   : '全部页面均含原始备注'
@@ -70,9 +71,9 @@ function onProviderChange(event: Event) {
         <div v-if="session.missingImagePages.length > 0" class="missing-img-box" role="region" aria-label="缺图清单">
           <div class="missing-head">
             <div>
-              <strong>已读出文字，仍缺实际页面</strong>
+              <strong>{{ session.sourceMissing ? '原课件快照不可用' : '已读出文字，仍缺实际页面' }}</strong>
               <p class="missing-desc">
-                第 {{ session.missingImagePages.map((p) => p.page).join('、') }} 页尚未获得画面图，可逐页补充页面图片。
+                第 {{ session.missingImagePages.map((p) => p.page).join('、') }} 页尚未获得画面图，当前只显示可用文字。
               </p>
             </div>
           </div>
@@ -82,9 +83,10 @@ function onProviderChange(event: Event) {
               <button
                 type="button"
                 class="btn-secondary"
-                @click="session.supplementPageImage(slide.page)"
+                disabled
+                title="当前版本尚未接入真实图片导入"
               >
-                补充页面图片
+                补图暂不可用
               </button>
             </li>
           </ul>
@@ -110,7 +112,7 @@ function onProviderChange(event: Event) {
             </div>
             <div class="slide-title" :title="slide.title">{{ slide.title }}</div>
             <div class="slide-note-hint">
-              {{ slide.sourceNotes ? '含备注' : '无备注（保留页内文字）' }}
+              {{ session.sourceMissing ? '无原页快照' : slide.sourceNotes ? '含备注' : '无备注（保留页内文字）' }}
             </div>
           </article>
         </div>
@@ -124,6 +126,7 @@ function onProviderChange(event: Event) {
         <input
           id="intake-audience"
           v-model="session.audience"
+          :readonly="session.readOnly"
           type="text"
           class="text-input"
           placeholder="例如：一线班组长、新入职工程师"
@@ -132,7 +135,7 @@ function onProviderChange(event: Event) {
 
       <div class="field-group">
         <label class="field-label" for="intake-style">讲解方式</label>
-        <select id="intake-style" v-model="session.teachingStyle" class="select-input">
+        <select id="intake-style" v-model="session.teachingStyle" :disabled="session.readOnly" class="select-input">
           <option value="practical">现场实操导向（先步骤后原理）</option>
           <option value="concise">精炼速览（突出核心要点）</option>
           <option value="interactive">问答互动（每章穿插思考停顿）</option>
@@ -145,7 +148,7 @@ function onProviderChange(event: Event) {
           id="intake-source"
           :value="session.scriptSource"
           class="select-input"
-          :disabled="session.offlineMode"
+          :disabled="session.offlineMode || session.readOnly || session.sourceMissing"
           @change="onProviderChange"
         >
           <option value="local_notes">使用已有稿 / 本机备注（无需 API Key）</option>
@@ -229,11 +232,12 @@ function onProviderChange(event: Event) {
         </button>
 
         <div v-if="showAdvanced" class="advanced-fields">
+          <span class="field-hint">以下附加设置仅用于本次会话，不随讲稿保存。</span>
           <div class="field-group">
             <label class="field-label" for="intake-extra">附加要求</label>
             <textarea
               id="intake-extra"
-              v-model="session.extraRequirements"
+              v-model="session.extraRequirements" :readonly="session.readOnly"
               rows="2"
               class="text-input"
               placeholder="例如：控制每页讲解在 45 秒以内"
@@ -241,11 +245,11 @@ function onProviderChange(event: Event) {
           </div>
           <div class="field-group">
             <label class="field-label" for="intake-glossary">保护术语（逗号分隔）</label>
-            <input id="intake-glossary" v-model="session.glossaryTerms" type="text" class="text-input" />
+            <input id="intake-glossary" v-model="session.glossaryTerms" :readonly="session.readOnly" type="text" class="text-input" />
           </div>
           <div class="field-group">
             <label class="field-label" for="intake-outdir">输出目录</label>
-            <input id="intake-outdir" v-model="session.outputDir" type="text" class="text-input" />
+            <input id="intake-outdir" v-model="session.outputDir" :readonly="session.readOnly" type="text" class="text-input" />
           </div>
         </div>
       </div>

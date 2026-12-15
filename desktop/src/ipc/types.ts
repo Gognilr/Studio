@@ -104,6 +104,46 @@ export interface DraftUnit {
   locked: boolean;
   question_id?: string;
   card?: QuizCard;
+  // Preserve the Rust draft's existing visuals verbatim when only editing narration.
+  visual?: {
+    image?: string;
+    marks: Array<{
+      target: string;
+      box: [number, number, number, number];
+      kind: MarkKind;
+      color: string;
+      anchor?: string;
+      start_ms?: number;
+      draw_ms: number;
+      end_ms?: number;
+    }>;
+    board?: {
+      title: string;
+      flow: boolean;
+      items: Array<{ text: string; anchor?: string; start_ms?: number; draw_ms?: number; end_ms?: number }>;
+    };
+  };
+}
+
+/** Editor-only state. Never a speaker grant, an approval, a job receipt or an audio cache. */
+export interface ProjectWorkspace {
+  source_slug: string | null;
+  last_unit: string | null;
+  last_step: 'intake' | 'script';
+  teaching_style: 'practical' | 'concise' | 'interactive';
+  reviewed_ids: string[];
+  annotations: Array<{
+    id: string;
+    kind?: 'circle' | 'underline' | 'highlight' | 'arrow';
+    page: number;
+    unitId: string;
+    label: string;
+    triggerWord: string;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  }>;
 }
 
 export interface DraftCourse {

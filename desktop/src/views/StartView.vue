@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import type { IpcErrorBody, ProjectSummary } from '../ipc/types';
-import { useEditorStore } from '../stores/editor';
 import { useImportSessionStore } from '../stores/session';
 import BrandMark from '../components/shell/BrandMark.vue';
 
@@ -9,6 +8,8 @@ const props = defineProps<{
   projects: ProjectSummary[];
   readOnlyStore: boolean;
   lastError: IpcErrorBody | null;
+  opening?: boolean;
+  openError?: string;
 }>();
 
 const emit = defineEmits<{
@@ -19,7 +20,6 @@ const emit = defineEmits<{
 }>();
 
 const session = useImportSessionStore();
-const editor = useEditorStore();
 const dragOver = ref(false);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const filterQuery = ref('');
@@ -27,9 +27,7 @@ const filterQuery = ref('');
 const visibleProjects = computed(() => {
   const q = filterQuery.value.trim().toLowerCase();
   if (!q) return props.projects;
-  return props.projects.filter(
-    (p) => p.title.toLowerCase().includes(q) || p.last_step.toLowerCase().includes(q)
-  );
+  return props.projects.filter((p) => p.title.toLowerCase().includes(q));
 });
 
 function triggerFileSelect() {
@@ -52,22 +50,14 @@ async function handleDrop(event: DragEvent) {
 }
 
 async function handleDeckFile(file: File) {
-  const existing = props.projects.find((p) =>
-    file.name.toLowerCase().includes(p.title.toLowerCase())
-  );
-  const ok = await session.importDeckFile(
-    file,
-    existing ? { id: existing.id, title: existing.title } : undefined
-  );
-  if (ok && !session.duplicateConflict) {
-    editor.loadFromSlides(session.slides);
-    emit('openIntake');
-  }
+  if (props.readOnlyStore || props.opening || session.parsing) return;
+  const ok = await session.importDeckFile(file, props.projects);
+  if (ok) emit('openIntake');
 }
 
 function handleLoadDemo() {
+  if (props.opening) return;
   session.loadDemoDeck();
-  editor.loadDefaultDemo();
   emit('openIntake');
 }
 
@@ -82,21 +72,9 @@ function handleOpenExistingFromConflict() {
 }
 
 function handleCreateCopyFromConflict() {
-  session.resolveDuplicateAsCopy();
-  emit('openIntake');
+  if (!props.readOnlyStore && !props.opening && session.resolveDuplicateAsCopy()) emit('openIntake');
 }
 
-function stepLabel(step: string): string {
-  const map: Record<string, string> = {
-    intake: '导入课件',
-    script: '编排讲稿',
-    sample: '预览样片',
-    produce: '制作全课',
-    review: '检查交付',
-    delivered: '已交付',
-  };
-  return map[step] ?? step;
-}
 </script>
 
 <template>
@@ -104,6 +82,10 @@ function stepLabel(step: string): string {
     <div v-if="readOnlyStore" class="banner banner-block" role="alert">
       <strong>只读工程保护已启用</strong>
       <span>当前工程数据库版本高于本机程序，仅允许查看内容，不会写入或覆盖旧文件。</span>
+    </div>
+
+    <div v-if="openError" class="banner banner-block" role="alert">
+      <strong>项目未打开：{{ openError }}</strong>
     </div>
 
     <div v-if="session.lastBackendError" class="banner banner-block" role="alert">
@@ -162,7 +144,8 @@ function stepLabel(step: string): string {
         <input
           ref="fileInputRef"
           type="file"
-          accept=".pptx,.ppt,.pdf"
+          accept=".pptx"
+          :disabled="opening || readOnlyStore"
           class="sr-only"
           aria-label="选择本地课件文件"
           @change="handleFileInput"
@@ -170,13 +153,13 @@ function stepLabel(step: string): string {
         <p class="drop-title">将 PPTX 拖到这里，或点击选择本地课件</p>
         <p class="drop-meta">支持读取备注与页面文字；缺 Office 时自动保留文字并提示补图</p>
         <div class="hero-actions">
-          <button type="button" class="btn-primary" @click="triggerFileSelect">
+          <button type="button" class="btn-primary" :disabled="opening || readOnlyStore" @click="triggerFileSelect">
             选择课件
           </button>
-          <button type="button" class="btn-secondary" @click="handleLoadDemo">
+          <button type="button" class="btn-secondary" :disabled="opening" @click="handleLoadDemo">
             载入示例课件
           </button>
-          <button type="button" class="btn-ghost" @click="emit('enterVoiceOnly')">
+          <button type="button" class="btn-ghost" :disabled="opening" @click="emit('enterVoiceOnly')">
             仅配音（无 PPT）
           </button>
         </div>
@@ -194,7 +177,7 @@ function stepLabel(step: string): string {
           v-model="filterQuery"
           type="search"
           class="resume-search"
-          placeholder="按课程名称或阶段筛选…"
+          placeholder="按课程名称筛选…"
           aria-label="筛选最近项目"
         />
       </div>
@@ -207,14 +190,14 @@ function stepLabel(step: string): string {
           <div class="resume-info">
             <div class="resume-title" :title="proj.title">{{ proj.title }}</div>
             <div class="resume-meta">
-              <span class="status-pill">{{ stepLabel(proj.last_step) }}</span>
-              <span v-if="proj.last_unit" class="tabular-nums">上次位置：{{ proj.last_unit }}</span>
+              <span class="status-pill">本机项目</span>
               <span class="tabular-nums">{{ proj.updated_at.slice(0, 16).replace('T', ' ') }}</span>
             </div>
           </div>
           <button
             type="button"
             class="btn-secondary"
+            :disabled="opening"
             @click="emit('resumeProject', proj)"
           >
             继续

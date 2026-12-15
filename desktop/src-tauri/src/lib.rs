@@ -1,6 +1,8 @@
 //! Tauri 2 backend exposing strictly named, versioned IPC commands wired to
 //! all 8 core Studio crates (domain, store, jobs, engine, models, director, media, export).
 
+mod project;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -357,10 +359,44 @@ async fn project_list(
 }
 
 #[tauri::command]
+async fn project_open(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<project::OpenBody>,
+) -> Result<IpcResponse<project::Opened>, String> {
+    Ok(project::open(&state.store, req).await)
+}
+
+#[tauri::command]
+async fn project_save_workspace(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<project::Workspace>,
+) -> Result<IpcResponse<u32>, String> {
+    Ok(project::save_workspace(&state.store, req).await)
+}
+
+#[tauri::command]
 async fn project_create(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<ProjectCreateBody>,
 ) -> Result<IpcResponse<ProjectSummary>, String> {
+    create_in_store(&state.store, req).await
+}
+
+async fn create_in_store(
+    store: &StudioStore,
+    req: IpcRequest<ProjectCreateBody>,
+) -> Result<IpcResponse<ProjectSummary>, String> {
+    if req.v != IPC_PROTOCOL_VERSION
+        || req.body.title != req.body.draft.title
+        || req.body.source_sha256 != req.body.draft.source_sha256
+    {
+        return Ok(IpcResponse::failure(
+            "INVALID_PROJECT",
+            "项目名称、来源或协议版本与草稿不一致",
+            false,
+            None,
+        ));
+    }
     if let Err(v) = validate_draft(&req.body.draft) {
         let msg = v
             .issues()
@@ -374,18 +410,12 @@ async fn project_create(
             Some("修正草稿错误后重试"),
         ));
     }
-    match state
-        .store
+    match store
         .create_project(&req.body.title, &req.body.source_sha256, &req.body.draft)
         .await
     {
         Ok(proj) => Ok(IpcResponse::success(proj, Some(1), Some(1))),
-        Err(e) => Ok(IpcResponse::failure(
-            "STORE_ERROR",
-            e.to_string(),
-            false,
-            None,
-        )),
+        Err(e) => Ok(project::error(e)),
     }
 }
 
@@ -394,9 +424,20 @@ async fn draft_save(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<DraftSaveBody>,
 ) -> Result<IpcResponse<u32>, String> {
-    let (Some(project_id), Some(base_rev), Some(seq)) =
-        (req.project_id.as_deref(), req.base_revision, req.draft_seq)
-    else {
+    save_in_store(&state.store, req).await
+}
+
+async fn save_in_store(
+    store: &StudioStore,
+    req: IpcRequest<DraftSaveBody>,
+) -> Result<IpcResponse<u32>, String> {
+    let (Some(project_id), Some(base_rev), Some(seq)) = (
+        req.project_id
+            .as_deref()
+            .filter(|id| project::valid_id(id) && req.v == IPC_PROTOCOL_VERSION),
+        req.base_revision,
+        req.draft_seq,
+    ) else {
         return Ok(IpcResponse::failure(
             "MISSING_VERSION_LOCK",
             "project_id, base_revision, and draft_seq are required",
@@ -417,18 +458,30 @@ async fn draft_save(
             Some("检查讲稿字段"),
         ));
     }
-    match state
-        .store
+    match store
+        .find_by_source_sha(&req.body.draft.source_sha256)
+        .await
+    {
+        Ok(projects)
+            if projects
+                .iter()
+                .any(|p| p.id == project_id && p.archived_at.is_none()) => {}
+        Ok(_) => {
+            return Ok(IpcResponse::failure(
+                "INVALID_PROJECT",
+                "草稿来源与目标项目不匹配，未写入",
+                false,
+                None,
+            ))
+        }
+        Err(e) => return Ok(project::error(e)),
+    }
+    match store
         .save_draft(project_id, base_rev, seq, &req.body.draft)
         .await
     {
         Ok(new_seq) => Ok(IpcResponse::success(new_seq, Some(base_rev), Some(new_seq))),
-        Err(e) => Ok(IpcResponse::failure(
-            "REVISION_CONFLICT",
-            e.to_string(),
-            false,
-            Some("对照两个版本后重新保存"),
-        )),
+        Err(e) => Ok(project::error(e)),
     }
 }
 
@@ -649,6 +702,14 @@ async fn deck_import_bytes(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<DeckImportBytesBody>,
 ) -> Result<IpcResponse<ParsedDeckResult>, String> {
+    if state.store.is_read_only() {
+        return Ok(IpcResponse::failure(
+            "READ_ONLY_STORE",
+            "项目库只读，未写入课件快照",
+            false,
+            None,
+        ));
+    }
     let raw = match decode_base64_std(&req.body.bytes_base64) {
         Ok(bytes) => bytes,
         Err(msg) => {
@@ -671,9 +732,12 @@ async fn deck_import_bytes(
     } else {
         safe_slug
     };
-    let snapshot_dir = state.data_dir.join("decks").join(slug);
+    let snapshot_dir = state.data_dir.join("decks").join(&slug);
     match parse_pptx_bytes(&req.body.file_name, &raw, &snapshot_dir) {
         Ok(mut parsed) => {
+            if let Err(err) = project::index_deck(&state.data_dir, &slug, &parsed) {
+                return Ok(IpcResponse::failure("DECK_INDEX_FAILED", err, true, None));
+            }
             attach_rendered_slide_previews(&state.app_root, &snapshot_dir, &mut parsed);
             Ok(IpcResponse::success(parsed, None, None))
         }
@@ -1108,6 +1172,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             runtime_probe,
             project_list,
+            project_open,
+            project_save_workspace,
             project_create,
             draft_save,
             job_start,

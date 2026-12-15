@@ -34,6 +34,7 @@ export interface ProductionFailureItem {
 }
 
 export const useProductionStore = defineStore('production', () => {
+  let projectEpoch = 0;
   const activeJobId = ref<string | null>(null);
   const state = ref<ProductionRunState>('idle');
   const currentStage = ref('准备任务');
@@ -90,7 +91,9 @@ export const useProductionStore = defineStore('production', () => {
 
   async function startBackendJob(projectId: string, kind: string): Promise<boolean> {
     lastBackendError.value = null;
+    const epoch = projectEpoch;
     const res = await startJob(projectId, kind);
+    if (epoch !== projectEpoch) return false;
     if (!res.ok) {
       lastBackendError.value = res.error.message;
       return false;
@@ -101,6 +104,7 @@ export const useProductionStore = defineStore('production', () => {
     currentStage.value = `后台任务运行中（${res.data.kind}）`;
 
     const eventsRes = await fetchJobEvents(res.data.job_id, 0);
+    if (epoch !== projectEpoch) return false;
     if (eventsRes.ok && eventsRes.data.length > 0) {
       const latest = eventsRes.data[eventsRes.data.length - 1];
       if (latest) {
@@ -121,7 +125,9 @@ export const useProductionStore = defineStore('production', () => {
     srt_content: string;
   }): Promise<boolean> {
     lastBackendError.value = null;
+    const epoch = projectEpoch;
     const res = await runMachineQc(payload);
+    if (epoch !== projectEpoch) return false;
     if (!res.ok) {
       lastQcReport.value = null;
       lastBackendError.value = res.error.message;
@@ -145,6 +151,7 @@ export const useProductionStore = defineStore('production', () => {
     lastBackendError.value = null;
     const policy: BackendCollisionPolicy =
       collisionStrategy.value === 'overwrite' ? 'Overwrite' : 'NewVersion';
+    const epoch = projectEpoch;
     const res = await deliverExportBundle({
       bundle_name: payload.bundleName,
       source_files: payload.sourceFiles,
@@ -159,6 +166,7 @@ export const useProductionStore = defineStore('production', () => {
         media_bundle_sha256: payload.mediaBundleSha256,
       },
     });
+    if (epoch !== projectEpoch) return false;
     if (!res.ok) {
       lastBackendError.value = res.error.message;
       return false;
@@ -302,6 +310,29 @@ export const useProductionStore = defineStore('production', () => {
           : '工业现场安全巡检.mp4（M1 模拟清单）';
   }
 
+  function resetForProject(demo: boolean) {
+    projectEpoch++;
+    activeJobId.value = null;
+    state.value = 'idle';
+    currentStage.value = '准备任务';
+    currentUnitLabel.value = '等待启动';
+    nextUnitLabel.value = demo ? '第 1 页 · u-01' : '尚未排队';
+    totalCount.value = demo ? 10 : null;
+    doneCount.value = lastSeq.value = 0;
+    backgroundMode.value = showCloseGuard.value = false;
+    failures.value = [];
+    lastPreservedNote.value = lastBackendError.value = null;
+    activeReviewSeekMs.value = null;
+    lastQcReport.value = null;
+    issues.value = demo ? createDemoReviewIssues() : [];
+    scenes.value = demo ? createDemoReviewScenes() : [];
+    staleReportInvalidated.value = exportCompleted.value = false;
+    duplicateFileDetected.value = demo;
+    collisionStrategy.value = 'new_version';
+    exportedFileName.value = demo ? '工业现场安全巡检_v2.mp4（M1 模拟清单）' : '';
+    lastExportTargetDir.value = null;
+  }
+
   function resetReviewAndExport() {
     issues.value = createDemoReviewIssues();
     scenes.value = createDemoReviewScenes();
@@ -358,6 +389,7 @@ export const useProductionStore = defineStore('production', () => {
     toggleSceneReviewed,
     simulateStaleReportInvalidation,
     runSimulatedExport,
+    resetForProject,
     resetReviewAndExport,
   };
 });

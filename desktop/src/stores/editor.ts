@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed, onScopeDispose, ref } from 'vue';
 import {
   createDemoAnnotations,
   createDemoUnits,
@@ -9,8 +9,13 @@ import {
   type DemoSlideMeta,
   type DemoUnitExtended,
 } from '../fixtures/demoCourse';
-import { freezeCourse, importMarkdownScript, saveDraft } from '../ipc/client';
-import type { DraftCourse, VoiceTone } from '../ipc/types';
+import {
+  createProject, freezeCourse, importMarkdownScript, isTauriRuntime, saveDraft, saveProjectWorkspace,
+  type OpenProjectResult,
+} from '../ipc/client';
+import type { DraftCourse, DraftUnit, IpcErrorBody, ProjectWorkspace, VoiceTone } from '../ipc/types';
+import { useImportSessionStore } from './session';
+import { useStudioStore } from './studio';
 
 export interface TimelineSpan {
   unitId: string;
@@ -36,16 +41,55 @@ export interface PendingRedubCandidate {
   activeTrack: 'A' | 'B';
 }
 
+function editableUnit(unit: DraftUnit): DemoUnitExtended {
+  return {
+    ...unit,
+    duration_ms: Math.max(2400, Array.from(unit.tts_input || unit.narration).length * 190),
+    reviewed: false,
+    peaks: [],
+  };
+}
+
+// Keep exact text (including paragraph breaks and non-BMP characters) and prefer
+// sentence boundaries. Never discard the tail or manufacture a blank-only segment.
+function splitNotes(text: string): string[] {
+  const chars = Array.from(text);
+  const result: string[] = [];
+  let start = 0;
+  while (start < chars.length) {
+    let end = Math.min(start + 600, chars.length);
+    if (end < chars.length) {
+      for (let i = end; i > start + 300; i--) {
+        if (/[。！？；.!?\n]/u.test(chars[i - 1]!)) { end = i; break; }
+      }
+    }
+    let part = chars.slice(start, end).join('');
+    if (!part.trim()) {
+      if (result.length) result[result.length - 1] += part;
+      else {
+        while (end < chars.length && !chars[end]?.trim()) end++;
+        part = chars.slice(start, Math.min(end + 1, chars.length)).join('');
+        result.push(part);
+        end++;
+      }
+    } else result.push(part);
+    start = end;
+  }
+  return result;
+}
+
 export const useEditorStore = defineStore('editor', () => {
-  const projectId = ref<string>('proj-demo-local');
-  const activeRevision = ref<number>(1);
+  const session = useImportSessionStore();
+  const studio = useStudioStore();
+  const projectId = ref('');
+  const activeRevision = ref(0);
   const draftSeq = ref<number>(0);
   const frozenPlanSha256 = ref<string | null>(null);
   const lastBackendSyncError = ref<string | null>(null);
 
-  const units = ref<DemoUnitExtended[]>(createDemoUnits());
+  const units = ref<DemoUnitExtended[]>([]);
   const selectedPage = ref(1);
-  const selectedUnitId = ref<string>('u-01');
+  const selectedUnitId = ref('');
   const timeMs = ref(0);
   const isPlaying = ref(false);
   const playbackRate = ref<0.75 | 1 | 1.25 | 1.5>(1);
@@ -53,12 +97,32 @@ export const useEditorStore = defineStore('editor', () => {
   const subtitleMode = ref<'soft_track' | 'burned'>('soft_track');
   const showSubtitles = ref(true);
 
-  const saveState = ref<'idle' | 'saving' | 'saved' | 'error' | 'conflict'>('saved');
+  const saveState = ref<'idle' | 'dirty' | 'saving' | 'saved' | 'error' | 'conflict'>('idle');
+  const readOnly = computed(() => !session.demoMode && (session.readOnly || Boolean(studio.probe?.read_only_store)));
+  const saveMessage = computed(() => {
+    if (saveState.value === 'conflict') return '版本冲突，当前改动未保存';
+    if (saveState.value === 'error') return '保存失败';
+    if (readOnly.value) return '只读，未写入';
+    if (session.demoMode) return '示例课件，不落盘';
+    if (!isTauriRuntime()) return '未连接项目库，不落盘';
+    return { idle: '已载入', dirty: '有未保存修改', saving: '正在保存…', saved: '已保存' }[saveState.value];
+  });
+  const hasUnsavedChanges = computed(() =>
+    !session.demoMode && ['dirty', 'saving', 'error', 'conflict'].includes(saveState.value)
+  );
+  const contentVersion = ref(0);
+  let draftTemplate: DraftCourse | null = null;
+  let generation = 0;
+  let changeSeq = 0;
+  let pendingWorkspace: number | null = null;
+  let autoSave: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<boolean> | null = null;
+  onScopeDispose(() => { generation++; clearTimeout(autoSave); });
   const conflictLocalDraft = ref<{ unitId: string; text: string } | null>(null);
   const impactNotice = ref<string | null>(null);
 
   const undoStack = ref<UndoSnapshot[]>([]);
-  const annotations = ref<AnnotationBox[]>(createDemoAnnotations());
+  const annotations = ref<AnnotationBox[]>([]);
   const pendingRedub = ref<PendingRedubCandidate | null>(null);
 
   // Real unit-duration timeline (never fixed 8s per unit)
@@ -114,6 +178,13 @@ export const useEditorStore = defineStore('editor', () => {
       core_items: pages.map((page) => ({ id: `c-p${page}`, page, text: `第 ${page} 页要点` })),
       critical_phrases: [],
       protected_terms: [],
+      ...(draftTemplate ? {
+        page_count: draftTemplate.page_count,
+        chapters: draftTemplate.chapters,
+        core_items: draftTemplate.core_items,
+        critical_phrases: draftTemplate.critical_phrases,
+        protected_terms: draftTemplate.protected_terms,
+      } : {}),
       units: units.value.map((u) => ({
         id: u.id,
         page: u.page,
@@ -131,41 +202,122 @@ export const useEditorStore = defineStore('editor', () => {
         locked: u.locked,
         ...(u.question_id ? { question_id: u.question_id } : {}),
         ...(u.card ? { card: u.card } : {}),
+        ...(u.visual ? { visual: u.visual } : {}),
       })),
     };
   }
 
-  async function syncDraftToBackend(
-    title: string,
-    audience: string,
-    sourceSha256: string
-  ): Promise<boolean> {
-    saveState.value = 'saving';
-    lastBackendSyncError.value = null;
-    const nextSeq = draftSeq.value + 1;
-    const res = await saveDraft(
-      projectId.value,
-      activeRevision.value,
-      nextSeq,
-      buildDraftCoursePayload(title, audience, sourceSha256)
-    );
-    if (res.ok) {
-      activeRevision.value = res.data;
-      draftSeq.value = nextSeq;
-      saveState.value = 'saved';
-      return true;
+  function workspaceSnapshot(): ProjectWorkspace {
+    return {
+      source_slug: session.sourceSlug,
+      last_unit: selectedUnitId.value || null,
+      last_step: studio.activeStep === 'intake' ? 'intake' : 'script',
+      teaching_style: session.teachingStyle,
+      reviewed_ids: units.value.filter((u) => u.reviewed).map((u) => u.id),
+      annotations: annotations.value.map((a) => ({ ...a })),
+    };
+  }
+
+  function markDirty() {
+    if (readOnly.value) return;
+    changeSeq++;
+    frozenPlanSha256.value = null;
+    clearTimeout(autoSave);
+    if (saveState.value === 'conflict') return;
+    saveState.value = 'dirty';
+    if (!session.demoMode && isTauriRuntime() && (projectId.value || session.sourceSlug)) {
+      autoSave = setTimeout(() => { void saveCurrentDraft(); }, 700);
     }
-    if (res.error.code === 'REVISION_CONFLICT') {
+  }
+
+  function failed(message: string, code?: IpcErrorBody['code']): false {
+    clearTimeout(autoSave);
+    lastBackendSyncError.value = message;
+    if (code === 'REVISION_CONFLICT') {
       saveState.value = 'conflict';
       const cur = selectedUnit.value;
-      if (cur) {
-        conflictLocalDraft.value = { unitId: cur.id, text: cur.narration };
-      }
+      if (cur) conflictLocalDraft.value = { unitId: cur.id, text: cur.narration };
     } else {
       saveState.value = 'error';
+      if (code === 'READ_ONLY_STORE' || code === 'FROZEN_REVISION') session.readOnly = true;
     }
-    lastBackendSyncError.value = res.error.message;
     return false;
+  }
+
+  async function writeSnapshots(ticket: number, title: string, audience: string, sourceSha: string): Promise<boolean> {
+    try {
+      while (ticket === generation) {
+        const savedChange = changeSeq;
+        const draft = buildDraftCoursePayload(title, audience, sourceSha);
+        const workspace = workspaceSnapshot();
+        saveState.value = 'saving';
+        lastBackendSyncError.value = null;
+        if (!projectId.value) {
+          const result = await createProject({ title, source_sha256: sourceSha, draft });
+          if (ticket !== generation) return false;
+          if (!result.ok) return failed(result.error.message, result.error.code);
+          const { data, revision, draft_seq } = result;
+          if (!data.id || data.source_sha !== sourceSha || revision !== data.active_rev ||
+              !revision || !draft_seq || !Number.isSafeInteger(draft_seq)) {
+            return failed('建项回执不完整，未确认写入。请先核对项目库。');
+          }
+          projectId.value = data.id;
+          activeRevision.value = revision;
+          draftSeq.value = draft_seq;
+          studio.rememberProject(data);
+        } else if (pendingWorkspace !== savedChange) {
+          const rev = activeRevision.value;
+          const seq = draftSeq.value;
+          const result = await saveDraft(projectId.value, rev, seq, draft);
+          if (ticket !== generation) return false;
+          if (!result.ok) return failed(result.error.message, result.error.code);
+          if (result.revision !== rev || result.draft_seq !== seq + 1 || result.data !== seq + 1) {
+            return failed('保存回执的版本或序号不一致，未确认写入。');
+          }
+          draftSeq.value = result.data; // revision changes only on an explicit fork.
+        }
+        // A failed sidecar write must not roll the already committed seq back.
+        pendingWorkspace = savedChange;
+        const ack = await saveProjectWorkspace(projectId.value, activeRevision.value, draftSeq.value, workspace);
+        if (ticket !== generation) return false;
+        if (!ack.ok) return failed(`讲稿已写入，编排状态未保存：${ack.error.message}`, ack.error.code);
+        if (ack.revision !== activeRevision.value || ack.draft_seq !== draftSeq.value || ack.data !== draftSeq.value) {
+          return failed('编排状态的保存回执与讲稿不一致。');
+        }
+        session.workspaceMissing = false;
+        pendingWorkspace = null;
+        clearTimeout(autoSave);
+        if (savedChange === changeSeq) {
+          saveState.value = 'saved';
+          return true;
+        }
+        // Edits made during either IPC are a new snapshot, not part of that receipt.
+        title = session.deckTitle;
+        audience = session.audience;
+      }
+    } catch (err) {
+      if (ticket === generation) return failed(`${pendingWorkspace !== null ? '编排状态未保存' : '未确认讲稿写入'}：${String(err)}`);
+    }
+    return false;
+  }
+
+  function syncDraftToBackend(title: string, audience: string, sourceSha: string): Promise<boolean> {
+    clearTimeout(autoSave);
+    if (inFlight) return inFlight;
+    if (session.demoMode || readOnly.value || saveState.value === 'conflict') return Promise.resolve(false);
+    if (!isTauriRuntime() || !units.value.length || (!projectId.value && !session.sourceSlug) ||
+        !sourceSha || sourceSha !== session.deckSha256) {
+      return Promise.resolve(failed('未连接有效的项目或课件快照，无法保存。'));
+    }
+    const ticket = generation;
+    inFlight = writeSnapshots(ticket, title, audience, sourceSha).finally(() => {
+      if (generation === ticket) inFlight = null;
+    });
+    return inFlight;
+  }
+
+  function saveCurrentDraft(): Promise<boolean> {
+    return syncDraftToBackend(session.deckTitle, session.audience, session.deckSha256);
   }
 
   async function freezeReviewedCourseInBackend(
@@ -175,6 +327,12 @@ export const useEditorStore = defineStore('editor', () => {
     reviewer: string
   ): Promise<string | null> {
     lastBackendSyncError.value = null;
+    const ticket = generation;
+    const stamp = changeSeq;
+    if (readOnly.value || unreviewedCount.value !== 0 || !units.value.length || sourceSha256 !== session.deckSha256) {
+      lastBackendSyncError.value = '请先核对当前课程全部语段。';
+      return null;
+    }
     const reviewedPages = Array.from(
       new Set(units.value.filter((u) => u.reviewed).map((u) => u.page))
     );
@@ -183,6 +341,7 @@ export const useEditorStore = defineStore('editor', () => {
       reviewer,
       reviewed_pages: reviewedPages,
     });
+    if (ticket !== generation || stamp !== changeSeq) return null;
     if (!res.ok) {
       lastBackendSyncError.value = res.error.message;
       return null;
@@ -199,6 +358,9 @@ export const useEditorStore = defineStore('editor', () => {
     markdown: string;
   }): Promise<boolean> {
     lastBackendSyncError.value = null;
+    const ticket = generation;
+    const stamp = changeSeq;
+    if (readOnly.value || payload.sourceSha256 !== session.deckSha256) return false;
     const res = await importMarkdownScript({
       title: payload.title,
       audience: payload.audience,
@@ -206,92 +368,122 @@ export const useEditorStore = defineStore('editor', () => {
       deck_page_count: payload.deckPageCount,
       markdown: payload.markdown,
     });
+    if (ticket !== generation || stamp !== changeSeq) return false;
     if (!res.ok) {
       lastBackendSyncError.value = res.error.message;
       return false;
     }
-    units.value = res.data.course.units.map((u) => ({
-      ...u,
-      duration_ms: Math.max(2000, u.narration.length * 160),
-      reviewed: false,
-      peaks: [0.3, 0.6, 0.8, 0.5, 0.7, 0.4],
-    }));
-    selectedPage.value = units.value[0]?.page ?? 1;
-    selectedUnitId.value = units.value[0]?.id ?? '';
+    if (res.data.course.source_sha256 !== session.deckSha256) return failed('新讲稿与当前课件来源不符。');
+    draftTemplate = res.data.course;
+    units.value = res.data.course.units.map(editableUnit);
+    annotations.value = [];
+    undoStack.value = [];
+    pendingRedub.value = null;
+    isPlaying.value = false;
+    for (const slide of session.slides) slide.sampleGenerated = false;
+    selectUnit(units.value[0]?.id ?? '');
+    contentVersion.value++;
+    markDirty();
     return true;
   }
 
-  function loadFromSlides(slides: DemoSlideMeta[]) {
-    if (slides.length === 0) {
-      units.value = [];
-      annotations.value = [];
-      selectedPage.value = 1;
-      selectedUnitId.value = '';
-      timeMs.value = 0;
-      isPlaying.value = false;
-      return;
-    }
-    units.value = slides.map((slide, idx) => {
-      const id = `u-${String(idx + 1).padStart(2, '0')}`;
-      const rawText = slide.sourceNotes.trim()
-        ? slide.sourceNotes.trim()
-        : slide.bodyText.trim() && slide.bodyText.trim() !== slide.title.trim()
-          ? `${slide.title}。${slide.bodyText.trim()}`
-          : slide.title.trim() || `第 ${slide.page} 页讲解内容`;
-      const narration = rawText.replace(/\s+/g, ' ').slice(0, 600);
-      const durationMs = Math.max(2400, Math.min(30000, narration.length * 190));
-      return {
-        id,
-        page: slide.page,
-        chapter: 1,
-        kind: idx === slides.length - 1 ? 'summary' : 'lecture',
-        narration,
-        core_ids: [`c-p${slide.page}`],
-        reference: idx === slides.length - 1 ? 'closing' : 'neutral',
-        speed: 1.0,
-        temperature: 0.7,
-        pause_after_ms: 450,
-        thinking_ms: 0,
-        seed: 100 + idx,
-        locked: false,
-        duration_ms: durationMs,
-        reviewed: Boolean(slide.sourceNotes.trim()),
-        peaks: [0.25, 0.55, 0.78, 0.62, 0.84, 0.48, 0.72, 0.35],
-      };
-    });
+  function clearProject() {
+    generation++;
+    clearTimeout(autoSave);
+    changeSeq = 0;
+    pendingWorkspace = null;
+    inFlight = null;
+    projectId.value = '';
+    activeRevision.value = 0;
+    draftSeq.value = 0;
+    draftTemplate = null;
+    units.value = [];
     annotations.value = [];
-    selectedPage.value = slides[0]?.page ?? 1;
-    selectedUnitId.value = units.value[0]?.id ?? '';
+    selectedPage.value = 1;
+    selectedUnitId.value = '';
     timeMs.value = 0;
     isPlaying.value = false;
+    playbackRate.value = 1;
+    autoFollow.value = true;
+    subtitleMode.value = 'soft_track';
+    showSubtitles.value = true;
     undoStack.value = [];
-    saveState.value = 'saved';
+    saveState.value = 'idle';
+    lastBackendSyncError.value = null;
     conflictLocalDraft.value = null;
     impactNotice.value = null;
     pendingRedub.value = null;
     frozenPlanSha256.value = null;
+    contentVersion.value++;
+  }
+
+  function restoreProject(data: OpenProjectResult, seq: number) {
+    clearProject();
+    projectId.value = data.project.id;
+    activeRevision.value = data.project.active_rev;
+    draftSeq.value = seq;
+    draftTemplate = data.draft;
+    const reviewed = new Set(data.workspace?.reviewed_ids ?? []);
+    units.value = data.draft.units.map((u) => ({ ...editableUnit(u), reviewed: reviewed.has(u.id) }));
+    annotations.value = data.workspace?.annotations.map((a) => ({ ...a })) ?? [];
+    const lastUnit = data.workspace?.last_unit ?? data.project.last_unit;
+    selectUnit(units.value.find((u) => u.id === lastUnit)?.id ?? units.value[0]?.id ?? '');
+  }
+
+  function loadFromSlides(slides: DemoSlideMeta[]) {
+    clearProject();
+    const all: DemoUnitExtended[] = [];
+    for (const slide of slides) {
+      const raw = slide.sourceNotes.trim()
+        ? slide.sourceNotes
+        : slide.bodyText.trim() && slide.bodyText.trim() !== slide.title.trim()
+          ? `${slide.title}。${slide.bodyText}`
+          : slide.title;
+      for (const narration of splitNotes(raw)) {
+        const index = all.length;
+        all.push(editableUnit({
+          id: `u-${String(index + 1).padStart(2, '0')}`,
+          page: slide.page,
+          chapter: 1,
+          kind: 'lecture',
+          narration,
+          core_ids: [`c-p${slide.page}`],
+          reference: 'neutral',
+          speed: 1.0,
+          temperature: 0.7,
+          pause_after_ms: 450,
+          thinking_ms: 0,
+          seed: 100 + index,
+          locked: false,
+        }));
+      }
+    }
+    if (all.length) {
+      const last = all[all.length - 1]!;
+      last.kind = 'summary';
+      last.reference = 'closing';
+      units.value = all;
+      selectUnit(all[0]!.id);
+      const template = buildDraftCoursePayload(session.deckTitle, session.audience, session.deckSha256);
+      template.core_items = slides.map((sl) => ({
+        id: `c-p${sl.page}`, page: sl.page, text: sl.title || sl.bodyText || sl.sourceNotes,
+      }));
+      draftTemplate = template;
+      saveState.value = 'dirty';
+    }
   }
 
   function loadDefaultDemo() {
+    clearProject();
     units.value = createDemoUnits();
-    selectedPage.value = 1;
-    selectedUnitId.value = units.value[0]?.id ?? '';
-    timeMs.value = 0;
-    isPlaying.value = false;
-    undoStack.value = [];
-    saveState.value = 'saved';
-    conflictLocalDraft.value = null;
-    impactNotice.value = null;
-    pendingRedub.value = null;
-    frozenPlanSha256.value = null;
+    annotations.value = createDemoAnnotations();
+    selectUnit(units.value[0]?.id ?? '');
   }
 
   function loadStressFixture(count = 155) {
+    clearProject();
     units.value = createStressUnits(count);
-    selectedPage.value = 1;
-    selectedUnitId.value = units.value[0]?.id ?? '';
-    timeMs.value = 0;
-    isPlaying.value = false;
+    selectUnit(units.value[0]?.id ?? '');
   }
 
   function selectUnit(unitId: string) {
@@ -334,59 +526,80 @@ export const useEditorStore = defineStore('editor', () => {
     isPlaying.value = !isPlaying.value;
   }
 
+  function invalidateUnit(unit: DemoUnitExtended) {
+    unit.reviewed = false;
+    delete unit.audioDataUrl;
+    unit.duration_ms = Math.max(2400, Array.from(unit.tts_input || unit.narration).length * 190);
+    unit.peaks = [];
+    isPlaying.value = false;
+    const slide = session.slides.find((s) => s.page === unit.page);
+    if (slide) slide.sampleGenerated = false;
+    pendingRedub.value = null;
+    contentVersion.value++;
+    markDirty();
+  }
+
   function updateUnitNarration(unitId: string, narration: string) {
     const unit = units.value.find((u) => u.id === unitId);
-    if (!unit || unit.locked) return;
+    if (!unit || readOnly.value || unit.locked || unit.narration === narration) return;
     undoStack.value.push({
       unitId: unit.id,
       narration: unit.narration,
       tts_input: unit.tts_input,
     });
     unit.narration = narration;
+    // An explicit pronunciation is a complete alternate script, not a dictionary.
+    // Keeping it would cause the old text to be spoken after the script changed.
+    unit.tts_input = undefined;
+    invalidateUnit(unit);
     const idxOnPage = units.value.filter((u) => u.page === unit.page).findIndex((u) => u.id === unitId) + 1;
     impactNotice.value = `只需重配第 ${unit.page} 页第 ${idxOnPage} 段，之后更新字幕和成片`;
-    saveState.value = 'saved';
   }
 
   function updateUnitTtsInput(unitId: string, ttsInput: string) {
     const unit = units.value.find((u) => u.id === unitId);
-    if (!unit || unit.locked) return;
+    const next = ttsInput.trim() ? ttsInput : undefined;
+    if (!unit || readOnly.value || unit.locked || unit.tts_input === next) return;
     undoStack.value.push({
       unitId: unit.id,
       narration: unit.narration,
       tts_input: unit.tts_input,
     });
-    unit.tts_input = ttsInput.trim() ? ttsInput : undefined;
+    unit.tts_input = next;
+    invalidateUnit(unit);
     impactNotice.value = `已分离发音读法，仅影响第 ${unit.page} 页该句合成`;
-    saveState.value = 'saved';
   }
 
   function undoLastEdit(): boolean {
-    const snap = undoStack.value.pop();
-    if (!snap) return false;
+    const snap = undoStack.value.at(-1);
+    if (!snap || readOnly.value) return false;
     const unit = units.value.find((u) => u.id === snap.unitId);
-    if (!unit) return false;
+    if (!unit || unit.locked) return false;
+    undoStack.value.pop();
     unit.narration = snap.narration;
     unit.tts_input = snap.tts_input;
-    saveState.value = 'saved';
+    invalidateUnit(unit);
     return true;
   }
 
   function toggleUnitLock(unitId: string) {
     const unit = units.value.find((u) => u.id === unitId);
-    if (unit) {
+    if (unit && !readOnly.value) {
       unit.locked = !unit.locked;
+      markDirty();
     }
   }
 
   function markUnitReviewed(unitId: string, reviewed: boolean) {
     const unit = units.value.find((u) => u.id === unitId);
-    if (unit) {
+    if (unit && !readOnly.value && unit.reviewed !== reviewed) {
       unit.reviewed = reviewed;
+      markDirty();
     }
   }
 
   function markAllUnitsReviewed() {
+    if (!session.demoMode) return;
     for (const u of units.value) {
       u.reviewed = true;
     }
@@ -394,6 +607,7 @@ export const useEditorStore = defineStore('editor', () => {
   }
 
   function addAnnotation(page: number, unitId: string, kind: AnnotationKind) {
+    if (readOnly.value) return;
     const labels: Record<AnnotationKind, string> = {
       circle: '红圈强调',
       underline: '下划线标注',
@@ -402,6 +616,7 @@ export const useEditorStore = defineStore('editor', () => {
     };
     const countOnPage = annotations.value.filter((a) => a.page === page).length;
     const offset = (countOnPage % 4) * 0.06;
+    markDirty();
     annotations.value.push({
       id: `ann-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
       kind,
@@ -423,6 +638,7 @@ export const useEditorStore = defineStore('editor', () => {
     kind: AnnotationKind,
     rect: { x: number; y: number; w: number; h: number }
   ) {
+    if (readOnly.value) return;
     const labels: Record<AnnotationKind, string> = {
       circle: '红圈强调',
       underline: '下划线',
@@ -430,6 +646,7 @@ export const useEditorStore = defineStore('editor', () => {
       arrow: '箭头指向',
     };
     const countOnPage = annotations.value.filter((a) => a.page === page).length;
+    markDirty();
     annotations.value.push({
       id: `ann-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
       kind,
@@ -455,12 +672,14 @@ export const useEditorStore = defineStore('editor', () => {
   }
 
   function removeAnnotation(id: string) {
+    if (readOnly.value) return;
     annotations.value = annotations.value.filter((a) => a.id !== id);
+    markDirty();
   }
 
   function acceptAiSuggestion(unitId: string) {
     const unit = units.value.find((u) => u.id === unitId);
-    if (!unit || !unit.ai_suggestion || unit.locked) return;
+    if (!unit || !unit.ai_suggestion || unit.locked || readOnly.value) return;
     updateUnitNarration(unitId, unit.ai_suggestion.narration);
     unit.ai_suggestion = undefined;
   }
@@ -481,7 +700,9 @@ export const useEditorStore = defineStore('editor', () => {
 
   function resolveConflictKeepLocal() {
     conflictLocalDraft.value = null;
-    saveState.value = 'saved';
+    // Acknowledging a conflict does not advance our lock or overwrite the remote draft.
+    saveState.value = 'dirty';
+    lastBackendSyncError.value = '当前版本仍在窗口中，未覆盖磁盘上的新版。请复制保留后重新打开。';
   }
 
   function jumpToNextUnreviewed(): string | null {
@@ -493,7 +714,8 @@ export const useEditorStore = defineStore('editor', () => {
 
   function updateAnnotationCoords(id: string, patch: Partial<Pick<AnnotationBox, 'x' | 'y' | 'w' | 'h' | 'triggerWord'>>) {
     const box = annotations.value.find((a) => a.id === id);
-    if (!box) return;
+    if (!box || readOnly.value) return;
+    markDirty();
     if (patch.x !== undefined) box.x = Math.max(0, Math.min(1, patch.x));
     if (patch.y !== undefined) box.y = Math.max(0, Math.min(1, patch.y));
     if (patch.w !== undefined) box.w = Math.max(0.05, Math.min(1, patch.w));
@@ -503,7 +725,7 @@ export const useEditorStore = defineStore('editor', () => {
 
   function startSegmentRedub(unitId: string, tone: VoiceTone, speed: number, pauseAfterMs: number) {
     const unit = units.value.find((u) => u.id === unitId);
-    if (!unit) return;
+    if (!unit || unit.locked || readOnly.value) return;
     pendingRedub.value = {
       unitId,
       tone,
@@ -517,10 +739,11 @@ export const useEditorStore = defineStore('editor', () => {
   function acceptPendingRedub() {
     if (!pendingRedub.value) return;
     const unit = units.value.find((u) => u.id === pendingRedub.value?.unitId);
-    if (unit) {
+    if (unit && !unit.locked && !readOnly.value) {
       unit.reference = pendingRedub.value.tone;
       unit.speed = pendingRedub.value.speed;
       unit.pause_after_ms = pendingRedub.value.pauseAfterMs;
+      invalidateUnit(unit);
       impactNotice.value = `已沿用新版试听参数（第 ${unit.page} 页）`;
     }
     pendingRedub.value = null;
@@ -546,6 +769,10 @@ export const useEditorStore = defineStore('editor', () => {
     subtitleMode,
     showSubtitles,
     saveState,
+    saveMessage,
+    readOnly,
+    hasUnsavedChanges,
+    contentVersion,
     conflictLocalDraft,
     impactNotice,
     undoStack,
@@ -558,6 +785,10 @@ export const useEditorStore = defineStore('editor', () => {
     unreviewedCount,
     buildDraftCoursePayload,
     syncDraftToBackend,
+    saveCurrentDraft,
+    markDirty,
+    clearProject,
+    restoreProject,
     freezeReviewedCourseInBackend,
     importMarkdownInBackend,
     loadFromSlides,

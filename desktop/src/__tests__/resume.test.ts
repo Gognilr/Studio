@@ -1,0 +1,286 @@
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
+import { createPinia, disposePinia, setActivePinia, type Pinia } from 'pinia';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import App from '../App.vue';
+import { createProject, saveDraft, type OpenProjectResult } from '../ipc/client';
+import { useEditorStore } from '../stores/editor';
+import { useImportSessionStore } from '../stores/session';
+import { useProductionStore } from '../stores/production';
+import { useStudioStore } from '../stores/studio';
+
+const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+
+const sha = 'e'.repeat(64);
+const fixture = (): OpenProjectResult => ({
+  project: {
+    id: 'course-A', title: '已存课程', root_ref: 'projects/course-A', source_sha: sha,
+    active_rev: 4, last_good_rev: 2, last_step: 'review', last_unit: 'a1',
+    updated_at: '2026-12-15T04:00:00Z', archived_at: null,
+  },
+  draft: {
+    schema_version: 1, title: '已存课程', audience: '内训', source_sha256: sha, page_count: 1,
+    chapters: [{ id: 2, title: '原始章节' }],
+    core_items: [{ id: 'core', text: '原始要点', page: 1, quote: '引用原文' }],
+    critical_phrases: ['关键句'], protected_terms: ['保留词'],
+    units: [{
+      id: 'a1', page: 1, chapter: 2, kind: 'lecture', narration: '磁盘上的修订讲稿',
+      tts_input: '磁盘上的读法', core_ids: ['core'], reference: 'emphasis', speed: 1,
+      temperature: 0.8, pause_after_ms: 350, thinking_ms: 0, seed: 42, locked: false,
+      visual: { marks: [], board: { title: '原板书', flow: false, items: [{ text: '要点' }] } },
+    }],
+  },
+  read_only: false,
+  workspace: {
+    source_slug: 'deck-a', last_unit: 'a1', last_step: 'script', teaching_style: 'interactive',
+    reviewed_ids: ['a1'], annotations: [],
+  },
+  deck: {
+    snapshot: { original_name: '课件.pptx', snapshot_path: 'synthetic/decks/deck-a/source.pptx', sha256: sha, bytes: 123 },
+    page_count: 1,
+    slides: [{
+      page: 1, title: '原封面', source_notes: '原备注，不是讲稿', body_text: '幻灯片文字',
+      has_chart: false, has_staticized_animation: false, missing_image: false,
+    }],
+  },
+});
+
+const ok = <T>(data: T, revision: number | null = null, draft_seq: number | null = null) =>
+  ({ ok: true, data, revision, draft_seq });
+const fail = (code: string) => ({ ok: false, error: { code, message: '模拟写入失败' } });
+function saveShortcut() {
+  const event = new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true });
+  window.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(true);
+}
+function requests(command: string) {
+  return invokeMock.mock.calls.filter(([name]) => name === command).map(([, args]) => args.req);
+}
+
+describe('Project entry points and receipt-driven persistence', () => {
+  let pinia: Pinia;
+  let wrapper: VueWrapper;
+  let opened: OpenProjectResult;
+
+  beforeEach(async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    pinia = createPinia();
+    setActivePinia(pinia);
+    opened = fixture();
+    invokeMock.mockReset().mockImplementation((cmd, args) => {
+      if (cmd === 'runtime_probe') return ok({ os: 'win', arch: 'test', read_only_store: false });
+      if (cmd === 'project_list') return ok([opened.project]);
+      if (cmd === 'project_open') return ok(opened, opened.project.active_rev, 9);
+      const { req } = args;
+      if (cmd === 'draft_save') return ok(req.draft_seq + 1, req.base_revision, req.draft_seq + 1);
+      if (cmd === 'project_save_workspace') return ok(req.draft_seq, req.base_revision, req.draft_seq);
+      if (cmd === 'deck_import_bytes') return ok(opened.deck);
+      if (cmd === 'project_create') return ok({
+        ...opened.project, id: 'new-project', title: req.body.title, active_rev: 1,
+        source_sha: req.body.source_sha256, last_step: 'intake',
+      }, 1, 1);
+      throw new Error('Unexpected IPC ' + cmd);
+    });
+    wrapper = mount(App, { attachTo: document.body, global: { plugins: [pinia] } });
+    await flushPromises();
+  });
+
+  afterEach(() => {
+    wrapper.unmount();
+    disposePinia(pinia);
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    vi.restoreAllMocks();
+  });
+
+  async function openRecent() {
+    await wrapper.get('.resume-row button').trigger('click');
+    await flushPromises();
+  }
+
+  it('opens the real draft, not the launcher title or a demo, and queues mutations during Ctrl+S', async () => {
+    await openRecent();
+    const session = useImportSessionStore();
+    const editor = useEditorStore();
+    expect(requests('project_open')[0]).toMatchObject({ v: 1, project_id: 'course-A' });
+    expect(session.demoMode).toBe(false);
+    expect(session.slides[0]?.sourceNotes).toBe('原备注，不是讲稿');
+    expect(session.slides[0]?.missingImage).toBe(true);
+    expect(editor.selectedUnit?.narration).toBe('磁盘上的修订讲稿');
+    expect(editor.selectedUnit?.reviewed).toBe(true);
+    expect(wrapper.get('.save-badge').text()).toBe('已载入');
+    expect(wrapper.findAll('.step-btn').map((b) => b.attributes('disabled') !== undefined))
+      .toEqual([false, false, true, true, true]);
+    expect(requests('draft_save')).toHaveLength(0);
+    editor.setUnitAudio('a1', 'data:audio/wav;base64,AA==', 400);
+    session.slides[0]!.sampleGenerated = true;
+    editor.frozenPlanSha256 = 'stale-plan';
+    await wrapper.get('textarea.cue-textarea').setValue('首次修订');
+    expect(editor.selectedUnit?.audioDataUrl).toBeUndefined();
+    expect(editor.selectedUnit?.tts_input).toBeUndefined();
+    expect(editor.selectedUnit?.reviewed).toBe(false);
+    expect(session.slides[0]?.sampleGenerated).toBe(false);
+    expect(editor.frozenPlanSha256).toBeNull();
+    expect(wrapper.get('.save-badge').text()).toContain('未保存');
+
+    let finish!: (ack: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    saveShortcut();
+    saveShortcut();
+    expect(requests('draft_save')).toHaveLength(1);
+    expect(editor.saveState).toBe('saving');
+    await wrapper.get('textarea.cue-textarea').setValue('在保存期间再次修订');
+    finish(ok(10, 4, 10));
+    await flushPromises();
+    expect(requests('draft_save')).toMatchObject([
+      { project_id: 'course-A', base_revision: 4, draft_seq: 9,
+        body: { draft: { units: [{ narration: '首次修订' }] } } },
+      { project_id: 'course-A', base_revision: 4, draft_seq: 10,
+        body: { draft: { units: [{ narration: '在保存期间再次修订' }] } } },
+    ]);
+    const last = requests('draft_save')[1].body.draft;
+    expect(last.chapters).toEqual(opened.draft.chapters);
+    expect(last.core_items).toEqual(opened.draft.core_items);
+    expect(last.protected_terms).toEqual(opened.draft.protected_terms);
+    expect(last.units[0].visual).toEqual(opened.draft.units[0]!.visual);
+    expect(last.units[0]).not.toHaveProperty('audioDataUrl');
+    expect(requests('project_save_workspace')[1].body.reviewed_ids).toEqual([]);
+    expect(editor.activeRevision).toBe(4);
+    expect(editor.draftSeq).toBe(11);
+    expect(wrapper.get('.save-badge').text()).toBe('已保存');
+  });
+
+  it('does not lose local text or claim success after autosave conflict, even when closing', async () => {
+    await openRecent();
+    const editor = useEditorStore();
+    invokeMock.mockResolvedValueOnce(fail('REVISION_CONFLICT'));
+    await wrapper.get('textarea.cue-textarea').setValue('只在本窗口');
+    await vi.waitFor(() => expect(editor.saveState).toBe('conflict'), { timeout: 2500 });
+    expect(editor.draftSeq).toBe(9);
+    expect(editor.conflictLocalDraft?.text).toBe('只在本窗口');
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    await wrapper.get('.brand-home-btn').trigger('click');
+    await flushPromises();
+    expect(confirm).toHaveBeenCalledOnce();
+    await wrapper.get('.conflict-box button').trigger('click');
+    expect(editor.saveState).toBe('dirty');
+    expect(editor.units[0]?.narration).toBe('只在本窗口');
+    expect(requests('draft_save')).toHaveLength(1);
+    expect(requests('project_save_workspace')).toHaveLength(0);
+  });
+
+  it('retries only missing editor metadata at the acknowledged seq and rejects incorrect receipts', async () => {
+    await openRecent();
+    const editor = useEditorStore();
+    const session = useImportSessionStore();
+    editor.setUnitAudio('a1', 'data:audio/wav;base64,AA==', 1111);
+    session.slides[0]!.sampleGenerated = true;
+    await wrapper.get('.tts-input').setValue('更新读音');
+    expect(editor.selectedUnit?.reviewed).toBe(false);
+    expect(editor.selectedUnit?.audioDataUrl).toBeUndefined();
+    expect(session.slides[0]!.sampleGenerated).toBe(false);
+    invokeMock.mockResolvedValueOnce(ok(10, 4, 10)).mockResolvedValueOnce(fail('WORKSPACE_SAVE_FAILED'));
+    saveShortcut();
+    await flushPromises();
+    expect(editor.saveState).toBe('error');
+    expect(editor.draftSeq).toBe(10);
+    expect(wrapper.text()).toContain('编排状态未保存');
+    saveShortcut();
+    await flushPromises();
+    expect(editor.saveState).toBe('saved');
+    expect(requests('draft_save')).toHaveLength(1);
+    expect(requests('project_save_workspace').map((r) => r.draft_seq)).toEqual([10, 10]);
+    await wrapper.get('.tts-input').setValue('再次修改');
+    invokeMock.mockResolvedValueOnce(ok(11, 11, 11));
+    saveShortcut();
+    await flushPromises();
+    expect(editor.saveState).toBe('error');
+    expect(editor.activeRevision).toBe(4);
+    expect(editor.draftSeq).toBe(10);
+  });
+
+  it('switches via the project library with no stale production/review state and no writes in read-only mode', async () => {
+    await openRecent();
+    const prod = useProductionStore();
+    const session = useImportSessionStore();
+    const studio = useStudioStore();
+    const editor = useEditorStore();
+    prod.state = 'completed';
+    prod.lastExportTargetDir = 'other-project';
+    prod.activeJobId = 'job-old';
+    prod.exportCompleted = true;
+    prod.doneCount = 8;
+    prod.resetReviewAndExport();
+    prod.exportCompleted = true;
+    prod.lastExportTargetDir = 'other-project';
+    session.authorizedProvider = 'deepseek';
+    session.lastScopeSha = 'external-scope';
+    await wrapper.get('.brand-home-btn').trigger('click');
+    await flushPromises();
+    await wrapper.get('.footer-left button').trigger('click');
+    opened = { ...fixture(), read_only: true, workspace: null, deck: null };
+    opened.draft.units[0]!.narration = '只读项目草稿';
+    await wrapper.get('.library-view .row button').trigger('click');
+    await flushPromises();
+    expect(editor.selectedUnit?.narration).toBe('只读项目草稿');
+    expect(session.sourceMissing).toBe(true);
+    expect(session.slides[0]?.sourceNotes).toBe('');
+    expect(wrapper.text()).toContain('原课件快照缺失');
+    expect(wrapper.text()).toContain('只读');
+    expect(wrapper.get('.cue-textarea').attributes('disabled')).toBeDefined();
+    expect(prod.state).toBe('idle');
+    expect(prod.activeJobId).toBeNull();
+    expect(prod.doneCount).toBe(0);
+    expect(prod.lastExportTargetDir).toBeNull();
+    expect(prod.exportCompleted).toBe(false);
+    expect(prod.scenes).toEqual([]);
+    expect(prod.issues).toEqual([]);
+    expect(studio.activeStep).toBe('script');
+    expect(session.authorizedProvider).toBeNull();
+    expect(session.lastScopeSha).toBeNull();
+    expect(editor.unreviewedCount).toBe(1);
+    editor.updateUnitNarration('a1', '不得生效');
+    saveShortcut();
+    expect(requests('draft_save')).toHaveLength(0);
+    expect(editor.selectedUnit?.narration).toBe('只读项目草稿');
+  });
+
+  it('imports a hash-matched duplicate as a real independent project and preserves a long Unicode script exactly', async () => {
+    const notes = '这是原文。'.repeat(120) + '🧪\n第二段，完整保留。'.repeat(65);
+    opened.deck!.slides[0]!.source_notes = notes;
+    const input = wrapper.get('input[type=file]');
+    Object.defineProperty(input.element, 'files', { value: [new File(['mock-pptx'], '不同名字.pptx')] });
+    await input.trigger('change');
+    await vi.waitFor(() => expect(wrapper.find('.duplicate-box').exists()).toBe(true));
+    expect(requests('project_create')).toHaveLength(0);
+    await wrapper.get('.duplicate-box .btn-primary').trigger('click');
+    await flushPromises();
+    const session = useImportSessionStore();
+    const editor = useEditorStore();
+    expect(session.demoMode).toBe(false);
+    expect(session.deckTitle).toBe('课件-副本');
+    expect(editor.units.length).toBeGreaterThan(1);
+    expect(editor.units.map((u) => u.narration).join('')).toBe(notes);
+    expect(editor.unreviewedCount).toBe(editor.units.length);
+    expect(editor.units.every((u) => u.page === 1 && u.core_ids[0] === 'c-p1')).toBe(true);
+    expect(editor.projectId).toBe('new-project');
+    expect(editor.activeRevision).toBe(1);
+    expect(editor.draftSeq).toBe(1);
+    expect(requests('project_create')).toHaveLength(1);
+    expect(requests('project_save_workspace')[0].body.source_slug).toBe(requests('deck_import_bytes')[0].body.project_slug);
+    expect(requests('draft_save')).toHaveLength(0);
+    expect(editor.saveState).toBe('saved');
+  });
+
+  it('does not open a different project or manufacture browser save receipts', async () => {
+    const other = fixture();
+    other.project.id = 'wrong-id';
+    invokeMock.mockResolvedValueOnce(ok(other, 4, 9));
+    await openRecent();
+    expect(wrapper.text()).toContain('未载入');
+    expect(useEditorStore().units).toHaveLength(0);
+    expect(wrapper.find('.lesson-desk').exists()).toBe(false);
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    expect((await createProject({ title: '示例', source_sha256: sha, draft: opened.draft })).ok).toBe(false);
+    expect((await saveDraft('wrong-id', 1, 1, opened.draft)).ok).toBe(false);
+  });
+});

@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import type { DemoSlideMeta } from '../../fixtures/demoCourse';
 import type { VoiceTone } from '../../ipc/types';
 import { useEditorStore } from '../../stores/editor';
+import { useImportSessionStore } from '../../stores/session';
 
 const props = defineProps<{
   slide: DemoSlideMeta | null;
@@ -15,6 +16,7 @@ const emit = defineEmits<{
 }>();
 
 const editor = useEditorStore();
+const session = useImportSessionStore();
 const listScrollRef = ref<HTMLElement | null>(null);
 const scrollTop = ref(0);
 const isComposing = ref(false);
@@ -68,6 +70,10 @@ function scrollBackToSelected() {
   }
 }
 
+onMounted(() => {
+  if (activeUnitIndex.value >= visibleRange.value.end) scrollBackToSelected();
+});
+
 function onNarrationInput(unitId: string, event: Event) {
   if (isComposing.value) return;
   const val = (event.target as HTMLTextAreaElement).value;
@@ -109,30 +115,24 @@ function triggerSegmentRedub() {
         >
           {{ showSourceNotes ? '收起原页备注' : '展开原页备注（只读）' }}
         </button>
-        <span class="save-badge" :class="editor.saveState">
-          {{
-            editor.saveState === 'saved'
-              ? '已保存'
-              : editor.saveState === 'conflict'
-                ? '版本冲突（已保留本地草稿）'
-                : '编辑中'
-          }}
+        <span class="save-badge" :class="editor.saveState" role="status" :title="editor.lastBackendSyncError ?? ''">
+          {{ editor.saveMessage }}
         </span>
       </div>
       <template v-if="showSourceNotes">
         <p v-if="slide?.sourceNotes" class="source-note-text">{{ slide.sourceNotes }}</p>
         <p v-else class="source-note-empty">
-          第 {{ editor.selectedPage }} 页没有备注，已保留页内文字。
+          第 {{ editor.selectedPage }} 页无可用的原始备注。
         </p>
       </template>
     </div>
 
     <!-- Conflict banner preserving local draft -->
     <div v-if="editor.conflictLocalDraft" class="conflict-box" role="alert">
-      <strong>讲稿已有新版，本次建议尚未应用</strong>
-      <p class="muted">本地修改已保留，不会静默覆盖。</p>
+      <strong>讲稿已有新版，本次修改未保存</strong>
+      <p class="muted">修改仅保留在当前窗口，离开前请复制讲稿。</p>
       <button type="button" class="btn-secondary" @click="editor.resolveConflictKeepLocal()">
-        保留当前本地草稿
+        继续查看当前稿
       </button>
     </div>
 
@@ -148,7 +148,7 @@ function triggerSegmentRedub() {
       </span>
       <div class="toolbar-actions">
         <button
-          v-if="editor.unreviewedCount > 0"
+          v-if="editor.unreviewedCount > 0 && session.demoMode"
           type="button"
           class="btn-secondary"
           @click="editor.markAllUnitsReviewed()"
@@ -166,7 +166,7 @@ function triggerSegmentRedub() {
         <button
           type="button"
           class="btn-ghost"
-          :disabled="editor.undoStack.length === 0"
+          :disabled="editor.readOnly || editor.undoStack.length === 0"
           @click="editor.undoLastEdit()"
         >
           撤销
@@ -198,6 +198,7 @@ function triggerSegmentRedub() {
             <button
               type="button"
               class="mini-btn"
+              :disabled="editor.readOnly"
               :aria-pressed="unit.locked"
               @click.stop="editor.toggleUnitLock(unit.id)"
             >
@@ -207,6 +208,7 @@ function triggerSegmentRedub() {
               type="button"
               class="mini-btn"
               :class="{ ok: unit.reviewed }"
+              :disabled="editor.readOnly"
               :aria-pressed="unit.reviewed"
               @click.stop="editor.markUnitReviewed(unit.id, !unit.reviewed)"
             >
@@ -219,7 +221,7 @@ function triggerSegmentRedub() {
           :value="unit.narration"
           rows="5"
           class="cue-textarea"
-          :disabled="unit.locked"
+          :disabled="editor.readOnly || unit.locked"
           :aria-label="`第 ${unit.page} 页 ${unit.id} 讲稿正文`"
           @compositionstart="isComposing = true"
           @compositionend="onCompositionEnd(unit.id, $event)"
@@ -234,7 +236,7 @@ function triggerSegmentRedub() {
             type="text"
             class="tts-input"
             :value="unit.tts_input ?? ''"
-            :disabled="unit.locked"
+            :disabled="editor.readOnly || unit.locked"
             placeholder="留空则按正文朗读（例如：AI 写作 => A-I 写作）"
             @compositionstart="isComposing = true"
             @compositionend="isComposing = false; onTtsInput(unit.id, $event)"
@@ -293,6 +295,7 @@ function triggerSegmentRedub() {
           v-if="canSynthesizeVoice"
           type="button"
           class="btn-secondary"
+          :disabled="editor.readOnly || editor.selectedUnit.locked"
           @click="triggerSegmentRedub"
         >
           局部重做本段（模拟）

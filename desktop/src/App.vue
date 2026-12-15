@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { CourseStage, ProjectSummary } from './ipc/types';
 import { useStudioStore } from './stores/studio';
 import { useImportSessionStore } from './stores/session';
@@ -71,53 +71,111 @@ function stepToIndex(step: CourseStage): number {
   return map[step] ?? 1;
 }
 
-function goHome() {
+const leaving = ref(false);
+const opening = computed(() => session.parsing || studio.opening || leaving.value);
+
+function resetProgress() {
+  maxUnlockedIndex.value = 1;
+  studio.activeStep = 'intake';
+  studio.jobStreams = {};
+  prod.resetForProject(session.demoMode);
+  activeModal.value = null;
+  modalTriggerEl.value = null;
+}
+
+async function canLeaveProject() {
+  if (opening.value) return false;
   if (prod.isActiveJob) {
     prod.showCloseGuard = true;
-    return;
+    return false;
   }
+  if (!editor.hasUnsavedChanges) return true;
+  leaving.value = true;
+  try {
+    if (await editor.saveCurrentDraft() && !editor.hasUnsavedChanges) return true;
+    return window.confirm('当前课程仍有未保存的修改。放弃这些修改并离开吗？取消可返回继续编辑或复制讲稿。');
+  } finally {
+    leaving.value = false;
+  }
+}
+
+async function goHome() {
+  if (!await canLeaveProject()) return;
   activeSurface.value = 'start';
+  editor.clearProject();
+  session.resetProject();
+  resetProgress();
+  studio.openError = '';
+  await studio.refreshProjects();
 }
 
 function enterStep(step: CourseStage) {
   const idx = stepToIndex(step);
-  if (idx > maxUnlockedIndex.value) {
-    maxUnlockedIndex.value = idx;
-  }
+  if (prod.isActiveJob && step !== 'produce') return;
+  if (idx > 2 && (editor.readOnly || session.sourceMissing || editor.unreviewedCount > 0)) return;
+  if (idx > maxUnlockedIndex.value) maxUnlockedIndex.value = idx;
   studio.activeStep = step;
   activeSurface.value = 'workspace';
 }
 
 function handleOpenIntake() {
-  if (session.demoMode) {
-    editor.loadDefaultDemo();
-  } else {
-    editor.loadFromSlides(session.slides);
-  }
-  prod.resetReviewAndExport();
-  maxUnlockedIndex.value = Math.max(maxUnlockedIndex.value, 1);
+  if (studio.opening || !session.deckLoaded) return;
+  resetProgress();
+  studio.openError = '';
+  if (session.demoMode) editor.loadDefaultDemo();
+  else editor.loadFromSlides(session.slides);
   enterStep('intake');
+  if (!session.demoMode && !editor.readOnly) void editor.saveCurrentDraft();
 }
 
-function handleResumeProject(project: ProjectSummary) {
-  session.loadDemoDeck();
-  session.deckTitle = project.title;
-  editor.loadDefaultDemo();
-  const targetStep = (['intake', 'script', 'sample', 'produce', 'review'].includes(project.last_step)
-    ? project.last_step
-    : 'script') as CourseStage;
-  maxUnlockedIndex.value = Math.max(maxUnlockedIndex.value, stepToIndex(targetStep));
-  enterStep(targetStep);
+async function handleResumeProject(project: ProjectSummary) {
+  if (opening.value) return;
+  const loaded = await studio.loadProject(project.id);
+  if (!loaded) return;
+  session.restoreProject(loaded.data);
+  resetProgress();
+  editor.restoreProject(loaded.data, loaded.seq);
+  // Job, sample and delivery receipts are not part of an editable draft.
+  // Never unlock those stages just because an old list row says "review".
+  enterStep(loaded.data.workspace?.last_step === 'intake' && !session.sourceMissing ? 'intake' : 'script');
 }
 
-function handleEnterVoiceOnly() {
-  session.enterVoiceOnlyMode();
+async function handleEnterVoiceOnly() {
+  if (!await canLeaveProject()) return;
   activeSurface.value = 'audio_only';
+  editor.clearProject();
+  session.enterVoiceOnlyMode();
+  resetProgress();
 }
 
 function handleOpenLibrary() {
+  if (opening.value) return;
+  studio.openError = '';
+  session.dismissDuplicate();
   activeSurface.value = 'library';
 }
+
+watch(() => [session.audience, session.teachingStyle], () => {
+  if (activeSurface.value === 'workspace' && !session.demoMode) editor.markDirty();
+}, { flush: 'sync' });
+
+watch(() => editor.contentVersion, () => {
+  if (activeSurface.value !== 'workspace') return;
+  prod.resetForProject(session.demoMode);
+  studio.jobStreams = {};
+  maxUnlockedIndex.value = Math.min(maxUnlockedIndex.value, 2);
+  if (stepToIndex(studio.activeStep) > 2) enterStep('script');
+}, { flush: 'sync' });
+
+const workspaceWarning = computed(() => {
+  if (activeSurface.value !== 'workspace') return '';
+  if (editor.lastBackendSyncError) return editor.lastBackendSyncError;
+  const warnings = [];
+  if (editor.readOnly) warnings.push('只读：项目库版本较高或当前版本已冻结');
+  if (session.sourceMissing) warnings.push('原课件快照缺失或校验失败，仅显示已恢复的讲稿');
+  if (session.workspaceMissing) warnings.push('编排记录缺失，全部语段待重新核对');
+  return warnings.join('；');
+});
 
 function handleJumpToScriptUnit(unitId: string) {
   editor.selectUnit(unitId);
@@ -188,7 +246,7 @@ const footerConfig = computed(() => {
         statusTone: remaining > 0 ? ('warn' as const) : ('ok' as const),
         backLabel: '上一步：导入设置',
         primaryLabel: remaining > 0 ? '查看下一处' : '核对并生成样片',
-        primaryDisabled: false,
+        primaryDisabled: editor.readOnly || (!remaining && session.sourceMissing),
         secondaryHint: !session.canSynthesizeVoice ? '生成样片前需先授权讲师' : null,
       };
     }
@@ -253,6 +311,7 @@ function handleFooterBack() {
 }
 
 function handleFooterPrimary() {
+  if (opening.value) return;
   if (activeSurface.value === 'start' || activeSurface.value === 'library') {
     session.loadDemoDeck();
     handleOpenIntake();
@@ -300,7 +359,15 @@ function handleFooterPrimary() {
   }
 }
 
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (!editor.hasUnsavedChanges) return;
+  event.preventDefault();
+  event.returnValue = true;
+}
+
+onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload));
 onMounted(async () => {
+  window.addEventListener('beforeunload', beforeUnload);
   await Promise.all([studio.refreshDiagnostics(), studio.refreshProjects()]);
 });
 </script>
@@ -328,6 +395,8 @@ onMounted(async () => {
         :projects="studio.projects"
         :read-only-store="Boolean(studio.probe?.read_only_store)"
         :last-error="studio.lastError"
+        :opening="opening"
+        :open-error="studio.openError"
         @open-intake="handleOpenIntake"
         @resume-project="handleResumeProject"
         @enter-voice-only="handleEnterVoiceOnly"
@@ -339,6 +408,8 @@ onMounted(async () => {
       <LibraryView
         v-else-if="activeSurface === 'library'"
         :projects="studio.projects"
+        :opening="opening"
+        :open-error="studio.openError"
         @resume="handleResumeProject"
       />
 
@@ -366,11 +437,11 @@ onMounted(async () => {
 
     <StatusFooter
       :class="{ 'footer-at-start': activeSurface === 'start' }"
-      :status-text="footerConfig.statusText"
-      :status-tone="footerConfig.statusTone"
+      :status-text="workspaceWarning || (opening ? '正在读取或保存项目…' : footerConfig.statusText)"
+      :status-tone="workspaceWarning ? 'warn' : footerConfig.statusTone"
       :back-label="footerConfig.backLabel"
       :primary-label="footerConfig.primaryLabel"
-      :primary-disabled="footerConfig.primaryDisabled"
+      :primary-disabled="opening || footerConfig.primaryDisabled"
       :secondary-hint="footerConfig.secondaryHint"
       @back="handleFooterBack"
       @primary="handleFooterPrimary"

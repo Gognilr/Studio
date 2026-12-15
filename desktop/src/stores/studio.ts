@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import { isTauriRuntime, listProjects, probeRuntime } from '../ipc/client';
+import { isTauriRuntime, listProjects, openProject, probeRuntime } from '../ipc/client';
 import type {
   CourseStage,
   IpcErrorBody,
@@ -31,25 +31,65 @@ export const useStudioStore = defineStore('studio', () => {
   const lastError = ref<IpcErrorBody | null>(null);
   const jobStreams = ref<Record<string, JobStreamState>>({});
 
+  const opening = ref(false);
+  const openError = ref('');
+  let listGeneration = 0;
+
+  function rememberProject(project: ProjectSummary) {
+    listGeneration++;
+    projects.value = [project, ...projects.value.filter((p) => p.id !== project.id)];
+  }
+
+  async function loadProject(id: string) {
+    if (opening.value) return null;
+    opening.value = true;
+    openError.value = '';
+    try {
+      const res = await openProject(id);
+      if (!res.ok) {
+        openError.value = res.error.message;
+        return null;
+      }
+      const { project, draft } = res.data;
+      if (project.id !== id || project.archived_at || !res.revision || project.active_rev !== res.revision ||
+          !res.draft_seq || !Number.isSafeInteger(res.draft_seq) || res.draft_seq < 1 ||
+          project.source_sha !== draft.source_sha256 || draft.schema_version !== 1 || !draft.units.length) {
+        openError.value = '项目、版本、来源或讲稿校验失败，未载入。';
+        return null;
+      }
+      rememberProject(project);
+      return { data: res.data, seq: res.draft_seq };
+    } catch (err) {
+      openError.value = `无法读取项目：${String(err)}`;
+      return null;
+    } finally {
+      opening.value = false;
+    }
+  }
+
   async function refreshDiagnostics(options?: {
     simulate_missing_office?: boolean;
     simulate_missing_runtime?: boolean;
   }) {
     lastError.value = null;
-    const res = await probeRuntime(options);
-    if (res.ok) {
-      probe.value = res.data;
-    } else {
-      lastError.value = res.error;
+    try {
+      const res = await probeRuntime(options);
+      if (res.ok) probe.value = res.data;
+      else lastError.value = res.error;
+    } catch (err) {
+      openError.value = `无法连接桌面服务：${String(err)}`;
     }
   }
 
   async function refreshProjects() {
-    const res = await listProjects();
-    if (res.ok) {
-      projects.value = res.data;
-    } else {
-      lastError.value = res.error;
+    const ticket = ++listGeneration;
+    try {
+      const res = await listProjects();
+      if (ticket !== listGeneration) return;
+      if (res.ok) projects.value = res.data;
+      else lastError.value = res.error;
+    } catch (err) {
+      if (ticket === listGeneration) openError.value = `读取项目库失败：${String(err)}`;
     }
   }
 
@@ -88,6 +128,10 @@ export const useStudioStore = defineStore('studio', () => {
     runtimeMode,
     probe,
     projects,
+    rememberProject,
+    loadProject,
+    opening,
+    openError,
     lastError,
     jobStreams,
     refreshDiagnostics,

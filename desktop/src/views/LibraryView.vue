@@ -5,6 +5,8 @@ import type { ProjectSummary } from '../ipc/types';
 
 const props = defineProps<{
   projects: ProjectSummary[];
+  opening?: boolean;
+  openError?: string;
 }>();
 
 const emit = defineEmits<{
@@ -23,7 +25,7 @@ const filtered = computed(() => {
   return props.projects.filter((p) => {
     if (!showArchived.value && p.archived_at) return false;
     if (!q) return true;
-    return p.title.toLowerCase().includes(q) || p.last_step.toLowerCase().includes(q);
+    return p.title.toLowerCase().includes(q);
   });
 });
 
@@ -48,7 +50,7 @@ async function handleInspectLegacy() {
     <div class="lib-head">
       <h1 id="lib-heading" class="step-title">项目库与旧课迁移</h1>
       <div class="lib-controls">
-        <input v-model="query" type="search" class="search" placeholder="搜索课程标题或状态…" />
+        <input v-model="query" type="search" class="search" placeholder="搜索课程标题…" />
         <label class="chk">
           <input v-model="showArchived" type="checkbox" />
           <span>显示已归档</span>
@@ -86,6 +88,7 @@ async function handleInspectLegacy() {
       </div>
     </div>
 
+    <div v-if="openError" class="legacy-result" role="alert">项目未打开：{{ openError }}</div>
     <div v-if="filtered.length === 0" class="empty">暂无匹配项目。旧版课程请通过上方只读检查导入副本并重绑本机资源。</div>
 
     <ul v-else class="list">
@@ -93,10 +96,10 @@ async function handleInspectLegacy() {
         <div class="info">
           <strong>{{ proj.title }}</strong>
           <span class="meta tabular-nums">
-            Rev {{ proj.active_rev }} · {{ proj.last_step }} · 更新于 {{ proj.updated_at.slice(0, 16) }}
+            Rev {{ proj.active_rev }} · 更新于 {{ proj.updated_at.slice(0, 16) }}
           </span>
         </div>
-        <button type="button" class="btn-secondary" @click="emit('resume', proj)">打开</button>
+        <button type="button" class="btn-secondary" :disabled="opening" @click="emit('resume', proj)">打开</button>
       </li>
     </ul>
   </section>

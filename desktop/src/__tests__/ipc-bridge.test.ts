@@ -13,6 +13,8 @@ import {
   importSpeaker,
   inspectLegacyProject,
   listProjects,
+  openProject,
+  saveProjectWorkspace,
   probeRuntime,
   revokeSpeaker,
   runMachineQc,
@@ -66,7 +68,7 @@ const sampleCourse = {
   ],
 };
 
-describe('End-to-end Tauri IPC bridge (all 20 commands) & views', () => {
+describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     invokeMock.mockReset();
@@ -77,12 +79,17 @@ describe('End-to-end Tauri IPC bridge (all 20 commands) & views', () => {
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   });
 
-  it('invokes all 20 Rust Tauri commands with v=1 envelopes when inside Tauri runtime', async () => {
+  it('invokes all 22 Rust Tauri commands with v=1 envelopes when inside Tauri runtime', async () => {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     invokeMock.mockResolvedValue({ ok: true, revision: 1, draft_seq: 1, data: {} });
 
     await probeRuntime({ simulate_missing_office: false, simulate_missing_runtime: false });
     await listProjects();
+    await openProject('proj-1');
+    await saveProjectWorkspace('proj-1', 1, 1, {
+      source_slug: null, last_step: 'script', last_unit: 'u-01',
+      teaching_style: 'practical', annotations: [], reviewed_ids: [],
+    });
     await createProject({ title: '测试课', source_sha256: 'abc', draft: sampleCourse });
     await saveDraft('proj-1', 1, 2, sampleCourse);
     await startJob('proj-1', 'full_render');
@@ -164,6 +171,8 @@ describe('End-to-end Tauri IPC bridge (all 20 commands) & views', () => {
     expect(calledCommands).toEqual([
       'runtime_probe',
       'project_list',
+      'project_open',
+      'project_save_workspace',
       'project_create',
       'draft_save',
       'job_start',
@@ -236,6 +245,19 @@ describe('End-to-end Tauri IPC bridge (all 20 commands) & views', () => {
     const production = useProductionStore();
     const session = useImportSessionStore();
 
+    // Saving requires a real restored project lock, never the editor's demo fixture.
+    const data = {
+      project: {
+        id: 'proj-1', title: '测试课', root_ref: 'projects/proj-1', source_sha: 'sha-1',
+        active_rev: 3, last_good_rev: null, last_step: 'script', last_unit: 'u-01',
+        updated_at: '2026-12-14T10:00:00Z', archived_at: null,
+      },
+      draft: { ...sampleCourse, title: '测试课', source_sha256: 'sha-1' },
+      read_only: false, workspace: null, deck: null,
+    };
+    session.restoreProject(data);
+    editor.restoreProject(data, 9);
+
     // Simulate REVISION_CONFLICT from draft_save
     invokeMock.mockResolvedValueOnce({
       ok: false,
@@ -253,6 +275,10 @@ describe('End-to-end Tauri IPC bridge (all 20 commands) & views', () => {
     const saved = await editor.syncDraftToBackend('测试课', '巡检员', 'sha-1');
     expect(saved).toBe(false);
     expect(editor.saveState).toBe('conflict');
+    expect(invokeMock).toHaveBeenCalledWith('draft_save', {
+      req: expect.objectContaining({ project_id: 'proj-1', base_revision: 3, draft_seq: 9 }),
+    });
+    expect(editor.draftSeq).toBe(9);
 
     // Simulate deck_snapshot via importDeckFromPath
     invokeMock.mockResolvedValueOnce({
@@ -269,6 +295,8 @@ describe('End-to-end Tauri IPC bridge (all 20 commands) & views', () => {
     const imported = await session.importDeckFromPath('E:\\厂区巡检.pptx', 'proj');
     expect(imported).toBe(true);
     expect(session.deckSha256).toBe('real-sha-999');
+    expect(session.deckLoaded).toBe(false);
+    expect(session.slides).toHaveLength(0);
 
     // Resolve all blocking issues and scenes, then call runBackendExport
     for (const issue of production.issues) {
