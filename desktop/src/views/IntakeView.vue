@@ -1,9 +1,32 @@
 <script setup lang="ts">
 import { ref } from 'vue';
+import { useEditorStore } from '../stores/editor';
 import { useImportSessionStore, type ScriptSourceProvider } from '../stores/session';
 
 const session = useImportSessionStore();
+const editor = useEditorStore();
 const showAdvanced = ref(false);
+const imagePicker = ref<HTMLInputElement | null>(null);
+let imageTarget: { page: number; slug: string } | null = null;
+
+function chooseImage(page: number) {
+  if (editor.readOnly || !session.canStageImage(page) || !session.sourceSlug) return;
+  imageTarget = { page, slug: session.sourceSlug };
+  imagePicker.value?.click();
+}
+
+async function applyImage(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  const target = imageTarget;
+  input.value = '';
+  imageTarget = null;
+  if (!file || !target || editor.readOnly || session.sourceSlug !== target.slug) return;
+  if (await session.addSlideImage(target.page, file)) {
+    editor.pageImageChanged(target.page);
+    await editor.saveCurrentDraft();
+  }
+}
 
 const emit = defineEmits<{
   openSpeaker: [trigger: HTMLElement | null];
@@ -63,11 +86,13 @@ function onProviderChange(event: Event) {
           <div class="health-card">
             <span class="health-label">动画静态化</span>
             <strong class="health-val tabular-nums">{{ session.staticizedPages.length }} 页</strong>
-            <span class="health-sub">原路径动画已转为终态图，编稿时可口头引导</span>
+            <span class="health-sub">动画仅保留静态画面，缺图页需手动补图</span>
           </div>
         </div>
 
         <!-- Missing Office / missing slide PNG alert (UI.md exception copy) -->
+        <input ref="imagePicker" type="file" accept=".png,image/png" hidden aria-label="选择页面 PNG" @change="applyImage" />
+        <p v-if="session.imageNotice" class="missing-desc" role="status">{{ session.imageNotice }}</p>
         <div v-if="session.missingImagePages.length > 0" class="missing-img-box" role="region" aria-label="缺图清单">
           <div class="missing-head">
             <div>
@@ -83,10 +108,12 @@ function onProviderChange(event: Event) {
               <button
                 type="button"
                 class="btn-secondary"
-                disabled
-                title="当前版本尚未接入真实图片导入"
+                :disabled="editor.readOnly || !session.canStageImage(slide.page)"
+                :aria-label="`给第 ${slide.page} 页补图`"
+                title="选择对应页的 PNG 图片，单张不超过 8 MiB"
+                @click="chooseImage(slide.page)"
               >
-                补图暂不可用
+                {{ session.stagingPage === slide.page ? '正在校验…' : '补图' }}
               </button>
             </li>
           </ul>

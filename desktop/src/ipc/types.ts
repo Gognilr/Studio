@@ -128,6 +128,7 @@ export interface DraftUnit {
 /** Editor-only state. Never a speaker grant, an approval, a job receipt or an audio cache. */
 export interface ProjectWorkspace {
   source_slug: string | null;
+  slide_images?: Record<number, string>;
   last_unit: string | null;
   last_step: 'intake' | 'script';
   teaching_style: 'practical' | 'concise' | 'interactive';

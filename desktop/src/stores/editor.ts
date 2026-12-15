@@ -210,6 +210,7 @@ export const useEditorStore = defineStore('editor', () => {
   function workspaceSnapshot(): ProjectWorkspace {
     return {
       source_slug: session.sourceSlug,
+      ...(Object.keys(session.slideImages).length ? { slide_images: { ...session.slideImages } } : {}),
       last_unit: selectedUnitId.value || null,
       last_step: studio.activeStep === 'intake' ? 'intake' : 'script',
       teaching_style: session.teachingStyle,
@@ -228,6 +229,15 @@ export const useEditorStore = defineStore('editor', () => {
     if (!session.demoMode && isTauriRuntime() && (projectId.value || session.sourceSlug)) {
       autoSave = setTimeout(() => { void saveCurrentDraft(); }, 700);
     }
+  }
+
+  function pageImageChanged(page: number) {
+    if (readOnly.value) return;
+    for (const unit of units.value) {
+      if (unit.page === page) unit.reviewed = false;
+    }
+    contentVersion.value++;
+    markDirty();
   }
 
   function failed(message: string, code?: IpcErrorBody['code']): false {
@@ -787,6 +797,7 @@ export const useEditorStore = defineStore('editor', () => {
     syncDraftToBackend,
     saveCurrentDraft,
     markDirty,
+    pageImageChanged,
     clearProject,
     restoreProject,
     freezeReviewedCourseInBackend,

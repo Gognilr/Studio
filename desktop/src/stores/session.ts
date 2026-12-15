@@ -14,6 +14,7 @@ import {
   isTauriRuntime,
   revokeSpeaker,
   snapshotDeck,
+  stageDeckImage,
   storeModelKey,
   type OpenProjectResult,
   type ParsedDeckResult,
@@ -49,6 +50,10 @@ export const useImportSessionStore = defineStore('importSession', () => {
   const deckSha256 = ref('');
   const deckSnapshotPath = ref('');
   const sourceSlug = ref<string | null>(null);
+  const slideIds = new Map<number, number>();
+  const slideImages = ref<Record<number, string>>({});
+  const stagingPage = ref<number | null>(null);
+  const imageNotice = ref('');
   const sourceMissing = ref(false);
   const workspaceMissing = ref(false);
   const readOnly = ref(false);
@@ -163,6 +168,10 @@ export const useImportSessionStore = defineStore('importSession', () => {
     parsedPages.value = 0;
     deckFileName.value = deckTitle.value = deckSha256.value = deckSnapshotPath.value = '';
     sourceSlug.value = null;
+    slideIds.clear();
+    slideImages.value = {};
+    stagingPage.value = null;
+    imageNotice.value = '';
     sourceMissing.value = workspaceMissing.value = readOnly.value = false;
     slides.value = [];
     audience.value = glossaryTerms.value = extraRequirements.value = outputDir.value = '';
@@ -230,17 +239,22 @@ export const useImportSessionStore = defineStore('importSession', () => {
     deckSha256.value = deck.snapshot.sha256;
     deckSnapshotPath.value = deck.snapshot.snapshot_path;
     sourceSlug.value = slug;
-    setSlides(deck.slides.map((sl) => ({
-      page: sl.page,
-      title: sl.title,
-      sourceNotes: sl.source_notes,
-      bodyText: sl.body_text,
-      hasChart: sl.has_chart,
-      hasStaticizedAnimation: sl.has_staticized_animation,
-      missingImage: !sl.image_data_url,
-      sampleGenerated: false,
-      imageDataUrl: sl.image_data_url ?? undefined,
-    })));
+    setSlides(deck.slides.map((sl) => {
+      if (sl.slide_id) slideIds.set(sl.page, sl.slide_id);
+      const imageDataUrl = !sl.missing_image && sl.image_data_url?.startsWith('data:image/png;base64,iVBORw0KGgo')
+        ? sl.image_data_url : undefined;
+      return {
+        page: sl.page,
+        title: sl.title,
+        sourceNotes: sl.source_notes,
+        bodyText: sl.body_text,
+        hasChart: sl.has_chart,
+        hasStaticizedAnimation: sl.has_staticized_animation,
+        missingImage: !imageDataUrl,
+        sampleGenerated: false,
+        imageDataUrl,
+      };
+    }));
     deckLoaded.value = true;
   }
 
@@ -248,6 +262,10 @@ export const useImportSessionStore = defineStore('importSession', () => {
     const { draft, workspace, deck } = data;
     if (deck && workspace?.source_slug && deck.snapshot.sha256 === draft.source_sha256) {
       setParsedDeck(deck, workspace.source_slug);
+      for (const slide of slides.value) {
+        const hash = workspace.slide_images?.[slide.page];
+        if (hash && !slide.missingImage) slideImages.value[slide.page] = hash;
+      }
     } else {
       resetProject();
       sourceMissing.value = true;
@@ -300,6 +318,10 @@ export const useImportSessionStore = defineStore('importSession', () => {
         lastBackendError.value = '浏览器预览不能解析或保存真实课件，请使用桌面端。';
         return false;
       }
+      if (file.size > 200 * 1024 * 1024) {
+        lastBackendError.value = '课件超过 200 MiB，请先压缩课件。';
+        return false;
+      }
       const buf = await file.arrayBuffer();
       if (ticket !== generation) return false;
       const slug = `deck-${crypto.randomUUID()}`;
@@ -309,7 +331,8 @@ export const useImportSessionStore = defineStore('importSession', () => {
         lastBackendError.value = res.error.message;
         return false;
       }
-      if (!res.data.slides.length || res.data.page_count !== res.data.slides.length) {
+      if (!res.data.slides.length || res.data.page_count !== res.data.slides.length ||
+          res.data.slides.some((slide, index) => slide.page !== index + 1)) {
         lastBackendError.value = '未获得完整的课件页面，未创建项目。';
         return false;
       }
@@ -367,6 +390,63 @@ export const useImportSessionStore = defineStore('importSession', () => {
     if (!duplicateConflict.value || !pendingImport) return false;
     setParsedDeck(pendingImport.deck, pendingImport.slug, true);
     return true;
+  }
+
+  function canStageImage(page: number) {
+    return Boolean(isTauriRuntime() && deckLoaded.value && sourceSlug.value && slideIds.has(page)
+      && !demoMode.value && !sourceMissing.value && !readOnly.value && stagingPage.value === null
+      && slides.value[page - 1]?.missingImage);
+  }
+
+  async function addSlideImage(page: number, file: File): Promise<boolean> {
+    const ticket = generation;
+    const slug = sourceSlug.value;
+    const slide = slides.value[page - 1];
+    const slideId = slideIds.get(page);
+    if (!slug || !slideId || !slide || !canStageImage(page)) return false;
+    stagingPage.value = page;
+    imageNotice.value = '';
+    try {
+      if (!/\.png$/i.test(file.name) || !file.size || file.size > 8 * 1024 * 1024) {
+        throw new Error('请选择不超过 8 MiB 的 PNG 图片。');
+      }
+      const existingSize = slides.value.reduce((sum, s) => {
+        const b64 = s.imageDataUrl?.slice('data:image/png;base64,'.length);
+        return b64 ? sum + b64.length * 3 / 4 - (b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0) : sum;
+      }, 0);
+      if (existingSize + file.size > 64 * 1024 * 1024) throw new Error('页面图合计超过 64 MiB，请压缩图片后重试。');
+      const buffer = await file.arrayBuffer();
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', buffer));
+      const hash = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+      if (ticket !== generation || readOnly.value) return false;
+      const encoded = arrayBufferToBase64(buffer);
+      const result = await stageDeckImage({
+        source_slug: slug, source_sha256: deckSha256.value,
+        page, slide_id: slideId, bytes_base64: encoded,
+      });
+      if (ticket !== generation || readOnly.value || sourceSlug.value !== slug || !slide.missingImage) return false;
+      if (!result.ok) throw new Error(result.error.message);
+      const info = result.data;
+      if (info.source_sha256 !== deckSha256.value || info.page !== page || info.slide_id !== slideId ||
+          info.sha256 !== hash || !(info.width > 0 && info.height > 0)) {
+        throw new Error('页面或文件校验不一致，未应用补图。');
+      }
+      // Only a verified receipt changes the thumbnail and the workspace map.
+      slideImages.value[page] = hash;
+      slide.imageDataUrl = 'data:image/png;base64,' + encoded;
+      slide.missingImage = false;
+      slide.sampleGenerated = false;
+      const notes = [info.aspect_mismatch ? '与课件比例不一致' : '',
+        info.width < 1280 || info.height < 720 ? '分辨率偏低' : ''].filter(Boolean);
+      imageNotice.value = '第 ' + page + ' 页已补图（' + info.width + ' × ' + info.height + '）'
+        + (notes.length ? '，' + notes.join('，') + '，请核对画面。' : '。');
+      return true;
+    } catch (err) {
+      if (ticket === generation) imageNotice.value = err instanceof Error ? err.message : '读取 PNG 失败，请重试。';
+      return false;
+    } finally {
+      if (ticket === generation) stagingPage.value = null;
+    }
   }
 
   function dismissDuplicate() {
@@ -551,6 +631,11 @@ export const useImportSessionStore = defineStore('importSession', () => {
     deckSha256,
     deckSnapshotPath,
     sourceSlug,
+    slideImages,
+    stagingPage,
+    imageNotice,
+    canStageImage,
+    addSlideImage,
     sourceMissing,
     workspaceMissing,
     readOnly,

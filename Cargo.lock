@@ -3374,6 +3374,8 @@ name = "studio-desktop"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "crc32fast",
+ "flate2",
  "serde",
  "serde_json",
  "studio-director",
@@ -3416,8 +3418,11 @@ dependencies = [
 name = "studio-engine"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "flate2",
  "hex",
+ "png",
+ "quick-xml",
  "serde",
  "serde_json",
  "sha2 0.10.9",

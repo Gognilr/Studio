@@ -178,76 +178,33 @@ fn speaker_registry_ignores_external_bool_and_blocks_revoked_jobs() {
     assert_ne!(k1, k2);
 }
 
+#[path = "support/pptx.rs"]
+mod pptx;
+
 #[test]
 fn parse_pptx_bytes_extracts_real_slides_and_notes() {
+    use pptx::build_zip;
     use studio_engine::parse_pptx_bytes;
-
-    fn build_stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut cd = Vec::new();
-        for (name, data) in files {
-            let offset = out.len() as u32;
-            let name_bytes = name.as_bytes();
-            let size = data.len() as u32;
-            // Local file header
-            out.extend_from_slice(b"PK\x03\x04");
-            out.extend_from_slice(&20u16.to_le_bytes()); // version
-            out.extend_from_slice(&0u16.to_le_bytes()); // flags
-            out.extend_from_slice(&0u16.to_le_bytes()); // method = stored
-            out.extend_from_slice(&0u16.to_le_bytes()); // time
-            out.extend_from_slice(&0u16.to_le_bytes()); // date
-            out.extend_from_slice(&0u32.to_le_bytes()); // crc
-            out.extend_from_slice(&size.to_le_bytes());
-            out.extend_from_slice(&size.to_le_bytes());
-            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(name_bytes);
-            out.extend_from_slice(data);
-
-            // Central directory header
-            cd.extend_from_slice(b"PK\x01\x02");
-            cd.extend_from_slice(&20u16.to_le_bytes());
-            cd.extend_from_slice(&20u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
-            cd.extend_from_slice(&size.to_le_bytes());
-            cd.extend_from_slice(&size.to_le_bytes());
-            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
-            cd.extend_from_slice(&offset.to_le_bytes());
-            cd.extend_from_slice(name_bytes);
-        }
-        let cd_offset = out.len() as u32;
-        let cd_size = cd.len() as u32;
-        out.extend_from_slice(&cd);
-        // EOCD
-        out.extend_from_slice(b"PK\x05\x06");
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
-        out.extend_from_slice(&cd_size.to_le_bytes());
-        out.extend_from_slice(&cd_offset.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
-    }
 
     let slide1 = r#"<p:sld><a:p><a:r><a:t>工厂用电安全规范</a:t></a:r></a:p><a:p><a:r><a:t>断电挂牌 &amp; 验电</a:t></a:r></a:p></p:sld>"#;
     let notes1 = r#"<p:notes><p:sp><p:nvSpPr><p:nvPr><p:ph type="dt"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>1.7.2013</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>开场强调必须双人复核断电状态。</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody></p:sp></p:notes>"#;
     let slide2 = r#"<p:sld><a:p><a:r><a:t>应急处置流程图</a:t></a:r></a:p><p:timing/></p:sld>"#;
 
-    let pptx = build_stored_zip(&[
+    let presentation = r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId3"/><p:sldId id="309" r:id="rId5"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#;
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="/ppt/slides/slide2.xml"/><Relationship Target="slides/slide1.xml" Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"/></Relationships>"#;
+    let notes_rel = r#"<Relationships><Relationship Id='n1' Target='../notesSlides/notesSlide14.xml' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide'/></Relationships>"#;
+    let mut files = vec![
+        ("ppt/presentation.xml", presentation.as_bytes()),
+        ("ppt/_rels/presentation.xml.rels", rels.as_bytes()),
         ("ppt/slides/slide1.xml", slide1.as_bytes()),
-        ("ppt/notesSlides/notesSlide1.xml", notes1.as_bytes()),
+        ("ppt/slides/_rels/slide1.xml.rels", notes_rel.as_bytes()),
+        ("ppt/notesSlides/notesSlide14.xml", notes1.as_bytes()),
+        // Orphan notes and slides must not be attributed to a live page by suffix.
+        ("ppt/notesSlides/notesSlide2.xml", notes1.as_bytes()),
+        ("ppt/slides/slide3.xml", slide1.as_bytes()),
         ("ppt/slides/slide2.xml", slide2.as_bytes()),
-    ]);
+    ];
+    let pptx = build_zip(&files);
 
     let dir = tempfile::tempdir().unwrap();
     let parsed = parse_pptx_bytes("工厂用电培训.pptx", &pptx, dir.path()).unwrap();
@@ -260,4 +217,68 @@ fn parse_pptx_bytes_extracts_real_slides_and_notes() {
     );
     assert_eq!(parsed.slides[1].title, "应急处置流程图");
     assert!(parsed.slides[1].has_staticized_animation);
+    assert_eq!(parsed.slide_size, Some([12192000, 6858000]));
+    assert!(parsed
+        .slides
+        .iter()
+        .all(|s| s.missing_image && s.image_data_url.is_none()));
+
+    let reordered = presentation
+        .replace("r:id", "office:id")
+        .replace("xmlns:r", "xmlns:office")
+        .replace("256", "310")
+        .replace("rId3", "tmp")
+        .replace("rId5", "rId3")
+        .replace("tmp", "rId5");
+    files[0].1 = reordered.as_bytes();
+    let swapped =
+        parse_pptx_bytes("副本.pptx", &build_zip(&files), dir.path().join("copy")).unwrap();
+    assert_eq!(swapped.page_count, 2);
+    assert_eq!(swapped.slides[0].slide_id, 310);
+    assert_eq!(swapped.slides[0].title, "应急处置流程图");
+    assert_eq!(swapped.slides[0].source_notes, "");
+    assert_eq!(swapped.slides[1].page, 2);
+    assert_eq!(
+        swapped.slides[1].source_notes,
+        "开场强调必须双人复核断电状态。"
+    );
+    assert_eq!(swapped.slides[1].title, "工厂用电安全规范");
+    for bad in [
+        presentation.replace("rId5", "dangling"),
+        presentation.replace("rId5", "rId3"),
+        presentation.replace("309", "256"),
+        presentation.replace("</p:sldIdLst>", ""),
+    ] {
+        let mut invalid = files.clone();
+        invalid[0].1 = bad.as_bytes();
+        assert!(
+            parse_pptx_bytes("bad.pptx", &build_zip(&invalid), dir.path().join("bad")).is_err()
+        );
+    }
+    assert!(!dir.path().join("bad/source.pptx").exists());
+    assert!(parse_pptx_bytes("bad.pptx", &build_zip(&files[2..]), dir.path()).is_err());
+    for bad in [
+        rels.replace("slides/slide1.xml", "../outside.xml"),
+        rels.replace("slides/slide1.xml", "slides/missing.xml"),
+        rels.replace("Id=\"rId5\"", "Id=\"rId3\""),
+        rels.replace("/relationships/slide", "/relationships/slideLayout"),
+    ] {
+        let mut invalid = files.clone();
+        invalid[1].1 = bad.as_bytes();
+        assert!(parse_pptx_bytes("bad.pptx", &build_zip(&invalid), dir.path()).is_err());
+    }
+    let mut corrupt = pptx.clone();
+    let pos = corrupt.windows(7).position(|b| b == b"<p:sld>").unwrap();
+    corrupt[pos + 3] ^= 1;
+    assert!(matches!(
+        parse_pptx_bytes("bad.pptx", &corrupt, dir.path()),
+        Err(DeckError::InvalidArchiveHeader)
+    ));
+    let external = notes_rel.replace("Target=", "TargetMode='External' Target=");
+    files[3].1 = external.as_bytes();
+    assert!(matches!(
+        parse_pptx_bytes("bad.pptx", &build_zip(&files), dir.path()),
+        Err(DeckError::ExternalMediaRejected)
+    ));
+    assert_eq!(std::fs::read(parsed.snapshot.snapshot_path).unwrap(), pptx);
 }

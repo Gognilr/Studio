@@ -8,6 +8,8 @@ use studio_engine::{DeckSnapshot, ParsedDeckResult, ParsedSlide};
 use studio_jobs::{IpcRequest, IpcResponse, IPC_PROTOCOL_VERSION};
 use studio_store::{atomic_write, ProjectSummary, StoreError, StudioStore};
 
+pub mod images;
+
 const MIB: u64 = 1024 * 1024;
 const MAX_WORKSPACE: u64 = 2 * MIB;
 const MAX_DECK_INDEX: u64 = 16 * MIB;
@@ -35,6 +37,8 @@ struct Annotation {
 #[serde(deny_unknown_fields)]
 pub struct Workspace {
     source_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    slide_images: BTreeMap<u32, String>,
     last_unit: Option<String>,
     last_step: String,
     teaching_style: String,
@@ -125,6 +129,7 @@ pub fn index_deck(root: &Path, slug: &str, deck: &ParsedDeckResult) -> Result<()
         .iter()
         .map(|s| ParsedSlide {
             page: s.page,
+            slide_id: s.slide_id,
             title: s.title.clone(),
             body_text: s.body_text.clone(),
             source_notes: s.source_notes.clone(),
@@ -148,6 +153,7 @@ pub fn index_deck(root: &Path, slug: &str, deck: &ParsedDeckResult) -> Result<()
             bytes: deck.snapshot.bytes,
         },
         page_count: deck.page_count,
+        slide_size: deck.slide_size,
         slides,
     };
     let bytes = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
@@ -157,50 +163,40 @@ pub fn index_deck(root: &Path, slug: &str, deck: &ParsedDeckResult) -> Result<()
     atomic_write(&dir.join("source.index.json"), &bytes).map_err(|e| e.to_string())
 }
 
-fn restore_deck(root: &Path, slug: &str, draft: &DraftCourse) -> Option<ParsedDeckResult> {
-    let dir = deck_dir(root, slug)?;
+fn checked_deck(dir: &Path, sha: &str) -> Option<ParsedDeckResult> {
     let mut deck: ParsedDeckResult =
-        serde_json::from_slice(&bounded_read(&dir, "source.index.json", MAX_DECK_INDEX)?).ok()?;
-    if deck.snapshot.sha256 != draft.source_sha256
-        || deck.page_count != draft.page_count
-        || deck.slides.len() != draft.page_count as usize
+        serde_json::from_slice(&bounded_read(dir, "source.index.json", MAX_DECK_INDEX)?).ok()?;
+    let mut ids = BTreeSet::new();
+    if deck.snapshot.sha256 != sha
+        || deck.page_count == 0
+        || deck.slides.len() != deck.page_count as usize
         || !deck
             .slides
             .iter()
             .enumerate()
-            .all(|(i, s)| s.page as usize == i + 1)
+            .all(|(i, s)| s.page as usize == i + 1 && s.slide_id != 0 && ids.insert(s.slide_id))
     {
         return None;
     }
-    let source = bounded_read(&dir, "source.pptx", 512 * MIB)?;
-    if source.len() as u64 != deck.snapshot.bytes || sha256_hex(&source) != draft.source_sha256 {
+    let source = bounded_read(dir, "source.pptx", 200 * MIB)?;
+    if source.len() as u64 != deck.snapshot.bytes || sha256_hex(&source) != sha {
         return None;
     }
     deck.snapshot.snapshot_path = dir.join("source.pptx");
-    let images = child(&dir, "slides");
-    let mut budget = 64 * MIB;
-    for slide in &mut deck.slides {
-        slide.image_data_url = None;
-        slide.missing_image = true;
-        if let Some(bytes) = images
-            .as_deref()
-            .and_then(|imgs| {
-                bounded_read(
-                    imgs,
-                    &format!("slide_{:03}.png", slide.page),
-                    budget.min(8 * MIB),
-                )
-            })
-            .filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
-        {
-            budget -= bytes.len() as u64;
-            slide.image_data_url = Some(format!(
-                "data:image/png;base64,{}",
-                super::encode_base64_std(&bytes)
-            ));
-            slide.missing_image = false;
-        }
+    Some(deck)
+}
+
+fn restore_deck(
+    root: &Path,
+    workspace: &Workspace,
+    draft: &DraftCourse,
+) -> Option<ParsedDeckResult> {
+    let dir = deck_dir(root, workspace.source_slug.as_deref()?)?;
+    let mut deck = checked_deck(&dir, &draft.source_sha256)?;
+    if deck.page_count != draft.page_count {
+        return None;
     }
+    images::attach(&dir, &mut deck, &workspace.slide_images);
     Some(deck)
 }
 
@@ -218,6 +214,11 @@ impl Workspace {
                 "practical" | "concise" | "interactive"
             )
             && self.source_slug.as_deref().is_none_or(valid_id)
+            && self.slide_images.iter().all(|(&page, hash)| {
+                self.source_slug.is_some()
+                    && (1..=draft.page_count).contains(&page)
+                    && images::valid_hash(hash)
+            })
             && self
                 .last_unit
                 .as_deref()
@@ -287,8 +288,7 @@ pub async fn open(store: &StudioStore, req: IpcRequest<OpenBody>) -> IpcResponse
     let workspace = load_workspace(store, id, rev, seq, &draft);
     let deck = workspace
         .as_ref()
-        .and_then(|w| w.source_slug.as_deref())
-        .and_then(|slug| restore_deck(store.data_root(), slug, &draft));
+        .and_then(|w| restore_deck(store.data_root(), w, &draft));
     if let Some(w) = workspace.as_ref() {
         project.last_step = w.last_step.clone();
         project.last_unit = w.last_unit.clone();
@@ -336,6 +336,7 @@ pub async fn save_workspace(store: &StudioStore, req: IpcRequest<Workspace>) -> 
         if !req.body.matches(&draft) {
             return Err("编排状态与当前草稿不匹配".into());
         }
+        images::verify_workspace(store.data_root(), &req.body, &draft)?;
         let dir = revision_dir(store, id, rev).ok_or("项目版本目录无效")?;
         let file = WorkspaceFile {
             project_id: id.into(),
@@ -355,6 +356,10 @@ pub async fn save_workspace(store: &StudioStore, req: IpcRequest<Workspace>) -> 
         Err(e) => IpcResponse::failure("WORKSPACE_SAVE_FAILED", e, true, None),
     }
 }
+
+#[cfg(test)]
+#[path = "../../../crates/engine/tests/support/pptx.rs"]
+mod pptx;
 
 #[cfg(test)]
 mod tests {
@@ -430,8 +435,10 @@ mod tests {
                 sha256: sha.clone(),
             },
             page_count: 1,
+            slide_size: Some([12192000, 6858000]),
             slides: vec![ParsedSlide {
                 page: 1,
+                slide_id: 256,
                 title: "开场".into(),
                 body_text: "原文".into(),
                 source_notes: "备注".into(),
@@ -568,5 +575,154 @@ mod tests {
             }),
             "READ_ONLY_STORE",
         );
+    }
+
+    #[tokio::test]
+    async fn reordered_deck_manual_png_is_verified_saved_and_reopened_by_logical_page() {
+        use crate::{decode_base64_std, encode_base64_std, import_deck, DeckImportBytesBody};
+        const WIDE: &str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAJCAIAAAC0SDtlAAAADklEQVR4nGNgGAVDEgAAAbkAAftY4pIAAAAASUVORK5CYII=";
+        const STANDARD: &str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAADElEQVR4nGNgIAoAAAAnAAHKRxGqAAAAAElFTkSuQmCC";
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let name = format!(
+            "studio-images-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        );
+        let root = parent.join(&name);
+        std::fs::create_dir(&root).unwrap();
+        let store = StudioStore::open(&root).await.unwrap().store;
+        let src = pptx::build_zip(&[
+            ("ppt/presentation.xml", br#"<p:presentation xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId r:id="b" id="822"/><p:sldId r:id="a" id="263"/></p:sldIdLst><p:sldSz cx="1600" cy="900"/></p:presentation>"#),
+            ("ppt/_rels/presentation.xml.rels", br#"<Relationships><Relationship Id="a" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="b" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide20.xml"/></Relationships>"#),
+            ("ppt/slides/slide1.xml", br#"<p:sld><a:p><a:t>FIRST</a:t></a:p></p:sld>"#),
+            ("ppt/slides/slide20.xml", br#"<p:sld show="0"><a:p><a:t>SECOND</a:t></a:p></p:sld>"#),
+            ("ppt/slides/_rels/slide1.xml.rels", br#"<Relationships><Relationship Id="n" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide7.xml"/></Relationships>"#),
+            ("ppt/notesSlides/notesSlide7.xml", br#"<p:notes><p:sp><p:ph type="body"/><a:p><a:t>FIRST NOTES</a:t></a:p></p:sp></p:notes>"#),
+        ]);
+        let sha = sha256_hex(&src);
+        let import = || {
+            request(
+                "",
+                0,
+                DeckImportBytesBody {
+                    file_name: "副本.pptx".into(),
+                    project_slug: "deck-test".into(),
+                    bytes_base64: encode_base64_std(&src),
+                },
+            )
+        };
+        // Real import and image handling; replace only PowerPoint with a synthetic render.
+        let IpcResponse::Ok { data: parsed, .. } = import_deck(&root, import(), |dir, deck| {
+            assert_eq!(deck.slides[0].slide_id, 822);
+            assert_eq!(deck.slides[1].slide_id, 263);
+            std::fs::create_dir(dir.join("slides")).unwrap();
+            std::fs::write(
+                dir.join("slides/slide_001.png"),
+                decode_base64_std(WIDE).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dir.join("slides/slide_002.png"), b"\x89PNG\r\n\x1a\nbad").unwrap();
+        }) else {
+            panic!("import failed")
+        };
+        failure(
+            import_deck(&root, import(), |_, _| panic!("must not render")),
+            "DECK_DIRECTORY_FAILED",
+        );
+        assert_eq!(parsed.slides[0].title, "SECOND");
+        assert_eq!(parsed.slides[1].title, "FIRST");
+        assert_eq!(parsed.slides[1].source_notes, "FIRST NOTES");
+        assert!(!parsed.slides[0].missing_image);
+        assert!(parsed.slides[1].missing_image);
+        let image = |id: u32, page: u32, b64: &str, source: &str| {
+            serde_json::from_value(json!({
+            "source_slug":"deck-test", "source_sha256":source, "page":page, "slide_id":id, "bytes_base64":b64
+        })).unwrap()
+        };
+        for bad in [
+            image(822, 2, STANDARD, &sha),
+            image(263, 3, STANDARD, &sha),
+            image(263, 2, STANDARD, "wrong"),
+            image(263, 2, "iVBORw0KGgo=", &sha),
+            image(263, 2, &STANDARD[..STANDARD.len() - 8], &sha),
+        ] {
+            assert!(images::stage(&root, bad).is_err());
+        }
+        let png = images::stage(&root, image(263, 2, STANDARD, &sha)).unwrap();
+        assert_eq!(
+            (png.page, png.slide_id, png.width, png.height),
+            (2, 263, 4, 3)
+        );
+        assert!(png.aspect_mismatch);
+        let draft: DraftCourse = serde_json::from_value(json!({
+            "schema_version":1,"title":"合成课件","audience":"测试","source_sha256":sha,"page_count":2,
+            "chapters":[{"id":1,"title":"章节"}],
+            "core_items":[{"id":"k1","page":1,"text":"开场"},{"id":"k2","page":2,"text":"第二页"}],
+            "units":[{"id":"intro","page":1,"chapter":1,"kind":"lecture","narration":"开场","core_ids":["k1"]},
+                     {"id":"second","page":2,"chapter":1,"kind":"lecture","narration":"正文","core_ids":["k2"]}]
+        })).unwrap();
+        let project = ok(
+            create_in_store(
+                &store,
+                request(
+                    "",
+                    0,
+                    ProjectCreateBody {
+                        title: draft.title.clone(),
+                        source_sha256: sha.clone(),
+                        draft,
+                    },
+                ),
+            )
+            .await
+            .unwrap(),
+            1,
+        );
+        let id = &project.id;
+        let mut selected = workspace();
+        selected.slide_images.insert(1, png.sha256.clone());
+        failure(
+            save_workspace(&store, request(id, 1, selected.clone())).await,
+            "WORKSPACE_SAVE_FAILED",
+        );
+        selected.slide_images.clear();
+        selected.slide_images.insert(2, png.sha256.clone());
+        ok(
+            save_workspace(&store, request(id, 1, selected.clone())).await,
+            1,
+        );
+        // A staged but unselected image must not rewrite any saved revision.
+        images::stage(&root, image(263, 2, WIDE, &sha)).unwrap();
+        store.pool().close().await;
+        let store = StudioStore::open(&root).await.unwrap().store;
+        let restored = ok(open(&store, request(id, 0, OpenBody {})).await, 1);
+        assert_eq!(
+            restored.workspace.unwrap().slide_images,
+            selected.slide_images
+        );
+        let deck = restored.deck.unwrap();
+        assert_eq!(
+            deck.slides[0].image_data_url,
+            Some(format!("data:image/png;base64,{WIDE}"))
+        );
+        assert_eq!(
+            deck.slides[1].image_data_url,
+            Some(format!("data:image/png;base64,{STANDARD}"))
+        );
+        assert_eq!(deck.slides[1].source_notes, "FIRST NOTES");
+        assert_eq!(std::fs::read(&deck.snapshot.snapshot_path).unwrap(), src);
+        let dir = deck_dir(&root, "deck-test").unwrap();
+        let asset = dir.join(format!("slides/manual_002_{}.png", png.sha256));
+        std::fs::write(asset, decode_base64_std(WIDE).unwrap()).unwrap();
+        let damaged = ok(open(&store, request(id, 0, OpenBody {})).await, 1);
+        let pages = damaged.deck.unwrap().slides;
+        assert!(
+            !pages[0].missing_image && pages[1].missing_image && pages[1].image_data_url.is_none()
+        );
+        assert_eq!(damaged.draft.units[1].narration, "正文");
+        store.pool().close().await;
+        let verified = child(&parent, &name).unwrap();
+        assert_eq!(verified, root);
+        std::fs::remove_dir_all(verified).unwrap();
     }
 }

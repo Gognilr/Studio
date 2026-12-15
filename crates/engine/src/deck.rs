@@ -7,7 +7,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+mod ooxml;
+
 const MAX_PPTX_BYTES: u64 = 200 * 1024 * 1024; // 200 MB safety ceiling
+const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_XML_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum DeckError {
@@ -25,6 +29,12 @@ pub enum DeckError {
     SnapshotVerificationFailed,
     #[error("pptx archive contains no readable slides")]
     NoSlidesFound,
+    #[error("课件 XML 不完整或格式错误")]
+    InvalidXml,
+    #[error("课件页序或页面关系缺失、重复或无效，无法确定原始顺序")]
+    InvalidRelationship,
+    #[error("页面图必须是完整、可解码的静态 PNG（不超过 8 MiB、8192 边长及 1600 万像素）")]
+    InvalidPng,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -48,6 +58,9 @@ pub struct DeckSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedSlide {
     pub page: u32,
+    /// Stable PowerPoint SlideID, not the part suffix or the visible position.
+    #[serde(default)]
+    pub slide_id: u32,
     pub title: String,
     pub body_text: String,
     pub source_notes: String,
@@ -62,6 +75,9 @@ pub struct ParsedSlide {
 pub struct ParsedDeckResult {
     pub snapshot: DeckSnapshot,
     pub page_count: u32,
+    /// Original slide dimensions in EMU, when declared in the presentation.
+    #[serde(default)]
+    pub slide_size: Option<[u32; 2]>,
     pub slides: Vec<ParsedSlide>,
 }
 
@@ -169,19 +185,7 @@ pub fn parse_pptx_bytes(
 
     let entries = read_zip_entries(bytes)?;
 
-    // Collect slide XML entries: ppt/slides/slide{N}.xml
-    let mut slide_entries: Vec<(u32, String)> = Vec::new();
-    for name in entries.keys() {
-        if let Some(num) = parse_slide_xml_index(name) {
-            slide_entries.push((num, name.clone()));
-        }
-    }
-    slide_entries.sort_by_key(|(num, _)| *num);
-
-    if slide_entries.is_empty() {
-        return Err(DeckError::NoSlidesFound);
-    }
-
+    let (slides, slide_size) = ooxml::parse(&entries)?;
     let src_sha = sha256_hex(bytes);
     fs::create_dir_all(snapshot_dir.as_ref())?;
     let dst = snapshot_dir.as_ref().join("source.pptx");
@@ -190,55 +194,6 @@ pub fn parse_pptx_bytes(
     let copied_sha = sha256_hex(&fs::read(&dst)?);
     if copied_sha != src_sha {
         return Err(DeckError::SnapshotVerificationFailed);
-    }
-
-    let mut slides = Vec::with_capacity(slide_entries.len());
-    for (idx, (slide_num, slide_path)) in slide_entries.iter().enumerate() {
-        let page = (idx + 1) as u32;
-        let slide_xml = entries
-            .get(slide_path)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
-
-        let paragraphs = extract_drawingml_paragraphs(&slide_xml);
-        let title = paragraphs
-            .first()
-            .cloned()
-            .unwrap_or_else(|| format!("第 {page} 页"));
-        let body_text = if paragraphs.len() > 1 {
-            paragraphs[1..].join("\n")
-        } else {
-            paragraphs.first().cloned().unwrap_or_default()
-        };
-
-        let rels_path = format!("ppt/slides/_rels/slide{slide_num}.xml.rels");
-        let rels_xml = entries
-            .get(&rels_path)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
-
-        let notes_path = find_notes_target_in_rels(&rels_xml)
-            .unwrap_or_else(|| format!("ppt/notesSlides/notesSlide{slide_num}.xml"));
-        let notes_xml = entries
-            .get(&notes_path)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
-        let note_paragraphs = extract_notes_body_paragraphs(&notes_xml);
-        let source_notes = note_paragraphs.join("\n");
-
-        let has_chart = rels_xml.contains("charts/") || slide_xml.contains("<c:chart");
-        let has_staticized_animation = slide_xml.contains("<p:timing");
-
-        slides.push(ParsedSlide {
-            page,
-            title,
-            body_text,
-            source_notes,
-            has_chart,
-            has_staticized_animation,
-            missing_image: false,
-            image_data_url: None,
-        });
     }
 
     let page_count = slides.len() as u32;
@@ -250,10 +205,10 @@ pub fn parse_pptx_bytes(
             bytes: bytes.len() as u64,
         },
         page_count,
+        slide_size,
         slides,
     })
 }
-
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
     let slice: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
     Some(u16::from_le_bytes(slice))
@@ -284,207 +239,123 @@ fn read_zip_entries(data: &[u8]) -> Result<HashMap<String, Vec<u8>>, DeckError> 
 
     let mut entries = HashMap::new();
     let mut cursor = cd_offset;
+    let mut xml_budget = MAX_TOTAL_XML_BYTES;
+    let invalid = || DeckError::InvalidArchiveHeader;
     for _ in 0..total_entries {
-        if cursor + 46 > data.len() || &data[cursor..cursor + 4] != b"PK\x01\x02" {
-            break;
+        if cursor + 46 > eocd || &data[cursor..cursor + 4] != b"PK\x01\x02" {
+            return Err(invalid());
         }
-        let method = read_u16_le(data, cursor + 10).unwrap_or(0);
-        let comp_size = read_u32_le(data, cursor + 20).unwrap_or(0) as usize;
-        let name_len = read_u16_le(data, cursor + 28).unwrap_or(0) as usize;
-        let extra_len = read_u16_le(data, cursor + 30).unwrap_or(0) as usize;
-        let comment_len = read_u16_le(data, cursor + 32).unwrap_or(0) as usize;
-        let local_header_off = read_u32_le(data, cursor + 42).unwrap_or(0) as usize;
+        let flags = read_u16_le(data, cursor + 8).ok_or_else(invalid)?;
+        let method = read_u16_le(data, cursor + 10).ok_or_else(invalid)?;
+        let crc = read_u32_le(data, cursor + 16).ok_or_else(invalid)?;
+        let comp_size = read_u32_le(data, cursor + 20).ok_or_else(invalid)? as usize;
+        let raw_size = read_u32_le(data, cursor + 24).ok_or_else(invalid)? as usize;
+        let name_len = read_u16_le(data, cursor + 28).ok_or_else(invalid)? as usize;
+        let extra_len = read_u16_le(data, cursor + 30).ok_or_else(invalid)? as usize;
+        let comment_len = read_u16_le(data, cursor + 32).ok_or_else(invalid)? as usize;
+        let local = read_u32_le(data, cursor + 42).ok_or_else(invalid)? as usize;
 
         let name_start = cursor + 46;
         let name_end = name_start + name_len;
-        if name_end > data.len() {
-            break;
-        }
-        let name = String::from_utf8_lossy(&data[name_start..name_end]).replace('\\', "/");
         cursor = name_end + extra_len + comment_len;
-
-        // Only decompress XML/rels files we actually need for slide & notes parsing
-        let is_relevant = name.starts_with("ppt/slides/") || name.starts_with("ppt/notesSlides/");
-        if !is_relevant || local_header_off + 30 > data.len() {
+        if cursor > eocd || flags & 1 != 0 {
+            return Err(invalid());
+        }
+        let name = std::str::from_utf8(&data[name_start..name_end]).map_err(|_| invalid())?;
+        if name.contains('\\')
+            || name.starts_with('/')
+            || name.split('/').any(|s| matches!(s, ".." | "."))
+        {
+            return Err(invalid());
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with("/vbaproject.bin") {
+            return Err(DeckError::MacroRejected);
+        }
+        // All relationships (also those of layouts and masters) must be checked
+        // before Office is allowed to open the private copy. Never inflate media.
+        if !lower.ends_with(".rels")
+            && lower != "[content_types].xml"
+            && !(name.starts_with("ppt/") && lower.ends_with(".xml"))
+        {
             continue;
         }
-        if &data[local_header_off..local_header_off + 4] != b"PK\x03\x04" {
-            continue;
+        if raw_size > MAX_XML_BYTES
+            || raw_size > xml_budget
+            || entries.contains_key(name)
+            || local + 30 > cd_offset
+            || &data[local..local + 4] != b"PK\x03\x04"
+            || read_u16_le(data, local + 6) != Some(flags)
+            || read_u16_le(data, local + 8) != Some(method)
+        {
+            return Err(invalid());
         }
-        let lh_name_len = read_u16_le(data, local_header_off + 26).unwrap_or(0) as usize;
-        let lh_extra_len = read_u16_le(data, local_header_off + 28).unwrap_or(0) as usize;
-        let data_start = local_header_off + 30 + lh_name_len + lh_extra_len;
-        let data_end = data_start.saturating_add(comp_size);
-        if data_end > data.len() {
-            continue;
+        let lh_name_len = read_u16_le(data, local + 26).ok_or_else(invalid)? as usize;
+        let lh_extra_len = read_u16_le(data, local + 28).ok_or_else(invalid)? as usize;
+        let start = local + 30 + lh_name_len + lh_extra_len;
+        let end = start.saturating_add(comp_size);
+        if end > cd_offset
+            || data.get(local + 30..local + 30 + lh_name_len) != Some(name.as_bytes())
+        {
+            return Err(invalid());
         }
-        let compressed = &data[data_start..data_end];
+        let compressed = &data[start..end];
         let payload = match method {
-            0 => compressed.to_vec(),
+            0 if comp_size == raw_size => compressed.to_vec(),
             8 => {
-                let mut decoder = DeflateDecoder::new(compressed);
                 let mut out = Vec::new();
-                if decoder.read_to_end(&mut out).is_ok() {
-                    out
-                } else {
-                    continue;
-                }
+                DeflateDecoder::new(compressed)
+                    .take(raw_size as u64 + 1)
+                    .read_to_end(&mut out)
+                    .map_err(|_| invalid())?;
+                out
             }
-            _ => continue,
+            _ => return Err(invalid()),
         };
-        entries.insert(name, payload);
+        if payload.len() != raw_size || crc32fast::hash(&payload) != crc {
+            return Err(invalid());
+        }
+        xml_budget -= raw_size;
+        entries.insert(name.to_owned(), payload);
     }
-
+    if cursor != eocd {
+        return Err(invalid());
+    }
     Ok(entries)
 }
 
-fn parse_slide_xml_index(entry_name: &str) -> Option<u32> {
-    let rest = entry_name.strip_prefix("ppt/slides/slide")?;
-    let digits = rest.strip_suffix(".xml")?;
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
-        return None;
+/// Decode the complete first frame and require a valid end chunk. A filename,
+/// MIME type or PNG signature alone is not evidence of a usable slide.
+pub fn decoded_png_size(bytes: &[u8]) -> Result<[u32; 2], DeckError> {
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err(DeckError::InvalidPng);
     }
-    digits.parse::<u32>().ok()
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.set_ignore_text_chunk(true);
+    decoder.ignore_checksums(false);
+    let mut reader = decoder.read_info().map_err(|_| DeckError::InvalidPng)?;
+    let info = reader.info();
+    let (width, height) = (info.width, info.height);
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || width * height > 16_000_000
+        || info.animation_control.is_some()
+    {
+        return Err(DeckError::InvalidPng);
+    }
+    let size = reader
+        .output_buffer_size()
+        .filter(|size| *size <= 64 * 1024 * 1024)
+        .ok_or(DeckError::InvalidPng)?;
+    reader
+        .next_frame(&mut vec![0; size])
+        .map_err(|_| DeckError::InvalidPng)?;
+    reader.finish().map_err(|_| DeckError::InvalidPng)?;
+    Ok([width, height])
 }
-
-fn find_notes_target_in_rels(rels_xml: &str) -> Option<String> {
-    for part in rels_xml.split("Target=\"") {
-        if let Some(end) = part.find('"') {
-            let target = &part[..end];
-            if target.contains("notesSlide") && target.ends_with(".xml") {
-                let cleaned = target.trim_start_matches("../").trim_start_matches('/');
-                if cleaned.starts_with("ppt/") {
-                    return Some(cleaned.to_string());
-                }
-                return Some(format!("ppt/{cleaned}"));
-            }
-        }
-    }
-    None
-}
-
-/// Extracts paragraphs strictly from the speaker-notes body placeholder (`type="body"`),
-/// ignoring hidden PowerPoint header/date/footer/slide-number placeholders (e.g. template date `1.7.2013`).
-fn extract_notes_body_paragraphs(notes_xml: &str) -> Vec<String> {
-    if notes_xml.is_empty() {
-        return Vec::new();
-    }
-    let mut body_chunks = Vec::new();
-    let mut rest = notes_xml;
-    while let Some(sp_start) = rest.find("<p:sp") {
-        let after = &rest[sp_start..];
-        let Some(sp_end) = after.find("</p:sp>") else {
-            break;
-        };
-        let shape = &after[..sp_end + 7];
-        if shape.contains("type=\"body\"") {
-            body_chunks.push(shape);
-        }
-        rest = &after[sp_end + 7..];
-    }
-
-    let raw_paragraphs = if !body_chunks.is_empty() {
-        body_chunks
-            .into_iter()
-            .flat_map(extract_drawingml_paragraphs)
-            .collect::<Vec<_>>()
-    } else {
-        extract_drawingml_paragraphs(notes_xml)
-    };
-
-    raw_paragraphs
-        .into_iter()
-        .map(|p| p.replace("<#>", "").trim().to_string())
-        .filter(|p| !p.is_empty() && !p.chars().all(|c| c.is_ascii_digit()))
-        .collect()
-}
-
-/// Extracts non-empty text paragraphs from DrawingML XML (`<a:p>` -> `<a:t>`).
-fn extract_drawingml_paragraphs(xml: &str) -> Vec<String> {
-    let mut paragraphs = Vec::new();
-    let mut rest = xml;
-    while let Some(p_start) = rest.find("<a:p") {
-        let after_tag = &rest[p_start + 4..];
-        let Some(open_end) = after_tag.find('>') else {
-            break;
-        };
-        if after_tag[..open_end].ends_with('/') {
-            rest = &after_tag[open_end + 1..];
-            continue;
-        }
-        let inner_start = &after_tag[open_end + 1..];
-        let Some(p_end) = inner_start.find("</a:p>") else {
-            break;
-        };
-        let p_body = &inner_start[..p_end];
-        let mut text = String::new();
-        let mut t_rest = p_body;
-        while let Some(t_start) = t_rest.find("<a:t") {
-            let after_t = &t_rest[t_start + 4..];
-            let Some(t_open_end) = after_t.find('>') else {
-                break;
-            };
-            if after_t[..t_open_end].ends_with('/') {
-                t_rest = &after_t[t_open_end + 1..];
-                continue;
-            }
-            let t_inner = &after_t[t_open_end + 1..];
-            let Some(t_end) = t_inner.find("</a:t>") else {
-                break;
-            };
-            text.push_str(&decode_xml_entities(&t_inner[..t_end]));
-            t_rest = &t_inner[t_end + 6..];
-        }
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            paragraphs.push(trimmed.to_string());
-        }
-        rest = &inner_start[p_end + 6..];
-    }
-    paragraphs
-}
-
-fn decode_xml_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if c == '&' {
-            if let Some(semi) = input[i..].find(';') {
-                let entity = &input[i + 1..i + semi];
-                let decoded = match entity {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                        u32::from_str_radix(&entity[2..], 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                    }
-                    _ if entity.starts_with('#') => {
-                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                    }
-                    _ => None,
-                };
-                if let Some(ch) = decoded {
-                    out.push(ch);
-                    while let Some(&(idx, _)) = chars.peek() {
-                        if idx <= i + semi {
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-            }
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// Validates user-supplied PNG page images when PowerPoint COM is unavailable (ZK-10).
 pub fn inspect_png_fallback(
     expected_pages: u32,

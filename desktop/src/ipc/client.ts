@@ -23,6 +23,7 @@ export interface DeckSnapshotResult {
 
 export interface ParsedSlideResult {
   page: number;
+  slide_id?: number;
   title: string;
   body_text: string;
   source_notes: string;
@@ -381,6 +382,27 @@ export async function importDeckBytes(
     });
   }
   return noProjectStore();
+}
+
+interface SlideImageReceipt {
+  page: number;
+  slide_id: number;
+  source_sha256: string;
+  sha256: string;
+  width: number;
+  height: number;
+  aspect_mismatch: boolean;
+}
+
+export async function stageDeckImage(input: {
+  source_slug: string;
+  source_sha256: string;
+  page: number;
+  slide_id: number;
+  bytes_base64: string;
+}): Promise<IpcResponse<SlideImageReceipt>> {
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke<IpcResponse<SlideImageReceipt>>('deck_stage_image', { req: makeRequest(input) });
 }
 
 export async function importSpeaker(payload: {

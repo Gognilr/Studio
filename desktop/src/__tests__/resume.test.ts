@@ -12,6 +12,11 @@ const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
 const sha = 'e'.repeat(64);
+// Synthetic 4 × 3 black slide, generated from an RGB buffer (no user material).
+const pagePng = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAADElEQVR4nGNgIAoAAAAnAAHKRxGqAAAAAElFTkSuQmCC';
+const pageHash = 'd3a67710b6bcc7b5cb13cfa10d2fd256d372a44903e1c4056f00fabba1a073c0';
+const pageFile = () => new File([Uint8Array.from(atob(pagePng), (c) => c.charCodeAt(0))], 'slide_014.PNG', { type: 'image/png' });
+const pageReceipt = { page: 1, slide_id: 825, source_sha256: sha, sha256: pageHash, width: 4, height: 3, aspect_mismatch: true };
 const fixture = (): OpenProjectResult => ({
   project: {
     id: 'course-A', title: '已存课程', root_ref: 'projects/course-A', source_sha: sha,
@@ -39,7 +44,7 @@ const fixture = (): OpenProjectResult => ({
     snapshot: { original_name: '课件.pptx', snapshot_path: 'synthetic/decks/deck-a/source.pptx', sha256: sha, bytes: 123 },
     page_count: 1,
     slides: [{
-      page: 1, title: '原封面', source_notes: '原备注，不是讲稿', body_text: '幻灯片文字',
+      page: 1, slide_id: 825, title: '原封面', source_notes: '原备注，不是讲稿', body_text: '幻灯片文字',
       has_chart: false, has_staticized_animation: false, missing_image: false,
     }],
   },
@@ -269,6 +274,81 @@ describe('Project entry points and receipt-driven persistence', () => {
     expect(requests('project_save_workspace')[0].body.source_slug).toBe(requests('deck_import_bytes')[0].body.project_slug);
     expect(requests('draft_save')).toHaveLength(0);
     expect(editor.saveState).toBe('saved');
+  });
+
+  it('applies the selected PNG to the requested logical page and saves only its digest with the project', async () => {
+    opened.workspace!.last_step = 'intake';
+    await openRecent();
+    const session = useImportSessionStore();
+    const editor = useEditorStore();
+    const button = wrapper.get('.missing-item button');
+    expect(button.attributes('disabled')).toBeUndefined();
+    expect(wrapper.find('.slide-thumb-img').exists()).toBe(false);
+    await button.trigger('click');
+    const picker = wrapper.get('input[aria-label="选择页面 PNG"]');
+    Object.defineProperty(picker.element, 'files', { value: [pageFile()] });
+    invokeMock.mockResolvedValueOnce(ok(pageReceipt));
+    await picker.trigger('change');
+    await vi.waitFor(() => expect(requests('project_save_workspace')).toHaveLength(1));
+    expect(requests('deck_stage_image')[0].body).toEqual({
+      source_slug: 'deck-a', source_sha256: sha, page: 1, slide_id: 825, bytes_base64: pagePng,
+    });
+    expect(wrapper.get('.slide-thumb-img').attributes('src')).toBe('data:image/png;base64,' + pagePng);
+    expect(wrapper.find('.missing-item').exists()).toBe(false);
+    expect(wrapper.text()).toContain('分辨率偏低');
+    expect(wrapper.text()).toContain('比例不一致');
+    expect(session.slides[0]?.missingImage).toBe(false);
+    expect(editor.unreviewedCount).toBe(1);
+    const saved = requests('project_save_workspace')[0];
+    expect(saved.body.slide_images).toEqual({ 1: pageHash });
+    expect(JSON.stringify(saved)).not.toContain(pagePng);
+    expect(saved.body.reviewed_ids).toEqual([]);
+    expect(editor.saveState).toBe('saved');
+    await wrapper.get('.brand-home-btn').trigger('click');
+    await flushPromises();
+    expect(session.slideImages).toEqual({});
+    opened.workspace = saved.body;
+    opened.deck!.slides[0]!.image_data_url = 'data:image/png;base64,' + pagePng;
+    await openRecent();
+    expect(session.slideImages).toEqual({ 1: pageHash });
+    expect(session.missingImagePages).toHaveLength(0);
+    expect(wrapper.get('.slide-thumb-img').attributes('src')).toBe('data:image/png;base64,' + pagePng);
+  });
+
+  it('keeps missing pages on rejected PNGs, mismatched receipts or late replies after switching projects', async () => {
+    opened.workspace!.last_step = 'intake';
+    await openRecent();
+    const session = useImportSessionStore();
+    invokeMock.mockResolvedValueOnce(fail('DECK_IMAGE_FAILED'));
+    expect(await session.addSlideImage(1, pageFile())).toBe(false);
+    expect(session.imageNotice).toContain('模拟写入失败');
+    invokeMock.mockResolvedValueOnce(ok({ ...pageReceipt, slide_id: 12 }));
+    expect(await session.addSlideImage(1, pageFile())).toBe(false);
+    expect(session.missingImagePages).toHaveLength(1);
+    let complete!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve) => { complete = () => resolve(ok(pageReceipt)); }));
+    const late = session.addSlideImage(1, pageFile());
+    await vi.waitFor(() => expect(complete).toBeTypeOf('function'));
+    session.restoreProject({ ...fixture(), read_only: true });
+    complete();
+    expect(await late).toBe(false);
+    expect(session.slides[0]?.imageDataUrl).toBeUndefined();
+    expect(session.slideImages).toEqual({});
+    expect(session.canStageImage(1)).toBe(false);
+    expect(requests('project_save_workspace')).toHaveLength(0);
+  });
+
+  it('does not classify a same-name PPTX with a different SHA as a duplicate or turn it into a demo', async () => {
+    opened.deck!.snapshot.original_name = opened.project.title + '.pptx';
+    opened.deck!.snapshot.sha256 = 'c'.repeat(64);
+    const input = wrapper.get('input[type=file]');
+    Object.defineProperty(input.element, 'files', { value: [new File(['mock'], opened.deck!.snapshot.original_name)] });
+    await input.trigger('change');
+    await vi.waitFor(() => expect(requests('project_create')).toHaveLength(1));
+    expect(wrapper.find('.duplicate-box').exists()).toBe(false);
+    expect(useImportSessionStore().demoMode).toBe(false);
+    expect(useImportSessionStore().slides[0]?.title).toBe('原封面');
+    expect(requests('project_create')[0].body.source_sha256).toBe('c'.repeat(64));
   });
 
   it('does not open a different project or manufacture browser save receipts', async () => {

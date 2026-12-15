@@ -607,71 +607,68 @@ fn encode_base64_std(input: &[u8]) -> String {
     out
 }
 
-#[allow(unused_variables)]
-fn attach_rendered_slide_previews(
-    app_root: &std::path::Path,
-    snapshot_dir: &std::path::Path,
-    parsed: &mut ParsedDeckResult,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        let script_candidates = [
-            app_root
-                .join("adapters")
-                .join("office")
-                .join("export_slides.ps1"),
-            app_root
-                .join("..")
-                .join("adapters")
-                .join("office")
-                .join("export_slides.ps1"),
-            app_root
-                .join("..")
-                .join("..")
-                .join("adapters")
-                .join("office")
-                .join("export_slides.ps1"),
-        ];
-        let Some(script) = script_candidates.into_iter().find(|p| p.exists()) else {
-            return;
-        };
-        let slides_dir = snapshot_dir.join("slides");
-        let status = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&script)
-            .arg("-InputPptx")
-            .arg(&parsed.snapshot.snapshot_path)
-            .arg("-OutputDir")
-            .arg(&slides_dir)
-            .arg("-Width")
-            .arg("1280")
-            .arg("-Height")
-            .arg("720")
-            .status();
-
-        if matches!(status, Ok(st) if st.success()) {
-            for slide in &mut parsed.slides {
-                let png_path = slides_dir.join(format!("slide_{:03}.png", slide.page));
-                if let Ok(bytes) = std::fs::read(&png_path) {
-                    if !bytes.is_empty() {
-                        slide.image_data_url = Some(format!(
-                            "data:image/png;base64,{}",
-                            encode_base64_std(&bytes)
-                        ));
-                        slide.missing_image = false;
-                    }
+#[cfg(target_os = "windows")]
+fn render_office(snapshot_dir: &std::path::Path, parsed: &ParsedDeckResult) {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    // Embed the reviewed helper. Never discover executable scripts by walking
+    // upwards from the current directory or from the presentation's location.
+    let script = concat!(
+        "& {\n",
+        include_str!("../../../adapters/office/export_slides.ps1"),
+        "\n} -InputPptx $env:STUDIO_PPTX -OutputDir $env:STUDIO_SLIDES ",
+        "-ExpectedSlideIds $env:STUDIO_IDS -Width 1920 -Height 1080"
+    );
+    let ids = parsed
+        .slides
+        .iter()
+        .map(|s| s.slide_id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let pending = snapshot_dir.join("slides.pending");
+    let Some(system_root) = std::env::var_os("SystemRoot") else {
+        return;
+    };
+    let powershell =
+        PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let Ok(mut helper) = Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("STUDIO_PPTX", &parsed.snapshot.snapshot_path)
+        .env("STUDIO_SLIDES", &pending)
+        .env("STUDIO_IDS", ids)
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        match helper.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    // Only a complete identity check publishes these images.
+                    let _ = std::fs::rename(pending, snapshot_dir.join("slides"));
                 }
+                return;
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            _ => {
+                // Never terminate a shared PowerPoint process.
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return;
             }
         }
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+fn render_office(_: &std::path::Path, _: &ParsedDeckResult) {}
 fn decode_base64_std(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf: u32 = 0;
@@ -710,44 +707,74 @@ async fn deck_import_bytes(
             None,
         ));
     }
+    let root = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || import_deck(&root, req, render_office))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn import_deck(
+    root: &std::path::Path,
+    req: IpcRequest<DeckImportBytesBody>,
+    render: impl FnOnce(&std::path::Path, &ParsedDeckResult),
+) -> IpcResponse<ParsedDeckResult> {
+    if req.v != IPC_PROTOCOL_VERSION
+        || req.body.bytes_base64.len() > (200usize * 1024 * 1024).div_ceil(3) * 4
+    {
+        return IpcResponse::failure("INVALID_DECK", "协议无效或课件超过 200 MiB", false, None);
+    }
     let raw = match decode_base64_std(&req.body.bytes_base64) {
         Ok(bytes) => bytes,
-        Err(msg) => {
-            return Ok(IpcResponse::failure(
-                "DECK_DECODE_FAILED",
-                msg,
-                false,
-                Some("请重新选择有效的 .pptx 课件文件"),
-            ))
-        }
+        Err(msg) => return IpcResponse::failure("DECK_DECODE_FAILED", msg, false, None),
     };
-    let safe_slug: String = req
-        .body
-        .project_slug
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let slug = if safe_slug.is_empty() {
-        "deck".to_string()
-    } else {
-        safe_slug
+    let slug = req.body.project_slug;
+    let snapshot_dir = match project::images::allocate_deck(root, &slug) {
+        Ok(dir) => dir,
+        Err(msg) => return IpcResponse::failure("DECK_DIRECTORY_FAILED", msg, false, None),
     };
-    let snapshot_dir = state.data_dir.join("decks").join(&slug);
     match parse_pptx_bytes(&req.body.file_name, &raw, &snapshot_dir) {
         Ok(mut parsed) => {
-            if let Err(err) = project::index_deck(&state.data_dir, &slug, &parsed) {
-                return Ok(IpcResponse::failure("DECK_INDEX_FAILED", err, true, None));
+            if let Err(err) = project::index_deck(root, &slug, &parsed) {
+                return IpcResponse::failure("DECK_INDEX_FAILED", err, true, None);
             }
-            attach_rendered_slide_previews(&state.app_root, &snapshot_dir, &mut parsed);
-            Ok(IpcResponse::success(parsed, None, None))
+            render(&snapshot_dir, &parsed);
+            project::images::attach(&snapshot_dir, &mut parsed, &Default::default());
+            IpcResponse::success(parsed, None, None)
         }
-        Err(e) => Ok(IpcResponse::failure(
-            "DECK_PARSE_FAILED",
-            e.to_string(),
-            false,
-            Some("仅支持未加密、无宏的 .pptx 课件文件；如为旧版 .ppt 请先另存为 .pptx"),
-        )),
+        Err(e) => {
+            // Only remove the empty, newly allocated directory. Never a previous import.
+            let _ = std::fs::remove_dir(&snapshot_dir);
+            IpcResponse::failure(
+                "DECK_PARSE_FAILED",
+                e.to_string(),
+                false,
+                Some("仅支持未加密、无宏的 .pptx 课件文件；如为旧版 .ppt 请先另存为 .pptx"),
+            )
+        }
     }
+}
+
+#[tauri::command]
+async fn deck_stage_image(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<project::images::ImageInput>,
+) -> Result<IpcResponse<project::images::ImageReceipt>, String> {
+    if state.store.is_read_only() || req.v != IPC_PROTOCOL_VERSION {
+        return Ok(IpcResponse::failure(
+            "DECK_IMAGE_UNAVAILABLE",
+            "项目库只读或协议版本不匹配",
+            false,
+            None,
+        ));
+    }
+    let root = state.data_dir.clone();
+    let result = tokio::task::spawn_blocking(move || project::images::stage(&root, req.body))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(match result {
+        Ok(receipt) => IpcResponse::success(receipt, None, None),
+        Err(msg) => IpcResponse::failure("DECK_IMAGE_FAILED", msg, true, None),
+    })
 }
 
 #[tauri::command]
@@ -1189,6 +1216,7 @@ pub fn run() {
             job_events,
             deck_snapshot,
             deck_import_bytes,
+            deck_stage_image,
             speaker_import,
             speaker_revoke,
             model_store_key,
