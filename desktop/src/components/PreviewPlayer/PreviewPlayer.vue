@@ -836,4 +836,15 @@ onBeforeUnmount(() => {
   background: rgba(22, 121, 75, 0.08);
   border-radius: 8px;
 }
+
+.preview-player { flex: 1 0 auto; gap: 14px; }
+.stage-toolbar, .stage-controls { gap: 10px; }
+.stage-controls { min-width: 0; }
+.quick-brush-group { gap: 5px; flex-wrap: wrap; }
+.brush-pill, .brush-exit { min-height: 32px; }
+.stage-frame { min-height: clamp(168px, 26vh, 320px); }
+@media (max-height: 730px) {
+  .stage-frame { padding: 8px; }
+  .slide-canvas { max-width: min(820px, calc(37vh * 16 / 9)); }
+}
 </style>

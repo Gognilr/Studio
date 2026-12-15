@@ -611,4 +611,19 @@ textarea {
   min-height: 112px;
   line-height: 1.65;
 }
+
+.cue-editor { padding: clamp(12px, 1.4vw, 20px); }
+.toolbar-actions, .cue-badges, .diff-actions, .ab-actions { flex-wrap: wrap; gap: 8px; }
+.mini-btn, .note-toggle-btn { min-height: 34px; }
+.cue-card { border-radius: 12px; }
+@media (max-width: 990px) {
+  .cue-editor { width: 100%; flex: none; }
+  .cue-list-scroll { height: min(56vh, 460px); }
+}
+
+@media (max-width: 1160px) {
+  .cue-toolbar { flex-wrap: wrap; gap: 8px; }
+  .cue-toolbar > :first-child { flex-basis: 100%; }
+  .toolbar-actions { justify-content: flex-start; }
+}
 </style>

@@ -315,4 +315,10 @@ function sceneKindLabel(kind: string): string {
     grid-template-columns: 1fr;
   }
 }
+
+.review-view { width: min(100%, 1600px); margin-inline: auto; padding: clamp(20px, 2.5vw, 36px) var(--window-gutter); height: auto; }
+.review-grid { grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr); }
+.review-header, .review-header-actions, .issue-actions { flex-wrap: wrap; gap: 10px 14px; }
+.panel-box { min-width: 0; }
+@media (max-width: 900px) { .review-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

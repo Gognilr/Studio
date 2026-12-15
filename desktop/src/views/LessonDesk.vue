@@ -298,7 +298,7 @@ onBeforeUnmount(() => {
   overflow-y: auto;
 }
 
-@media (max-width: 1000px) {
+@media (max-width: 990px) {
   .lesson-desk {
     flex-direction: column;
     overflow-y: auto;
@@ -332,7 +332,7 @@ onBeforeUnmount(() => {
 }
 .sample-status-err {
   font-size: 12px;
-  color: var(--status-err);
+  color: var(--status-block);
   font-weight: 600;
 }
 .sample-guide-actions {
@@ -340,5 +340,17 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
+}
+
+.lesson-desk { background: var(--surface-shell); }
+.center-stage { gap: 16px; padding: clamp(12px, 1.5vw, 22px); }
+.sample-guide-bar { align-items: flex-start; gap: 14px; padding: 16px 18px; }
+.sample-guide-info { gap: 5px; min-width: 0; }
+.sample-guide-sub { font-size: 13px; }
+.sample-guide-actions { gap: 10px; }
+.sample-guide-actions > button { white-space: normal; }
+@media (max-width: 990px) {
+  .lesson-desk { flex-direction: column; overflow-y: visible; height: auto; }
+  .center-stage { overflow: visible; flex: none; }
 }
 </style>

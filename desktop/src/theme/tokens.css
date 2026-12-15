@@ -2,24 +2,24 @@
 :root[data-theme='light'] {
   color-scheme: light;
 
-  /* Claude / Codex Desktop inspired Warm Alabaster Light Theme (default) */
-  --surface-shell: #faf9f5;
-  --surface-chrome: #f3f1ea;
+  /* Slate workbench and restrained burnt-orange controls */
+  --surface-shell: #f1f3f6;
+  --surface-chrome: #fbfcfd;
   --surface-panel: #ffffff;
-  --surface-track: #f1eee6;
-  --surface-active-cue: #fbf1ec;
-  --border-subtle: #e4dfd3;
+  --surface-track: #edf0f4;
+  --surface-active-cue: #fbefe9;
+  --border-subtle: #d8dfe7;
   --control-bg: #ffffff;
-  --control-bg-hover: #f5f2ea;
+  --control-bg-hover: #edf1f6;
 
-  /* Warm ink & refined terracotta accent */
-  --text-primary: #1c1917;
-  --text-secondary: #5c564e;
-  --accent-primary: #c96442;
-  --accent-primary-hover: #b45332;
+  /* Ink and accent */
+  --text-primary: #182334;
+  --text-secondary: #47576a;
+  --accent-primary: #a64428;
+  --accent-primary-hover: #8d341d;
   --accent-primary-ink: #ffffff;
-  --accent-soft: rgba(201, 100, 66, 0.1);
-  --accent-border: rgba(201, 100, 66, 0.34);
+  --accent-soft: rgba(166, 68, 40, 0.09);
+  --accent-border: rgba(166, 68, 40, 0.32);
 
   /* Semantic statuses tuned for light background contrast */
   --status-ok: #16794b;
@@ -31,11 +31,11 @@
   --status-block: #c02638;
   --status-block-bg: rgba(192, 38, 56, 0.08);
   --status-block-border: rgba(192, 38, 56, 0.28);
-  --focus-ring: rgba(201, 100, 66, 0.45);
+  --focus-ring: #a64428;
 
   /* Media, waveform & elevation */
-  --wave-played: #c96442;
-  --wave-unplayed: #d9d3c7;
+  --wave-played: #a64428;
+  --wave-unplayed: #cbd5e0;
   --wave-tick: rgba(28, 25, 23, 0.14);
   --subtitle-bg: rgba(28, 25, 23, 0.86);
   --subtitle-ink: #ffffff;
@@ -48,7 +48,7 @@
   --font-ui: 'Microsoft YaHei UI', 'Segoe UI Variable', system-ui, -apple-system, sans-serif;
   --font-mono: 'Segoe UI Variable', 'Cascadia Mono', ui-monospace, monospace;
   --text-hero: clamp(28px, 2.8vw, 38px);
-  --text-step: clamp(21px, 1.9vw, 26px);
+  --text-step: clamp(23px, 2.1vw, 31px);
   --text-heading: 18px;
   --text-body: 15px;
   --text-script: 16px;
@@ -64,12 +64,13 @@
   --space-6: 24px;
   --space-8: 32px;
   --space-12: 48px;
+  --window-gutter: clamp(18px, 3.4vw, 54px);
 
   /* Shapes */
   --radius-input: 8px;
   --radius-btn: 10px;
-  --radius-stage: 12px;
-  --radius-modal: 16px;
+  --radius-stage: 14px;
+  --radius-modal: 18px;
   --radius-pill: 999px;
 
   /* Chrome & layout dimensions (1440x900 baseline) */
@@ -193,7 +194,7 @@ button:disabled {
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  min-height: 42px;
+  min-height: 46px;
   padding: 0 var(--space-5);
   border: 1px solid transparent;
   border-radius: var(--radius-btn);
@@ -214,7 +215,7 @@ button:disabled {
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  min-height: 36px;
+  min-height: 42px;
   padding: 0 var(--space-4);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-btn);
@@ -236,7 +237,7 @@ button:disabled {
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  min-height: 34px;
+  min-height: 40px;
   padding: 0 var(--space-3);
   border: 1px solid transparent;
   border-radius: var(--radius-btn);
@@ -371,3 +372,5 @@ button:disabled {
   transition-duration: 0.01ms !important;
   animation-duration: 0.01ms !important;
 }
+
+.step-title { letter-spacing: -0.025em; }

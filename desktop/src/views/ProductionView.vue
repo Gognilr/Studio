@@ -332,4 +332,10 @@ const progressPercent = computed(() => {
   margin: 0;
   font-size: 18px;
 }
+
+.production-view { width: min(100%, 1430px); margin-inline: auto; padding: clamp(20px, 3vw, 44px) var(--window-gutter); }
+.control-row, .drill-bar { gap: 10px 14px; flex-wrap: wrap; }
+.control-row { padding-block: 8px; }
+.drill-bar { padding-block: 12px; }
+.modal-footer { flex-wrap: wrap; }
 </style>

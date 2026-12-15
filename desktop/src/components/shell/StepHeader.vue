@@ -68,24 +68,6 @@ function handleStepClick(step: StepItem) {
       </button>
     </div>
 
-    <nav class="step-nav" aria-label="五步制作进度">
-      <ol class="step-list">
-        <li v-for="step in STUDIO_STEPS" :key="step.id" class="step-item">
-          <button
-            type="button"
-            class="step-btn"
-            :class="stepStatus(step)"
-            :disabled="inStartView || step.index > maxUnlockedIndex"
-            :aria-current="!inStartView && activeStep === step.id ? 'step' : undefined"
-            @click="handleStepClick(step)"
-          >
-            <span class="step-circle tabular-nums">{{ step.index }}</span>
-            <span class="step-label">{{ step.label }}</span>
-          </button>
-        </li>
-      </ol>
-    </nav>
-
     <div class="header-right">
       <span v-if="demoMode" class="status-pill demo" title="当前使用类型化演示数据，不产生真实成片">
         演示模式
@@ -110,153 +92,118 @@ function handleStepClick(step: StepItem) {
         设置
       </button>
     </div>
+    <nav class="step-nav" aria-label="五步制作进度">
+      <ol class="step-list">
+        <li v-for="step in STUDIO_STEPS" :key="step.id" class="step-item">
+          <button
+            type="button"
+            class="step-btn"
+            :class="stepStatus(step)"
+            :disabled="inStartView || step.index > maxUnlockedIndex"
+            :aria-current="!inStartView && activeStep === step.id ? 'step' : undefined"
+            @click="handleStepClick(step)"
+          >
+            <span class="step-circle tabular-nums">{{ step.index }}</span>
+            <span class="step-label">{{ step.label }}</span>
+          </button>
+        </li>
+      </ol>
+    </nav>
   </header>
 </template>
 
 <style scoped>
 .step-header {
-  height: var(--header-height);
   flex-shrink: 0;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-  padding: 0 var(--space-5);
+  column-gap: 24px;
+  padding: 0 var(--window-gutter);
   background: var(--surface-chrome);
   border-bottom: 1px solid var(--border-subtle);
 }
-
-.header-left {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  max-width: 260px;
-}
-
+.header-left, .brand-home-btn, .brand-text { min-width: 0; }
 .brand-home-btn {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-3);
-  padding: 6px 10px 6px 4px;
+  gap: 14px;
+  height: 52px;
+  max-width: 100%;
+  margin: 9px 0;
+  padding: 0 14px 0 4px;
   border: 1px solid transparent;
   border-radius: var(--radius-btn);
   background: transparent;
   text-align: left;
-  min-width: 0;
 }
-
-.brand-home-btn:hover {
-  background: var(--surface-track);
-}
-
-.brand-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.brand-name {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--text-primary);
-  line-height: 1.25;
-}
-
+.brand-home-btn:hover { background: var(--surface-track); }
+.brand-home-btn svg { flex: none; }
+.brand-text { display: flex; flex-direction: column; gap: 3px; }
+.brand-name { font-size: 18px; font-weight: 700; color: var(--text-primary); line-height: 1.25; }
 .project-crumb {
-  font-size: 12px;
   color: var(--text-secondary);
+  font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 180px;
 }
-
-.step-nav {
-  flex: 1;
-  display: flex;
-  justify-content: center;
-  min-width: 0;
-}
-
+.header-right { display: flex; align-items: center; gap: 12px; }
+.header-right > button, .header-right > .status-pill { white-space: nowrap; }
+.step-nav { grid-column: 1 / -1; min-width: 0; border-top: 1px solid var(--border-subtle); }
 .step-list {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  align-items: stretch;
   list-style: none;
-  margin: 0;
-  padding: 0;
+  gap: 12px;
+  margin: 0 auto;
+  padding: 9px 2px 11px;
 }
-
+.step-item { min-width: 0; }
 .step-btn {
-  display: inline-flex;
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-height: 45px;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
+  gap: 11px;
+  padding: 0 clamp(8px, 1.2vw, 18px);
   border: 1px solid transparent;
-  border-radius: var(--radius-pill);
+  border-radius: 10px;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 13px;
-  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
-}
-
-.step-btn:hover:not(:disabled) {
-  background: var(--surface-track);
-  color: var(--text-primary);
-}
-
-.step-btn.active {
-  background: var(--surface-active-cue);
-  border-color: var(--accent-border);
-  color: var(--text-primary);
+  text-align: left;
+  font-size: 14px;
   font-weight: 600;
 }
-
-.step-btn.active .step-circle {
-  background: var(--accent-primary);
-  color: var(--accent-primary-ink);
-  border-color: var(--accent-primary);
-}
-
-.step-btn.done .step-circle {
-  border-color: var(--status-ok);
-  color: var(--status-ok);
-}
-
+.step-btn:disabled { opacity: 1; color: var(--text-secondary); }
+.step-btn:hover:not(:disabled) { background: var(--surface-track); color: var(--text-primary); }
+.step-btn.active { background: var(--surface-active-cue); border-color: var(--accent-border); color: var(--accent-primary); }
+.step-btn.active .step-circle { background: var(--accent-primary); color: var(--accent-primary-ink); border-color: transparent; }
+.step-btn.done .step-circle { background: var(--status-ok-bg); border-color: var(--status-ok-border); color: var(--status-ok); }
+.step-label { white-space: nowrap; }
 .step-circle {
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
+  width: 25px;
+  height: 25px;
+  flex: none;
+  border-radius: 7px;
   border: 1px solid var(--border-subtle);
+  background: var(--surface-panel);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 700;
 }
-
-.header-right {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  flex-shrink: 0;
+@media (max-height: 730px) {
+  .brand-home-btn { height: 42px; margin-block: 5px; }
+  .step-list { padding-block: 6px 7px; }
+  .step-btn { min-height: 39px; }
 }
-
-@media (max-width: 1080px) {
-  .step-label {
-    display: none;
-  }
-  .step-btn.active .step-label {
-    display: inline;
-  }
-}
-
-@media (max-width: 760px) {
-  .step-header {
-    padding: 0 var(--space-3);
-  }
-  .project-crumb {
-    display: none;
-  }
+@media (max-width: 790px) {
+  .step-nav { overflow-x: auto; padding-inline: 2px; }
+  .step-list { min-width: 560px; }
+  .header-right { gap: 6px; }
 }
 </style>

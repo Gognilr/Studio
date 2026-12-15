@@ -223,4 +223,14 @@ const totalPages = computed(() => props.slides.length);
   position: relative;
   z-index: 2;
 }
+
+.slide-rail { background: var(--surface-chrome); }
+.slide-list { gap: 12px; }
+.slide-btn { border-radius: 10px; }
+.regen-btn { min-height: 34px; }
+@media (max-width: 990px) {
+  .slide-rail { width: 100%; flex: none; border-right: 0; border-bottom: 1px solid var(--border-subtle); }
+  .slide-list { display: flex; flex-direction: row; overflow-x: auto; }
+  .slide-item { flex: 0 0 144px; }
+}
 </style>

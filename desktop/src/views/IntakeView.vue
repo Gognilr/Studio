@@ -553,4 +553,32 @@ function onProviderChange(event: Event) {
   position: relative;
   z-index: 2;
 }
+
+.intake-view {
+  grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+  gap: clamp(16px, 2vw, 30px);
+  padding: clamp(18px, 2.5vw, 36px) var(--window-gutter);
+  width: min(100%, 1600px);
+  margin-inline: auto;
+  align-items: start;
+  height: auto;
+  overflow: visible;
+}
+.deck-panel, .setup-panel {
+  min-width: 0;
+  gap: 22px;
+  padding: clamp(20px, 2.3vw, 34px);
+  box-shadow: var(--shadow-card);
+}
+.health-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.health-card { padding: 14px 12px; }
+.health-val { font-size: 22px; line-height: 1.3; }
+.slide-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 173px), 1fr)); gap: 14px; }
+.label-row, .missing-item, .speaker-actions, .cloud-actions { flex-wrap: wrap; gap: 8px 12px; }
+.field-label { white-space: nowrap; }
+.text-input, .select-input { min-height: 43px; background: var(--control-bg); }
+.advanced-toggle { min-height: 42px; }
+.speaker-box { padding: 14px; }
+@media (max-width: 870px) { .intake-view { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 550px) { .health-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

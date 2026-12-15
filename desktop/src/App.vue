@@ -365,6 +365,7 @@ onMounted(async () => {
     </main>
 
     <StatusFooter
+      :class="{ 'footer-at-start': activeSurface === 'start' }"
       :status-text="footerConfig.statusText"
       :status-tone="footerConfig.statusTone"
       :back-label="footerConfig.backLabel"

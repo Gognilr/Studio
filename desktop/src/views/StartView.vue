@@ -146,7 +146,7 @@ function stepLabel(step: string): string {
     <div class="hero-card">
       <div class="hero-copy">
         <BrandMark :size="36" with-ribbon />
-        <h1 id="start-hero-title" class="hero-title">把培训课件变成讲得清、听得懂的微课</h1>
+        <h1 id="start-hero-title" class="hero-title"><span>把培训课件变成</span><span>讲得清、听得懂的微课</span></h1>
         <p class="hero-sub">
           导入 PPTX，核对讲稿与发音，生成样片确认后再批量制作。全程离线配音，外发内容由你逐页授权。
         </p>
@@ -434,5 +434,81 @@ function stepLabel(step: string): string {
     grid-template-columns: 1fr;
     padding: var(--space-5);
   }
+}
+
+.start-view {
+  max-width: 1480px;
+  padding: clamp(26px, 4vw, 60px) var(--window-gutter) 40px;
+  gap: 32px;
+}
+.hero-card {
+  grid-template-columns: minmax(0, 1.22fr) minmax(360px, 1fr);
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  border-radius: 18px;
+  overflow: hidden;
+}
+.hero-copy {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  min-height: clamp(330px, 34vw, 444px);
+  padding: clamp(28px, 4vw, 64px);
+  background: #202c3b;
+  color: #f8f9fa;
+}
+.hero-copy :deep(svg) { flex-shrink: 0; }
+.hero-title {
+  max-width: 13em;
+  margin: 27px 0 16px;
+  font-size: clamp(32px, 3.6vw, 55px);
+  line-height: 1.17;
+  font-weight: 700;
+  letter-spacing: -0.045em;
+  text-wrap: balance;
+}
+.hero-sub { max-width: 33em; color: #d1dae4; font-size: 15px; line-height: 1.8; }
+.drop-zone {
+  min-width: 0;
+  align-self: stretch;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 12px;
+  margin: clamp(18px, 3.2vw, 50px);
+  padding: clamp(20px, 2.7vw, 40px);
+  text-align: left;
+  border-style: dashed;
+  border-color: var(--accent-border);
+  background: var(--surface-shell);
+}
+.drop-title { font-size: clamp(18px, 1.8vw, 23px); line-height: 1.45; }
+.drop-meta { max-width: 26em; font-size: 14px; line-height: 1.7; }
+.hero-actions {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 8px 12px;
+  margin-top: 14px;
+}
+.hero-actions .btn-primary { width: 100%; min-height: 48px; justify-content: flex-start; }
+.hero-actions .btn-ghost { padding-inline: 12px; }
+.resume-header { border-bottom: 1px solid var(--border-subtle); padding-bottom: 13px; }
+.resume-row { min-height: 76px; padding: 14px 18px; }
+.duplicate-actions { flex-wrap: wrap; gap: 12px; }
+@media (max-width: 840px) {
+  .hero-card { grid-template-columns: minmax(0, 1fr); }
+  .hero-copy { min-height: auto; padding: 26px; }
+  .hero-title { margin-top: 14px; max-width: 18em; }
+  .drop-zone { margin: 16px; padding: 20px; }
+}
+
+.hero-title { max-width: none; }
+.hero-title span { display: block; }
+.hero-title span + span { margin-top: 0.15em; }
+.hero-actions .btn-primary { justify-content: center; }
+@media (min-width: 841px) and (max-width: 1150px) {
+  .hero-title { font-size: clamp(30px, 3.25vw, 39px); }
 }
 </style>
