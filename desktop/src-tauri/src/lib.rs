@@ -822,13 +822,22 @@ async fn model_store_key(
 async fn model_authorize_scope(
     req: IpcRequest<OutboundScopeRequest>,
 ) -> Result<IpcResponse<ScopeGrant>, String> {
+    // Local confirmation only. Do not create a call, reserve usage, or touch the network.
+    if req.v != IPC_PROTOCOL_VERSION || req.body.task != "course_draft" {
+        return Ok(IpcResponse::failure(
+            "SCOPE_AUTH_FAILED",
+            "授权请求版本或任务不匹配",
+            false,
+            None,
+        ));
+    }
     match req.body.authorize() {
         Ok(grant) => Ok(IpcResponse::success(grant, None, None)),
         Err(e) => Ok(IpcResponse::failure(
             "SCOPE_AUTH_FAILED",
             e.to_string(),
             false,
-            Some("请至少勾选一页允许发送的内容"),
+            Some("请核对课件、页面范围、服务地址、模型和预算"),
         )),
     }
 }

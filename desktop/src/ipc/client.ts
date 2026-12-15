@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { scopeSha, serviceHost, type OutboundScopeRequest } from './scope';
 import {
   IPC_PROTOCOL_VERSION,
   type DraftCourse,
@@ -57,6 +58,7 @@ export interface VerifiedSpeakerProfileResult {
 }
 
 export interface ScopeGrantResult {
+  preview_only: true;
   scope_sha: string;
   provider: string;
   model: string;
@@ -441,7 +443,8 @@ export async function storeModelKey(
       req: makeRequest({ profile_id: profileId, base_url: baseUrl, raw_secret: rawSecret }),
     });
   }
-  if (!baseUrl.startsWith('https://')) {
+  const host = serviceHost(baseUrl);
+  if (!host || !rawSecret.trim()) {
     return {
       ok: false,
       error: {
@@ -456,30 +459,23 @@ export async function storeModelKey(
       },
     };
   }
-  const tail = rawSecret.trim().slice(-4) || '****';
+  const tail = rawSecret.trim().length > 4 ? rawSecret.trim().slice(-4) : '****';
   return {
     ok: true,
     revision: null,
     draft_seq: null,
     data: {
       profile_id: profileId,
-      bound_host: baseUrl.replace(/^https:\/\//, '').split('/')[0] ?? '',
+      bound_host: host,
       masked_hint: `****${tail}`,
       key_fingerprint: 'browser-preview-fp',
     },
   };
 }
 
-export async function authorizeOutboundScope(payload: {
-  provider: string;
-  model: string;
-  task: string;
-  pages: Array<{ page: number; include_text: boolean; include_image: boolean }>;
-  glossary_terms: string[];
-  max_calls: number;
-  max_retries: number;
-  budget_usd_cents: number;
-}): Promise<IpcResponse<ScopeGrantResult>> {
+export async function authorizeOutboundScope(
+  payload: OutboundScopeRequest
+): Promise<IpcResponse<ScopeGrantResult>> {
   if (isTauriRuntime()) {
     return invoke<IpcResponse<ScopeGrantResult>>('model_authorize_scope', {
       req: makeRequest(payload),
@@ -490,7 +486,8 @@ export async function authorizeOutboundScope(payload: {
     revision: null,
     draft_seq: null,
     data: {
-      scope_sha: `preview-sha-${payload.provider}-${payload.pages.length}`,
+      preview_only: true,
+      scope_sha: await scopeSha(payload),
       provider: payload.provider,
       model: payload.model,
       revoked: false,

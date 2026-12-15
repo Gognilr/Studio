@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useImportSessionStore } from '../stores/session';
+import { serviceHost } from '../ipc/scope';
 
 const props = defineProps<{
   triggerEl: HTMLElement | null;
@@ -14,14 +15,24 @@ const emit = defineEmits<{
 const session = useImportSessionStore();
 const dialogRef = ref<HTMLElement | null>(null);
 
-const includedPagesCount = computed(
-  () => session.pageScopes.filter((p) => p.includeText || p.includeImage).length
+const includedTextCount = computed(
+  () => session.pageScopes.filter((p) => p.includeText).length
 );
+const slides = computed(() => new Map(session.slides.map((slide) => [slide.page, slide])));
+function previewImage(page: number) {
+  const slide = slides.value.get(page);
+  if (slide?.missingImage) return undefined;
+  return slide?.imageDataUrl?.startsWith('data:image/png;base64,') ? slide.imageDataUrl : undefined;
+}
+let closed = false;
 const includedImagesCount = computed(
   () => session.pageScopes.filter((p) => p.includeImage).length
 );
 
 function closeAndRestoreFocus() {
+  if (closed) return;
+  closed = true;
+  if (session.scopePending || session.scopeError) session.revokeScope();
   emit('close');
   props.triggerEl?.focus();
 }
@@ -33,8 +44,10 @@ function handleKeydown(e: KeyboardEvent) {
   }
 }
 
-function confirmScope() {
-  session.authorizeCurrentScope();
+async function confirmScope() {
+  if (closed || session.scopePending) return;
+  const confirmed = await session.authorizeCurrentScope();
+  if (!confirmed || closed || session.requiresCloudAuth) return;
   emit('authorized');
   closeAndRestoreFocus();
 }
@@ -45,6 +58,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  closed = true;
+  if (session.scopePending || session.scopeError) session.revokeScope();
   window.removeEventListener('keydown', handleKeydown);
 });
 </script>
@@ -63,7 +78,10 @@ onBeforeUnmount(() => {
         <div>
           <h2 id="scope-preview-title" class="modal-title">外发内容范围预览</h2>
           <p class="modal-sub">
-            提供方：{{ session.scriptSource }} · 预算上限 ${{ session.budgetUsd.toFixed(2) }} · 最大调用 {{ session.maxCalls }} 次
+            {{ session.scriptSource }} · {{ session.modelName }} · {{ serviceHost(session.modelBaseUrl) ? session.modelBaseUrl : '地址不符合要求' }}
+          </p>
+          <p class="modal-sub">
+            预算上限 {{ Number.isFinite(session.budgetUsd) ? '$' + session.budgetUsd.toFixed(2) : '未设置' }} · 最多调用 {{ session.maxCalls }} 次（每次至多重试 1 次，计入总数）
           </p>
         </div>
         <button type="button" class="btn-ghost" aria-label="关闭范围预览" @click="closeAndRestoreFocus">
@@ -73,24 +91,43 @@ onBeforeUnmount(() => {
 
       <div class="modal-body">
         <div class="scope-summary">
-          <span>本次将发送 <strong class="tabular-nums">{{ includedPagesCount }}</strong> 页文本，其中 <strong class="tabular-nums">{{ includedImagesCount }}</strong> 页附带页面图片。</span>
-          <span class="status-pill demo">M1 仅本地模拟授权，不发起真实网络请求</span>
+          <span>{{ session.deckFileName }} · 文字及备注 {{ includedTextCount }} 页 · 图片 {{ includedImagesCount }} 页</span>
+          <span class="status-pill demo">仅在本机确认范围，未启用外发</span>
+          <details>
+            <summary>查看附加内容</summary>
+            <p>授课对象：{{ session.audience || '未填写' }} · 方式：{{ session.teachingStyle }}</p>
+            <p>附加要求：{{ session.extraRequirements || '无' }}</p>
+            <p>保护术语：{{ session.glossaryTerms || '无' }}</p>
+          </details>
         </div>
 
+        <p v-if="session.scopeError || session.scopeIssue" class="status-pill warn" role="alert">
+          {{ session.scopeError || session.scopeIssue }}
+        </p>
         <ul class="scope-list">
           <li v-for="item in session.pageScopes" :key="item.page" class="scope-row">
             <div class="scope-page">
               <span class="tabular-nums page-tag">P{{ item.page }}</span>
-              <span class="scope-title" :title="item.title">{{ item.title }}</span>
+              <details>
+                <summary class="scope-title" :title="item.title">{{ item.title }}</summary>
+                <template v-if="item.includeText">
+                  <p>{{ slides.get(item.page)?.bodyText }}</p>
+                  <p>备注：{{ slides.get(item.page)?.sourceNotes || '无' }}</p>
+                </template>
+                <img v-if="item.includeImage && previewImage(item.page)" :src="previewImage(item.page)"
+                     width="240" :alt="`第 ${item.page} 页预览`" />
+              </details>
             </div>
             <div class="scope-toggles">
               <label class="toggle-chip">
-                <input v-model="item.includeText" type="checkbox" />
-                <span>发文字</span>
+                <input v-model="item.includeText" type="checkbox" :disabled="session.scopePending"
+                       :aria-label="`第 ${item.page} 页文字及备注`" />
+                <span>文字</span>
               </label>
               <label class="toggle-chip">
-                <input v-model="item.includeImage" type="checkbox" />
-                <span>发图片</span>
+                <input v-model="item.includeImage" type="checkbox" :disabled="session.scopePending || (!previewImage(item.page) && !item.includeImage)"
+                       :aria-label="`第 ${item.page} 页图片`" />
+                <span>图片</span>
               </label>
             </div>
           </li>
@@ -98,16 +135,19 @@ onBeforeUnmount(() => {
       </div>
 
       <footer class="modal-footer">
+        <button v-if="session.lastScopeSha" type="button" class="btn-ghost" @click="session.revokeScope()">
+          撤回本次确认
+        </button>
         <button type="button" class="btn-secondary" @click="closeAndRestoreFocus">
           取消
         </button>
         <button
           type="button"
           class="btn-primary"
-          :disabled="includedPagesCount === 0"
+          :disabled="session.scopePending || !!session.scopeIssue"
           @click="confirmScope"
         >
-          确认范围并保存
+          {{ session.scopePending ? '正在核对…' : '在本机确认范围' }}
         </button>
       </footer>
     </div>

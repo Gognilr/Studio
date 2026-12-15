@@ -17,6 +17,10 @@ pub enum BudgetError {
     UnknownPricingNotZero,
     #[error("in-flight request '{0}' is unresolved and cannot be auto-retried")]
     AmbiguousInFlight(String),
+    #[error("usage must match the active request and its original reservation")]
+    InvalidReservation,
+    #[error("cost is not representable")]
+    CostOverflow,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,36 +65,49 @@ impl BudgetLedger {
         if let Some(active) = &self.in_flight_request_id {
             return Err(BudgetError::AmbiguousInFlight(active.clone()));
         }
+        if request_id.trim().is_empty() || self.reserved_cents != 0 {
+            return Err(BudgetError::InvalidReservation);
+        }
         if self.calls_used >= self.max_calls {
             return Err(BudgetError::MaxCallsExceeded(self.max_calls));
         }
         let worst = est
             .worst_case_cents
             .ok_or(BudgetError::UnknownPricingNotZero)?;
-        if self.spent_cents + self.reserved_cents + worst > self.cap_cents {
+        if self.spent_cents > self.cap_cents || worst > self.cap_cents - self.spent_cents {
             return Err(BudgetError::BudgetExceeded {
-                reserved_cents: self.spent_cents + self.reserved_cents,
+                reserved_cents: self.spent_cents,
                 requested_cents: worst,
                 cap_cents: self.cap_cents,
             });
         }
-        self.reserved_cents += worst;
+        self.reserved_cents = worst;
         self.calls_used += 1;
         self.in_flight_request_id = Some(request_id.to_string());
         Ok(worst)
     }
 
     /// Settles an in-flight call. Unknown actual cost is tracked explicitly, never coerced to $0.
-    pub fn settle(&mut self, reserved: u64, usage: &UsageRecord) {
-        self.reserved_cents = self.reserved_cents.saturating_sub(reserved);
-        self.in_flight_request_id = None;
-        match usage.actual_cents {
-            Some(c) => self.spent_cents += c,
-            None => {
-                self.unknown_cost_events += 1;
-                // Retain worst-case reservation in spent ceiling conservatively
-                self.spent_cents += reserved;
-            }
+    pub fn settle(&mut self, reserved: u64, usage: &UsageRecord) -> Result<(), BudgetError> {
+        if self.in_flight_request_id.as_deref() != Some(usage.request_id.as_str())
+            || reserved != self.reserved_cents
+        {
+            return Err(BudgetError::InvalidReservation);
         }
+        // Do not release the hold on an ambiguous or overflowing settlement.
+        let spent = self
+            .spent_cents
+            .checked_add(usage.actual_cents.unwrap_or(reserved))
+            .ok_or(BudgetError::CostOverflow)?;
+        if usage.actual_cents.is_none() {
+            self.unknown_cost_events = self
+                .unknown_cost_events
+                .checked_add(1)
+                .ok_or(BudgetError::CostOverflow)?;
+        }
+        self.spent_cents = spent;
+        self.reserved_cents = 0;
+        self.in_flight_request_id = None;
+        Ok(())
     }
 }

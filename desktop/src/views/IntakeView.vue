@@ -160,9 +160,9 @@ function onProviderChange(event: Event) {
           当前处于脱机模式，仅使用本机已有稿。
         </div>
         <div v-else-if="session.scriptSource !== 'local_notes'" class="cloud-gate">
-          <span v-if="!session.hasApiKey" class="status-pill warn">未配置 Key · 可以继续使用本地讲稿</span>
-          <span v-else-if="session.requiresCloudAuth" class="status-pill warn">需先确认发送范围</span>
-          <span v-else class="status-pill ok">已授权本次发送范围</span>
+          <span v-if="session.requiresCloudAuth" class="status-pill warn">需在本机确认范围 · 未启用外发</span>
+          <span v-else class="status-pill ok">已在本机确认范围 · 未发送</span>
+          <span v-if="!session.hasApiKey" class="field-hint">未配置 Key，可继续使用本地讲稿。</span>
           <div class="cloud-actions">
             <button
               type="button"

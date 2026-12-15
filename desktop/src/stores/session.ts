@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
+import { buildScope, scopeProblem, scopeSha, serviceHost, type ScopeDraft } from '../ipc/scope';
 import {
   createDemoSlides,
   createDemoSpeakers,
@@ -34,16 +35,6 @@ export interface PageScopeOption {
   title: string;
   includeText: boolean;
   includeImage: boolean;
-}
-
-export interface SendAuditRecord {
-  id: string;
-  at: string;
-  provider: string;
-  pagesIncluded: number;
-  imagesIncluded: number;
-  scopeSha?: string;
-  mode: 'demo_simulated' | 'real';
 }
 
 export const useImportSessionStore = defineStore('importSession', () => {
@@ -87,13 +78,19 @@ export const useImportSessionStore = defineStore('importSession', () => {
   const maskedKeyHint = ref('未配置');
   const budgetUsd = ref(1.5);
   const maxCalls = ref(20);
-  const connectionTestStatus = ref<'idle' | 'ok' | 'missing_key'>('idle');
+  const connectionTestStatus = ref<'idle' | 'metadata' | 'missing_key'>('idle');
+  const keyPending = ref(false);
+  let keyEpoch = 0;
 
-  // Scope authorization (reset whenever provider changes!)
+  // A scope grant is volatile and never a send receipt. No dispatch exists in this build.
   const pageScopes = ref<PageScopeOption[]>([]);
   const authorizedProvider = ref<ScriptSourceProvider | null>(null);
   const lastScopeSha = ref<string | null>(null);
-  const sendRecords = ref<SendAuditRecord[]>([]);
+  const sendRecords: readonly never[] = Object.freeze([]);
+  const scopePending = ref(false);
+  const scopeError = ref<string | null>(null);
+  const confirmedSha = ref<string | null>(null);
+  let scopeEpoch = 0;
   const lastBackendError = ref<string | null>(null);
 
   // Accessibility preference
@@ -112,10 +109,50 @@ export const useImportSessionStore = defineStore('importSession', () => {
   const chartPages = computed(() => slides.value.filter((s) => s.hasChart));
   const staticizedPages = computed(() => slides.value.filter((s) => s.hasStaticizedAnimation));
 
+  // Snapshot only selected data. Copy primitives before any asynchronous hashing
+  // so in-place page edits cannot change the request while it is being checked.
+  const scopeDraft = computed<ScopeDraft | null>(() => {
+    if (offlineMode.value || scriptSource.value === 'local_notes' || readOnly.value ||
+        !deckLoaded.value || parsing.value || voiceOnlyMode.value || sourceMissing.value ||
+        !parsedPages.value || slides.value.length !== parsedPages.value ||
+        pageScopes.value.length !== parsedPages.value) return null;
+    const pages: ScopeDraft['pages'] = [];
+    for (const [index, policy] of pageScopes.value.entries()) {
+      const slide = slides.value[index];
+      if (!slide || policy.page !== slide.page || policy.title !== slide.title ||
+          typeof policy.includeText !== 'boolean' || typeof policy.includeImage !== 'boolean') return null;
+      pages.push({
+        page: policy.page,
+        text: policy.includeText ? [slide.title, slide.bodyText, slide.sourceNotes] : null,
+        image: policy.includeImage ? (slide.missingImage ? '' : slide.imageDataUrl ?? '') : null,
+      });
+    }
+    return {
+      demo: demoMode.value, source: deckSha256.value, provider: scriptSource.value,
+      baseUrl: modelBaseUrl.value, model: modelName.value, audience: audience.value,
+      teachingStyle: teachingStyle.value, requirements: extraRequirements.value,
+      glossary: glossaryTerms.value, maxCalls: maxCalls.value, budgetUsd: budgetUsd.value, pages,
+    };
+  });
+  const scopeIssue = computed(() => keyPending.value ? '正在核对密钥信息。' : scopeProblem(scopeDraft.value));
   const requiresCloudAuth = computed(() => {
     if (offlineMode.value || scriptSource.value === 'local_notes') return false;
-    return authorizedProvider.value !== scriptSource.value;
+    // Restoring public fields alone must never reconstitute approval.
+    return !!scopeIssue.value || !confirmedSha.value || confirmedSha.value !== lastScopeSha.value ||
+      authorizedProvider.value !== scriptSource.value;
   });
+
+  function revokeScope() {
+    scopeEpoch++;
+    scopePending.value = false;
+    scopeError.value = null;
+    confirmedSha.value = lastScopeSha.value = null;
+    authorizedProvider.value = null;
+  }
+
+  // Synchronous invalidation catches A -> B -> A mutations in the same tick.
+  watch([scopeDraft, sourceSlug, deckSnapshotPath], revokeScope, { flush: 'sync' });
+  watch([scriptSource, modelBaseUrl, offlineMode], clearKeyStatus, { flush: 'sync' });
 
   function resetProject() {
     generation++;
@@ -135,9 +172,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     speakerDeferred.value = false;
     speakers.value = speakers.value.filter((s) => !s.id.startsWith('spk-demo-'));
     pageScopes.value = [];
-    authorizedProvider.value = null;
-    lastScopeSha.value = null;
-    sendRecords.value = [];
+    revokeScope();
     lastBackendError.value = null;
   }
 
@@ -173,7 +208,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
       page: s.page,
       title: s.title,
       includeText: true,
-      includeImage: s.hasChart,
+      includeImage: s.hasChart && !!s.imageDataUrl && !s.missingImage,
     }));
   }
 
@@ -339,14 +374,10 @@ export const useImportSessionStore = defineStore('importSession', () => {
     duplicateConflict.value = null;
   }
 
-  /**
-   * Switching model provider immediately clears prior send-scope authorization (ZK-06).
-   */
   function setScriptSource(provider: ScriptSourceProvider) {
+    if (offlineMode.value && provider !== 'local_notes') return;
     if (scriptSource.value !== provider) {
       scriptSource.value = provider;
-      authorizedProvider.value = null;
-      lastScopeSha.value = null;
       if (provider === 'deepseek') {
         modelBaseUrl.value = 'https://api.deepseek.com/v1';
         modelName.value = 'deepseek-chat';
@@ -359,88 +390,80 @@ export const useImportSessionStore = defineStore('importSession', () => {
 
   function setOfflineMode(val: boolean) {
     offlineMode.value = val;
-    if (val) {
-      scriptSource.value = 'local_notes';
-      authorizedProvider.value = null;
-      lastScopeSha.value = null;
-    }
+    if (val) scriptSource.value = 'local_notes';
   }
 
-  function replaceApiKey(newKey: string) {
-    const trimmed = newKey.trim();
-    if (!trimmed) return;
-    hasApiKey.value = true;
-    // Never retain or expose the raw key in store state
-    maskedKeyHint.value = `已保存（尾号 ${trimmed.slice(-4)}）`;
+  function clearKeyStatus() {
+    keyEpoch++;
+    keyPending.value = hasApiKey.value = false;
+    maskedKeyHint.value = '未配置';
     connectionTestStatus.value = 'idle';
-    lastBackendError.value = null;
+  }
 
-    if (isTauriRuntime()) {
-      void storeModelKey(scriptSource.value, modelBaseUrl.value, trimmed).then((res) => {
-        if (res.ok) {
-          maskedKeyHint.value = `已保存（${res.data.masked_hint} · ${res.data.bound_host}）`;
-        } else {
-          hasApiKey.value = false;
-          maskedKeyHint.value = '配置失败';
-          lastBackendError.value = res.error.message;
-        }
-      });
+  async function replaceApiKey(newKey: string): Promise<boolean> {
+    if (!newKey.trim() || keyPending.value || offlineMode.value || scriptSource.value === 'local_notes') return false;
+    clearKeyStatus();
+    revokeScope();
+    const host = serviceHost(modelBaseUrl.value);
+    if (!host) {
+      maskedKeyHint.value = '请检查 HTTPS 服务地址';
+      return false;
     }
+    const ticket = keyEpoch;
+    keyPending.value = true;
+    try {
+      const res = await storeModelKey(scriptSource.value, modelBaseUrl.value, newKey.trim());
+      if (ticket !== keyEpoch) return false;
+      if (res.ok === true && res.data.profile_id === scriptSource.value && res.data.bound_host === host) {
+        hasApiKey.value = true;
+        maskedKeyHint.value = '已核对配置 · ' + host + '（仅本次会话）';
+        return true;
+      }
+    } catch {
+      // Never render an IPC exception or raw secret in settings.
+    } finally {
+      if (ticket === keyEpoch) {
+        keyPending.value = false;
+        if (!hasApiKey.value) maskedKeyHint.value = '未能核对密钥信息';
+      }
+    }
+    return false;
   }
 
   function testModelConnection() {
-    if (!hasApiKey.value) {
-      connectionTestStatus.value = 'missing_key';
-      return false;
-    }
-    connectionTestStatus.value = 'ok';
-    return true;
+    if (offlineMode.value || keyPending.value) return;
+    connectionTestStatus.value = hasApiKey.value ? 'metadata' : 'missing_key';
   }
 
-  function authorizeCurrentScope() {
-    authorizedProvider.value = scriptSource.value;
-    const includedPages = pageScopes.value.filter((p) => p.includeText || p.includeImage).length;
-    const includedImages = pageScopes.value.filter((p) => p.includeImage).length;
-    const recordId = `rec-${Date.now()}`;
-    sendRecords.value.unshift({
-      id: recordId,
-      at: new Date().toISOString().slice(11, 19),
-      provider: scriptSource.value,
-      pagesIncluded: includedPages,
-      imagesIncluded: includedImages,
-      mode: isTauriRuntime() ? 'real' : 'demo_simulated',
-    });
-
-    if (isTauriRuntime()) {
-      const terms = glossaryTerms.value
-        .split(/[,，\n]+/)
-        .map((t) => t.trim())
-        .filter(Boolean);
-      const ticket = generation;
-      void authorizeOutboundScope({
-        provider: scriptSource.value,
-        model: modelName.value,
-        task: 'course_draft',
-        pages: pageScopes.value.map((p) => ({
-          page: p.page,
-          include_text: p.includeText,
-          include_image: p.includeImage,
-        })),
-        glossary_terms: terms,
-        max_calls: maxCalls.value,
-        max_retries: 2,
-        budget_usd_cents: Math.round(budgetUsd.value * 100),
-      }).then((res) => {
-        if (generation !== ticket) return;
-        if (res.ok) {
-          lastScopeSha.value = res.data.scope_sha;
-          const target = sendRecords.value.find((r) => r.id === recordId);
-          if (target) target.scopeSha = res.data.scope_sha;
-        } else {
-          authorizedProvider.value = null;
-          lastBackendError.value = res.error.message;
-        }
-      });
+  async function authorizeCurrentScope(): Promise<boolean> {
+    if (scopePending.value) return false;
+    revokeScope();
+    const snapshot = scopeDraft.value;
+    if (!snapshot || scopeIssue.value) return false;
+    const ticket = scopeEpoch;
+    const project = generation;
+    const current = () => ticket === scopeEpoch && project === generation && snapshot === scopeDraft.value;
+    scopePending.value = true;
+    try {
+      const request = await buildScope(snapshot, current);
+      const expected = await scopeSha(request);
+      if (!current()) return false;
+      const res = await authorizeOutboundScope(request);
+      if (!current()) return false;
+      if (res.ok !== true || res.data.preview_only !== true || res.data.revoked !== false ||
+          res.data.provider !== snapshot.provider || res.data.model !== snapshot.model ||
+          res.data.scope_sha !== expected) {
+        scopeError.value = '未取得匹配的本机授权，请核对范围后重试。没有发送任何内容。';
+        return false;
+      }
+      confirmedSha.value = lastScopeSha.value = expected;
+      authorizedProvider.value = scriptSource.value;
+      return true;
+    } catch {
+      if (current()) scopeError.value = '本机授权校验失败，请重试。没有发送任何内容。';
+      return false;
+    } finally {
+      if (ticket === scopeEpoch) scopePending.value = false;
     }
   }
 
@@ -552,6 +575,11 @@ export const useImportSessionStore = defineStore('importSession', () => {
     budgetUsd,
     maxCalls,
     connectionTestStatus,
+    keyPending,
+    scopePending,
+    scopeError,
+    scopeIssue,
+    revokeScope,
     pageScopes,
     authorizedProvider,
     lastScopeSha,

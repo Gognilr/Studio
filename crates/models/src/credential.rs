@@ -5,8 +5,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CredentialError {
-    #[error("only HTTPS endpoints are permitted (got: {0})")]
-    InsecureUrl(String),
+    #[error("expected an HTTPS service URL without credentials, query or fragment")]
+    InsecureUrl,
     #[error("offline mode is enabled; remote endpoint probes are forbidden")]
     OfflineModeForbidden,
     #[error("credential not bound for host '{0}'")]
@@ -42,22 +42,31 @@ impl CredentialVault {
 
     /// Validates HTTPS base URL and extracts normalized host.
     pub fn extract_https_host(base_url: &str) -> Result<String, CredentialError> {
-        let trimmed = base_url.trim();
-        let rest = trimmed
+        // Match the URL parser used by the WebView. Reject ambiguous spellings
+        // before normalization, and never include the submitted URL in errors.
+        let rest = base_url
             .strip_prefix("https://")
-            .ok_or_else(|| CredentialError::InsecureUrl(base_url.to_string()))?;
-        let host = rest
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if host.is_empty() || host.contains('@') {
-            return Err(CredentialError::InsecureUrl(base_url.to_string()));
+            .ok_or(CredentialError::InsecureUrl)?;
+        if rest.starts_with('/')
+            || base_url.contains(['@', '\\'])
+            || base_url
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(CredentialError::InsecureUrl);
         }
-        Ok(host)
+        let url = url::Url::parse(base_url).map_err(|_| CredentialError::InsecureUrl)?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.port() == Some(0)
+        {
+            return Err(CredentialError::InsecureUrl);
+        }
+        url.host_str()
+            .map(str::to_owned)
+            .ok_or(CredentialError::InsecureUrl)
     }
 
     pub fn store_key(
@@ -71,7 +80,7 @@ impl CredentialVault {
         if secret.is_empty() {
             return Err(CredentialError::EmptySecret);
         }
-        let tail = if secret.len() >= 4 {
+        let tail = if secret.is_ascii() && secret.len() > 4 {
             &secret[secret.len() - 4..]
         } else {
             "****"

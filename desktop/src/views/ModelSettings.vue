@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useImportSessionStore } from '../stores/session';
 
 const props = defineProps<{
@@ -15,6 +15,11 @@ const dialogRef = ref<HTMLElement | null>(null);
 const newKeyInput = ref('');
 const diagnosticExported = ref(false);
 
+// A draft secret must not follow a switch to a different endpoint or profile.
+watch(() => [session.offlineMode, session.scriptSource, session.modelBaseUrl], () => {
+  newKeyInput.value = '';
+}, { flush: 'sync' });
+
 function closeAndRestoreFocus() {
   emit('close');
   props.triggerEl?.focus();
@@ -29,7 +34,7 @@ function handleKeydown(e: KeyboardEvent) {
 
 function handleSaveKey() {
   if (!newKeyInput.value.trim()) return;
-  session.replaceApiKey(newKeyInput.value);
+  void session.replaceApiKey(newKeyInput.value);
   newKeyInput.value = '';
 }
 
@@ -56,7 +61,7 @@ onBeforeUnmount(() => {
       <header class="modal-header">
         <div>
           <h2 id="model-settings-title" class="modal-title">模型与系统设置</h2>
-          <p class="modal-sub">仅展示密钥脱敏状态，不回显原始 Key；脱机模式自动隐藏云端配置。</p>
+          <p class="modal-sub">仅做本机核对，不连接模型服务。更换地址、模型或预算后需重新确认范围。</p>
         </div>
         <button type="button" class="btn-ghost" aria-label="关闭设置" @click="closeAndRestoreFocus">
           关闭
@@ -98,7 +103,7 @@ onBeforeUnmount(() => {
 
           <div class="field-group">
             <label class="field-label" for="ms-key">
-              API Key 替换（当前：{{ session.maskedKeyHint }}）
+              API Key（{{ session.keyPending ? '正在核对' : session.maskedKeyHint }}）
             </label>
             <div class="key-row">
               <input
@@ -107,17 +112,18 @@ onBeforeUnmount(() => {
                 type="password"
                 autocomplete="off"
                 class="text-input"
-                placeholder="输入新 Key 后点击替换，保存后不回显原文"
+                :disabled="session.keyPending || session.scriptSource === 'local_notes'"
+                :placeholder="session.scriptSource === 'local_notes' ? '请先选择云端讲稿来源' : '仅本机核对，不保存 Key 原文'"
               />
-              <button type="button" class="btn-secondary" @click="handleSaveKey">
-                替换 Key
+              <button type="button" class="btn-secondary" :disabled="session.keyPending || !newKeyInput.trim()" @click="handleSaveKey">
+                核对 Key
               </button>
-              <button type="button" class="btn-secondary" @click="session.testModelConnection()">
-                测试连接
+              <button type="button" class="btn-secondary" :disabled="session.keyPending" @click="session.testModelConnection()">
+                查看配置状态
               </button>
             </div>
-            <span v-if="session.connectionTestStatus === 'ok'" class="status-pill ok">
-              模拟连通性校验通过（M1 夹具）
+            <span v-if="session.connectionTestStatus === 'metadata'" class="status-pill demo">
+              仅已核对本机配置，未验证服务连通性或 Key 有效性。
             </span>
             <span v-else-if="session.connectionTestStatus === 'missing_key'" class="status-pill warn">
               尚未配置 Key，可先使用本机已有稿
@@ -127,7 +133,7 @@ onBeforeUnmount(() => {
           <div class="field-grid">
             <div class="field-group">
               <label class="field-label" for="ms-budget">单课预算上限（USD）</label>
-              <input id="ms-budget" v-model.number="session.budgetUsd" type="number" step="0.1" min="0.1" class="text-input tabular-nums" />
+              <input id="ms-budget" v-model.number="session.budgetUsd" type="number" step="0.01" min="0.01" class="text-input tabular-nums" />
             </div>
             <div class="field-group">
               <label class="field-label" for="ms-calls">最大调用次数</label>
@@ -136,13 +142,11 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="field-group">
-            <span class="field-label">近期外发记录（{{ session.sendRecords.length }}）</span>
-            <ul v-if="session.sendRecords.length > 0" class="audit-list">
-              <li v-for="rec in session.sendRecords" :key="rec.id" class="audit-item tabular-nums">
-                {{ rec.at }} · {{ rec.provider }} · {{ rec.pagesIncluded }} 页（含图 {{ rec.imagesIncluded }}）
-              </li>
-            </ul>
-            <p v-else class="muted">暂无外发记录。</p>
+            <span class="field-label">外发记录（{{ session.sendRecords.length }}）</span>
+            <p class="muted">未启用外发。确认范围不会发送内容，也不会生成发送回执。</p>
+            <p v-if="session.lastScopeSha && !session.requiresCloudAuth" class="muted">
+              已在本机确认本次范围 · {{ session.scriptSource }} · {{ session.modelName }} · {{ session.lastScopeSha.slice(0, 12) }}
+            </p>
           </div>
         </template>
 

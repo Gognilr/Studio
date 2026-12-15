@@ -111,13 +111,16 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
     await revokeSpeaker('spk-1');
     await storeModelKey('deepseek', 'https://api.deepseek.com/v1', 'sk-test-9999');
     await authorizeOutboundScope({
+      source_sha256: 'a'.repeat(64),
       provider: 'deepseek',
+      base_url: 'https://api.deepseek.com/v1',
       model: 'deepseek-chat',
       task: 'course_draft',
-      pages: [{ page: 1, include_text: true, include_image: false }],
-      glossary_terms: ['MCP'],
+      context_sha256: 'b'.repeat(64),
+      pages: [{ page: 1, include_text: true, include_image: false,
+        text_sha256: 'c'.repeat(64), image_sha256: null }],
       max_calls: 10,
-      max_retries: 2,
+      max_retries: 1,
       budget_usd_cents: 100,
     });
     await importMarkdownScript({

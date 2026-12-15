@@ -60,9 +60,10 @@ describe('M1 Interactive Flows (ZK-05 to ZK-08)', () => {
     expect(session.requiresCloudAuth).toBe(true);
     expect(session.sendRecords).toHaveLength(0);
 
-    session.authorizeCurrentScope();
+    expect(await session.authorizeCurrentScope()).toBe(true);
     expect(session.requiresCloudAuth).toBe(false);
-    expect(session.sendRecords).toHaveLength(1);
+    expect(session.sendRecords).toHaveLength(0); // Local confirmation is not a dispatch.
+    expect(session.lastScopeSha).toMatch(/^[0-9a-f]{64}$/);
 
     // Switching provider again immediately revokes prior authorization
     session.setScriptSource('openai_compatible');
