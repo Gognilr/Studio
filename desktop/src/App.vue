@@ -196,11 +196,32 @@ function handleJumpToScriptUnit(unitId: string) {
 
 const footerConfig = computed(() => {
   if (activeSurface.value === 'start') {
+    const probe = studio.probe;
+    const capabilities = probe?.capabilities ?? [];
+    const unavailable = capabilities.filter(({ status }) => status === 'missing' || status === 'degraded');
+    const unchecked = capabilities.length === 0 || capabilities.some(({ status }) => status !== 'ok');
+    const projectCount = `项目数 ${studio.projects.length}`;
+    const statusText = !probe
+      ? '正在检查环境，可选择 PPTX 开始新课程'
+      : probe.read_only_store
+        ? `本机库以只读方式打开 · ${projectCount}`
+        : studio.runtimeMode === 'browser_preview'
+          ? `浏览器预览 · 未验证本机功能 · ${projectCount}`
+          : unavailable.length
+            ? `${unavailable.length} 项环境能力不可用 · ${projectCount}`
+            : unchecked
+              ? `部分环境能力未验证 · ${projectCount}`
+              : `环境检查通过 · ${projectCount}`;
+    const statusTone = !probe || studio.runtimeMode === 'browser_preview'
+      ? ('normal' as const)
+      : probe.read_only_store || unavailable.length
+        ? ('warn' as const)
+        : unchecked
+          ? ('normal' as const)
+          : ('ok' as const);
     return {
-      statusText: studio.probe
-        ? `环境已就绪 · ${studio.probe.os}/${studio.probe.arch} · 项目数 ${studio.projects.length}`
-        : '准备就绪：拖入或选择 PPTX 开始新课程',
-      statusTone: 'ok' as const,
+      statusText,
+      statusTone,
       backLabel: '项目库与旧课迁移',
       primaryLabel: '载入示例课件',
       primaryDisabled: false,

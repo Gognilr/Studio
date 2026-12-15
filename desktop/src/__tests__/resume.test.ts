@@ -102,6 +102,30 @@ describe('Project entry points and receipt-driven persistence', () => {
     await flushPromises();
   }
 
+  it('reports known capability gaps and read-only state instead of claiming the runtime is ready', async () => {
+    const studio = useStudioStore();
+    const base = { app_version: 'test', os: 'windows', arch: 'x64', read_only_store: false };
+    studio.probe = { ...base, capabilities: [
+      { id: 'office', label: 'Office', level: 'degradable', status: 'not_probed', detail: '', repair_hint: '' },
+    ] };
+    await flushPromises();
+    expect(wrapper.get('.footer-status .status-dot').classes()).toContain('normal');
+    expect(wrapper.get('.footer-status .status-msg').text()).toContain('未验证');
+    const item = { id: 'voice', label: 'voice', level: 'degradable', status: 'missing', detail: '', repair_hint: '' };
+    studio.probe = { ...base, capabilities: [item] };
+    await flushPromises();
+    expect(wrapper.get('.footer-status .status-dot').classes()).toContain('warn');
+    expect(wrapper.get('.footer-status .status-msg').text()).toContain('1 项环境能力不可用');
+    studio.probe = { ...base, capabilities: [{ ...item, status: 'ok' }] };
+    await flushPromises();
+    expect(wrapper.get('.footer-status .status-dot').classes()).toContain('ok');
+    expect(wrapper.get('.footer-status .status-msg').text()).toContain('环境检查通过');
+    studio.probe = { ...base, read_only_store: true, capabilities: [{ ...item, status: 'ok' }] };
+    await flushPromises();
+    expect(wrapper.get('.footer-status .status-dot').classes()).toContain('warn');
+    expect(wrapper.get('.footer-status .status-msg').text()).toContain('只读');
+  });
+
   it('opens the real draft, not the launcher title or a demo, and queues mutations during Ctrl+S', async () => {
     await openRecent();
     const session = useImportSessionStore();
