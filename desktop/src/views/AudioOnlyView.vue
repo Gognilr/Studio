@@ -125,7 +125,7 @@ async function runStandalonePipeline() {
 </script>
 
 <template>
-  <section class="audio-only-view" aria-labelledby="audio-only-title">
+  <section class="audio-only-view studio-page" aria-labelledby="audio-only-title">
     <div class="header-row">
       <div>
         <h1 id="audio-only-title" class="step-title">独立配音工作台（无 PPT）</h1>
@@ -145,7 +145,8 @@ async function runStandalonePipeline() {
     </div>
 
     <div class="grid">
-      <div class="panel">
+      <div class="panel studio-panel">
+        <h2 class="panel-title">编辑讲稿</h2>
         <label class="label" for="audio-import">导入 UTF-8 文本（最多 30000 字）</label>
         <input id="audio-import" type="file" accept=".txt,text/plain" :disabled="running || !draft.ready" @change="loadText" />
         <label class="label" for="audio-script">完整讲稿（合成时按语义分段，导出保留原文）</label>
@@ -154,7 +155,7 @@ async function runStandalonePipeline() {
         <input id="audio-glossary" v-model="glossaryNote" :disabled="running || !draft.ready" placeholder="例如：MCP => M-C-P" type="text" class="input" />
       </div>
 
-      <div class="panel">
+      <div class="panel studio-panel">
         <h2 class="panel-title">原稿预览（{{ segments.length }} 行）</h2>
         <ol class="seg-list">
           <li v-for="(seg, idx) in segments" :key="idx" class="seg-item">{{ seg }}</li>
@@ -182,74 +183,26 @@ async function runStandalonePipeline() {
 </template>
 
 <style scoped>
-.audio-only-view {
-  padding: var(--space-5);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-}
-.header-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: var(--space-3);
-}
-.draft-status { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
-.draft-status.warn { color: var(--text-primary); }
-.step-title {
-  margin: 0;
-  font-size: var(--text-step);
-}
-.sub {
-  margin: 4px 0 0;
-  color: var(--text-secondary);
-  font-size: 13px;
-}
-.grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--space-5);
-}
-.panel {
-  background: var(--surface-panel);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-stage);
-  padding: var(--space-4);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-}
-.label,
-.panel-title {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-}
-.textarea,
-.input {
-  width: 100%;
-  padding: 8px 10px;
-  border-radius: var(--radius-input);
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-track);
-}
+.audio-only-view { --studio-page-max: 1340px; display: grid; align-content: start; }
+.header-row { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 8px 16px; }
+.header-row > div:first-child { flex: 1 1 340px; }
+.step-title { margin: 0; font-size: var(--text-step); line-height: 1.3; }
+.sub { margin: 6px 0 0; color: var(--text-secondary); }
+.draft-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 4px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-input); background: var(--surface-panel); color: var(--text-secondary); font-size: var(--text-aux); }
+.draft-status.warn { border-color: var(--status-warn-border); background: var(--status-warn-bg); color: var(--status-warn); }
+.grid { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); align-items: stretch; gap: 16px; }
+.panel { display: flex; flex-direction: column; gap: 10px; }
+.label, .panel-title { margin: 0; font-weight: 600; }
+.label { font-size: var(--text-aux); color: var(--text-secondary); }
+.panel-title { font-size: var(--text-heading); }
+.textarea, .input, #audio-import { width: 100%; min-width: 0; }
+.textarea, .input { min-height: 42px; padding: 8px 12px; border-radius: var(--radius-input); border: 1px solid var(--border-subtle); background: var(--surface-chrome); }
+.textarea { font-size: var(--text-script); line-height: 1.6; resize: vertical; }
+#audio-import::file-selector-button { padding: 6px 10px; margin-inline-end: 8px; color: var(--text-primary); background: var(--surface-panel); border: 1px solid var(--border-subtle); border-radius: var(--radius-input); }
 .result { overflow-wrap: anywhere; user-select: text; }
-.seg-list {
-  max-height: 42vh;
-  overflow: auto;
-  overflow-wrap: anywhere;
-  margin: 0;
-  padding-left: 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  font-size: 13px;
-}
-.action-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-3);
-  margin-top: auto;
-}
+.seg-list { max-height: 42vh; min-height: 100px; overflow-y: auto; overflow-wrap: anywhere; margin: 0; padding: 8px 12px 8px 34px; display: grid; align-content: start; gap: 6px; border-radius: var(--radius-input); background: var(--surface-chrome); }
+.seg-item { padding-block: 5px; }
+.seg-item + .seg-item { border-top: 1px solid var(--border-subtle); }
+.action-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-top: 12px; margin-top: auto; border-top: 1px solid var(--border-subtle); }
+@media (max-width: 810px) { .grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

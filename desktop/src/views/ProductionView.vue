@@ -12,8 +12,8 @@ const progressPercent = computed(() => {
 </script>
 
 <template>
-  <section class="production-view" aria-labelledby="prod-title">
-    <div v-if="!prod.isDemo" class="prod-card">
+  <section class="production-view studio-page" aria-labelledby="prod-title">
+    <div v-if="!prod.isDemo" class="prod-card studio-panel">
       <div class="prod-head">
         <div>
           <h1 id="prod-title" class="step-title">{{ prod.currentStage }}</h1>
@@ -24,7 +24,7 @@ const progressPercent = computed(() => {
       <div v-if="prod.lastPreservedNote" class="preserved-box" role="status">
         {{ prod.lastPreservedNote }}
       </div>
-      <p v-if="prod.lastBackendError" role="alert">{{ prod.lastBackendError }}</p>
+      <p v-if="prod.lastBackendError" class="backend-alert" role="alert">{{ prod.lastBackendError }}</p>
       <div class="control-row">
         <button type="button" class="btn-secondary" :disabled="prod.state === 'checking'" @click="prod.startBackendJob()">
           {{ prod.state === 'checking' ? '正在检查…' : '检查制作条件' }}
@@ -47,7 +47,7 @@ const progressPercent = computed(() => {
       </button>
     </div>
 
-    <div class="prod-card">
+    <div class="prod-card studio-panel">
       <div class="prod-head">
         <div>
           <h1 id="prod-title" class="step-title">{{ prod.currentStage }}</h1>
@@ -193,7 +193,7 @@ const progressPercent = computed(() => {
 
     <!-- Window Close Guard modal (ZK-08 / UI.md) -->
     <div v-if="prod.showCloseGuard" class="modal-backdrop" @click.self="prod.showCloseGuard = false">
-      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="close-guard-title">
+      <div class="modal-card modal-card--form" role="dialog" aria-modal="true" aria-labelledby="close-guard-title">
         <header class="modal-header">
           <h2 id="close-guard-title" class="modal-title">当前有活动制作任务</h2>
         </header>
@@ -215,147 +215,45 @@ const progressPercent = computed(() => {
 
 <style scoped>
 .production-view {
-  max-width: 920px;
-  width: 100%;
-  margin: 0 auto;
-  padding: var(--space-6);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
+  --studio-page-max: 1120px;
+  display: grid;
+  align-content: start;
 }
 
-.demo-disclaimer,
-.bg-banner {
+.demo-disclaimer, .bg-banner {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-  border-radius: var(--radius-stage);
-  background: var(--surface-panel);
-  border: 1px solid var(--border-subtle);
-  font-size: 13px;
-}
-
-.prod-card {
-  padding: var(--space-6);
-  border-radius: var(--radius-stage);
-  background: var(--surface-panel);
-  border: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-5);
-}
-
-.prod-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--space-3);
-}
-
-.step-title {
-  margin: 0;
-  font-size: var(--text-step);
-}
-
-.prod-sub {
-  margin: 6px 0 0;
-  font-size: 14px;
-  color: var(--text-secondary);
-}
-
-.progress-block {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-
-.progress-meta {
-  display: flex;
-  justify-content: space-between;
-  font-size: 13px;
-  color: var(--text-secondary);
-}
-
-.progress-track {
-  height: 10px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-track);
-  overflow: hidden;
-  position: relative;
-}
-
-.progress-fill {
-  height: 100%;
-  background: var(--accent-primary);
-  transition: width var(--motion-fast) var(--ease-standard);
-}
-
-.progress-indeterminate {
-  width: 35%;
-  height: 100%;
-  background: var(--accent-primary);
-  border-radius: var(--radius-pill);
-  opacity: 0.85;
-}
-
-.preserved-box {
-  padding: var(--space-3);
-  border-radius: var(--radius-input);
-  background: var(--status-ok-bg);
-  border: 1px solid var(--status-ok-border);
-  color: var(--status-ok);
-  font-size: 13px;
-}
-
-.control-row,
-.drill-bar {
-  display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
+  gap: 8px 16px;
+  padding: 12px 16px;
+  border-radius: var(--radius-stage);
+  background: var(--surface-active-cue);
+  border: 1px solid var(--accent-border);
+  color: var(--text-primary);
+  font-size: var(--text-aux);
 }
+.demo-disclaimer > span:last-child, .bg-banner > div { flex: 1 1 240px; }
+.demo-disclaimer > .status-pill { flex-shrink: 0; }
+.prod-card { display: grid; gap: 16px; align-content: start; }
+.prod-head { display: flex; align-items: flex-start; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; }
+.prod-head > div { flex: 1 1 190px; min-width: 0; }
+.step-title, .modal-title { margin: 0; }
+.step-title { font-size: var(--text-step); line-height: 1.3; }
+.modal-title { font-size: var(--text-heading); }
+.prod-sub, .muted { margin: 6px 0 0; color: var(--text-secondary); }
+.prod-sub { max-width: 66ch; }
 
-.drill-bar {
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--border-subtle);
-}
-
-.drill-label {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.details-panel {
-  padding: var(--space-4);
-  border-radius: var(--radius-input);
-  background: var(--surface-track);
-  border: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  font-size: 13px;
-}
-
-.fail-list {
-  margin: 6px 0 0;
-  padding-left: 18px;
-}
-
-.muted {
-  color: var(--text-secondary);
-  margin: 4px 0 0;
-}
-
-.modal-title {
-  margin: 0;
-  font-size: 18px;
-}
-
-.production-view { width: min(100%, 1430px); margin-inline: auto; padding: clamp(20px, 3vw, 44px) var(--window-gutter); }
-.control-row, .drill-bar { gap: 10px 14px; flex-wrap: wrap; }
-.control-row { padding-block: 8px; }
-.drill-bar { padding-block: 12px; }
-.modal-footer { flex-wrap: wrap; }
+.progress-block { display: grid; gap: 8px; }
+.progress-meta { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; font-size: var(--text-aux); color: var(--text-secondary); }
+.progress-track { height: 8px; border-radius: var(--radius-pill); background: var(--surface-track); overflow: hidden; }
+.progress-fill { height: 100%; background: var(--accent-primary); transition: width var(--motion-fast) var(--ease-standard); }
+.progress-indeterminate { width: 35%; height: 100%; border-radius: var(--radius-pill); background: var(--accent-primary); }
+.preserved-box, .backend-alert { margin: 0; padding: 10px 12px; border-radius: var(--radius-input); font-size: var(--text-aux); overflow-wrap: anywhere; }
+.preserved-box { border: 1px solid var(--status-ok-border); color: var(--status-ok); background: var(--status-ok-bg); }
+.backend-alert { border: 1px solid var(--status-warn-border); color: var(--status-warn); background: var(--status-warn-bg); }
+.control-row, .drill-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.drill-bar { padding-top: 12px; border-top: 1px solid var(--border-subtle); }
+.drill-label { font-size: var(--text-aux); font-weight: 600; color: var(--text-secondary); }
+.details-panel { padding: 12px 16px; border-radius: var(--radius-input); background: var(--surface-chrome); border: 1px solid var(--border-subtle); display: grid; gap: 8px; font-size: var(--text-aux); overflow-wrap: anywhere; }
+.fail-list { margin: 6px 0 0; padding-inline-start: 20px; }
 </style>

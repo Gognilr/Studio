@@ -46,11 +46,11 @@ async function handleInspectLegacy() {
 </script>
 
 <template>
-  <section class="library-view" aria-labelledby="lib-heading">
+  <section class="library-view studio-page" aria-labelledby="lib-heading">
     <div class="lib-head">
       <h1 id="lib-heading" class="step-title">项目库与旧课迁移</h1>
       <div class="lib-controls">
-        <input v-model="query" type="search" class="search" placeholder="搜索课程标题…" />
+        <input v-model="query" type="search" class="search" aria-label="搜索课程标题" placeholder="搜索课程标题…" />
         <label class="chk">
           <input v-model="showArchived" type="checkbox" />
           <span>显示已归档</span>
@@ -58,7 +58,7 @@ async function handleInspectLegacy() {
       </div>
     </div>
 
-    <div class="legacy-panel">
+    <div class="legacy-panel studio-panel">
       <div class="legacy-row">
         <label for="legacy-dir-input" class="legacy-label">旧版 / V3 课程目录（只读白名单核验）</label>
         <div class="legacy-input-group">
@@ -83,15 +83,15 @@ async function handleInspectLegacy() {
         <span class="status-pill demo">{{ legacyResult.format }} · {{ legacyResult.status }}</span>
         <span class="meta">{{ legacyResult.title }}：{{ legacyResult.explanation }}</span>
       </div>
-      <div v-else-if="legacyError" class="legacy-result">
+      <div v-else-if="legacyError" class="legacy-result" role="alert">
         <span class="status-pill warn">{{ legacyError }}</span>
       </div>
     </div>
 
     <div v-if="openError" class="legacy-result" role="alert">项目未打开：{{ openError }}</div>
-    <div v-if="filtered.length === 0" class="empty">暂无匹配项目。旧版课程请通过上方只读检查导入副本并重绑本机资源。</div>
+    <div v-if="filtered.length === 0" class="empty studio-panel">暂无匹配项目。旧版课程请通过上方只读检查导入副本并重绑本机资源。</div>
 
-    <ul v-else class="list">
+    <ul v-else class="list studio-panel">
       <li v-for="proj in filtered" :key="proj.id" class="row">
         <div class="info">
           <strong>{{ proj.title }}</strong>
@@ -106,101 +106,28 @@ async function handleInspectLegacy() {
 </template>
 
 <style scoped>
-.library-view {
-  padding: var(--space-5);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-}
-.lib-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: var(--space-3);
-}
-.step-title {
-  margin: 0;
-  font-size: var(--text-step);
-}
-.lib-controls {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-}
-.search {
-  padding: 6px 12px;
-  border-radius: var(--radius-input);
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-track);
-}
-.legacy-panel {
-  padding: var(--space-4);
-  border-radius: var(--radius-stage);
-  background: var(--surface-panel);
-  border: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-.legacy-row {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.legacy-label {
-  font-size: 13px;
-  font-weight: 600;
-}
-.legacy-input-group {
-  display: flex;
-  gap: var(--space-2);
-}
-.legacy-input {
-  flex: 1;
-}
-.legacy-result {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-  margin-top: 4px;
-}
-.chk {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-}
-.empty {
-  padding: var(--space-6);
-  border-radius: var(--radius-stage);
-  background: var(--surface-panel);
-  color: var(--text-secondary);
-}
-.list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-.row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--space-3) var(--space-4);
-  border-radius: var(--radius-stage);
-  background: var(--surface-panel);
-  border: 1px solid var(--border-subtle);
-}
-.info {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.meta {
-  font-size: 12px;
-  color: var(--text-secondary);
+.library-view { --studio-page-max: 1280px; display: grid; align-content: start; }
+.lib-head { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: 12px 16px; }
+.step-title { margin: 0; font-size: var(--text-step); line-height: 1.3; }
+.lib-controls, .legacy-input-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.search { min-width: 0; min-height: 42px; padding: 6px 12px; border-radius: var(--radius-input); border: 1px solid var(--border-subtle); background: var(--surface-panel); }
+.legacy-panel { display: grid; gap: 8px; }
+.legacy-row { display: grid; gap: 8px; }
+.legacy-label { font-size: 14px; font-weight: 600; }
+.legacy-input { flex: 1 1 240px; background: var(--surface-chrome); }
+.legacy-result { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; overflow-wrap: anywhere; }
+.legacy-result[role="alert"] { color: var(--status-warn); }
+.chk { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-aux); }
+.empty { color: var(--text-secondary); border-style: dashed; }
+.list { list-style: none; margin: 0; padding: 6px 16px; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 12px 0; }
+.row + .row { border-top: 1px solid var(--border-subtle); }
+.row > button { flex-shrink: 0; }
+.info, .meta { min-width: 0; overflow-wrap: anywhere; }
+.info { display: grid; gap: 4px; }
+.meta { font-size: var(--text-aux); color: var(--text-secondary); }
+@media (max-width: 560px) {
+  .lib-controls, .lib-controls .search { width: 100%; }
+  .legacy-input-group > button { margin-inline-start: auto; }
 }
 </style>

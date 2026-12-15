@@ -26,7 +26,7 @@ function sceneKindLabel(kind: string): string {
 </script>
 
 <template>
-  <section class="review-view" aria-labelledby="review-heading">
+  <section class="review-view studio-page" aria-labelledby="review-heading">
     <div v-if="!prod.canReview" class="alert-block" role="alert">
       <h1 id="review-heading" class="step-title">暂无可核验成片</h1>
       <span>没有当前版本的制作和机器检查回执，不能复核或交付。</span>
@@ -68,7 +68,7 @@ function sceneKindLabel(kind: string): string {
 
     <div class="review-grid">
       <!-- Left: Sorted Issue Queue -->
-      <div class="panel-box">
+      <div class="panel-box studio-panel">
         <div class="box-head">
           <h2 class="box-title">问题清单（按严重度排序）</h2>
           <span class="tabular-nums muted">阻塞未解决：{{ prod.unresolvedBlockingCount }}</span>
@@ -128,7 +128,7 @@ function sceneKindLabel(kind: string): string {
       </div>
 
       <!-- Right: Per-page Scene Strip (no one-click all-pass) -->
-      <div class="panel-box">
+      <div class="panel-box studio-panel">
         <div class="box-head">
           <h2 class="box-title">逐页场景复看</h2>
           <span class="tabular-nums muted">
@@ -166,171 +166,31 @@ function sceneKindLabel(kind: string): string {
 </template>
 
 <style scoped>
-.review-view {
-  padding: var(--space-5);
-  height: 100%;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-}
-
-.review-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--space-4);
-}
-
-.step-title {
-  margin: 0;
-  font-size: var(--text-step);
-}
-
-.review-sub {
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: var(--text-secondary);
-}
-
-.review-header-actions {
-  display: flex;
-  gap: var(--space-2);
-  flex-shrink: 0;
-}
-
-.alert-block {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: var(--space-3) var(--space-4);
-  border-radius: var(--radius-input);
-  border: 1px solid var(--status-block-border);
-  background: var(--status-block-bg);
-  color: var(--status-block);
-  font-size: 13px;
-}
-
-.seek-banner {
-  padding: var(--space-2) var(--space-4);
-  border-radius: var(--radius-input);
-  background: var(--surface-active-cue);
-  color: var(--accent-primary);
-  font-size: 13px;
-}
-
-.review-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--space-5);
-}
-
-.panel-box {
-  background: var(--surface-panel);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-stage);
-  padding: var(--space-4);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-}
-
-.box-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.box-title {
-  margin: 0;
-  font-size: 16px;
-}
-
-.issue-list,
-.scene-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-}
-
-.issue-card {
-  padding: var(--space-3);
-  border-radius: var(--radius-input);
-  background: var(--surface-track);
-  border: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.issue-card.blocking {
-  border-color: var(--status-block-border);
-}
-
-.issue-card.resolved {
-  opacity: 0.65;
-}
-
-.issue-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.issue-title {
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.issue-detail {
-  margin: 0;
-  font-size: 13px;
-  color: var(--text-secondary);
-}
-
-.issue-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.scene-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: var(--space-3);
-  border-radius: var(--radius-input);
-  background: var(--surface-track);
-  border: 1px solid var(--border-subtle);
-}
-
-.scene-label {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-weight: 600;
-  font-size: 13px;
-}
-
-.muted {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-@media (max-width: 960px) {
-  .review-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.review-view { width: min(100%, 1600px); margin-inline: auto; padding: clamp(20px, 2.5vw, 36px) var(--window-gutter); height: auto; }
-.review-grid { grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr); }
-.review-header, .review-header-actions, .issue-actions { flex-wrap: wrap; gap: 10px 14px; }
-.panel-box { min-width: 0; }
-@media (max-width: 900px) { .review-grid { grid-template-columns: minmax(0, 1fr); } }
+.review-view { --studio-page-max: 1500px; display: grid; align-content: start; }
+.review-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 12px 16px; }
+.review-header > div:first-child { flex: 1 1 275px; }
+.step-title { margin: 0; font-size: var(--text-step); line-height: 1.3; }
+.review-sub { margin: 6px 0 0; max-width: 68ch; color: var(--text-secondary); }
+.review-header-actions, .issue-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.alert-block, .seek-banner { padding: 12px 16px; border: 1px solid; border-radius: var(--radius-input); font-size: var(--text-aux); }
+.alert-block { display: grid; gap: 6px; color: var(--status-block); border-color: var(--status-block-border); background: var(--status-block-bg); }
+.seek-banner { color: var(--accent-primary); border-color: var(--accent-border); background: var(--surface-active-cue); }
+.review-grid { display: grid; align-items: start; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: 16px; }
+.panel-box { display: grid; gap: 12px; }
+.box-head, .issue-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
+.box-title { margin: 0; font-size: var(--text-heading); }
+.issue-list, .scene-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.issue-card { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border-subtle); border-inline-start: 3px solid var(--accent-border); border-radius: var(--radius-input); background: var(--surface-panel); }
+.issue-card.blocking { border-inline-start-color: var(--status-block); }
+.issue-card.resolved { background: var(--surface-chrome); border-inline-start-color: var(--status-ok); }
+.issue-card > .status-pill { justify-self: start; }
+.issue-title, .scene-label { font-weight: 600; font-size: 14px; }
+.issue-detail { margin: 0; font-size: var(--text-aux); color: var(--text-secondary); overflow-wrap: anywhere; }
+.scene-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 10px 0; border-bottom: 1px solid var(--border-subtle); }
+.scene-row:last-child { border-bottom: 0; }
+.scene-info { flex: 1 1 150px; min-width: 0; overflow-wrap: anywhere; }
+.scene-label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.scene-row .btn-secondary[aria-pressed="true"] { background: var(--surface-active-cue); border-color: var(--accent-border); color: var(--accent-primary); }
+.muted { font-size: var(--text-aux); color: var(--text-secondary); }
+@media (max-width: 850px) { .review-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

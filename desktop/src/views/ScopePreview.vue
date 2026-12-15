@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { handleModalKeydown } from '../components/shell/modalKeyboard';
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useImportSessionStore } from '../stores/session';
 import { serviceHost } from '../ipc/scope';
@@ -38,10 +39,7 @@ function closeAndRestoreFocus() {
 }
 
 function handleKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    closeAndRestoreFocus();
-  }
+  handleModalKeydown(e, dialogRef.value, closeAndRestoreFocus);
 }
 
 async function confirmScope() {
@@ -53,14 +51,14 @@ async function confirmScope() {
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', handleKeydown);
+  window.addEventListener('keydown', handleKeydown, true);
   dialogRef.value?.focus();
 });
 
 onBeforeUnmount(() => {
   closed = true;
   if (session.scopePending || session.scopeError) session.revokeScope();
-  window.removeEventListener('keydown', handleKeydown);
+  window.removeEventListener('keydown', handleKeydown, true);
 });
 </script>
 
@@ -73,6 +71,7 @@ onBeforeUnmount(() => {
       aria-modal="true"
       aria-labelledby="scope-preview-title"
       tabindex="-1"
+      @keydown.stop
     >
       <header class="modal-header">
         <div>
@@ -231,4 +230,14 @@ onBeforeUnmount(() => {
   gap: 6px;
   font-size: 12px;
 }
+
+.scope-summary { border: 1px solid var(--accent-border); background: var(--surface-active-cue); overflow-wrap: anywhere; }
+.scope-row { align-items: flex-start; flex-wrap: wrap; padding: 10px 12px; background: var(--surface-panel); }
+.scope-page { flex: 1 1 220px; align-items: start; }
+.scope-page details { min-width: 0; overflow-wrap: anywhere; }
+.scope-page img { display: block; max-width: 100%; height: auto; }
+.scope-title { white-space: normal; overflow-wrap: anywhere; }
+.scope-toggles { flex-wrap: wrap; gap: 8px; }
+.toggle-chip { padding: 4px 8px; border: 1px solid var(--border-subtle); border-radius: var(--radius-input); background: var(--surface-chrome); }
+.modal-sub { overflow-wrap: anywhere; }
 </style>

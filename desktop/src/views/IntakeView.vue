@@ -42,9 +42,9 @@ function onProviderChange(event: Event) {
 </script>
 
 <template>
-  <section class="intake-view" aria-labelledby="intake-heading">
+  <section class="intake-view studio-page" aria-labelledby="intake-heading">
     <!-- Left column: DeckInspector -->
-    <div class="deck-panel">
+    <div class="deck-panel studio-panel">
       <div class="panel-head">
         <div>
           <h1 id="intake-heading" class="step-title">{{ session.deckTitle || '待导入课件' }}</h1>
@@ -147,7 +147,7 @@ function onProviderChange(event: Event) {
     </div>
 
     <!-- Right column: Setup controls -->
-    <aside class="setup-panel" aria-label="授课与模型设置">
+    <aside class="setup-panel studio-panel" aria-label="授课与模型设置">
       <div class="field-group">
         <label class="field-label" for="intake-audience">授课对象</label>
         <input
@@ -287,22 +287,16 @@ function onProviderChange(event: Event) {
 <style scoped>
 .intake-view {
   display: grid;
-  grid-template-columns: 1fr var(--rail-right-width);
-  gap: var(--space-5);
-  padding: var(--space-5);
-  height: 100%;
-  overflow-y: auto;
+  grid-template-columns: minmax(0, 1fr) clamp(304px, 29vw, 420px);
+  align-items: start;
+  --studio-page-max: 1500px;
 }
 
 .deck-panel,
 .setup-panel {
-  background: var(--surface-panel);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-stage);
-  padding: var(--space-5);
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
+  gap: 16px;
 }
 
 .panel-head {
@@ -548,14 +542,6 @@ function onProviderChange(event: Event) {
   margin-top: var(--space-2);
 }
 
-@media (max-width: 1000px) {
-  .intake-view {
-    grid-template-columns: 1fr;
-  }
-  .health-grid {
-    grid-template-columns: 1fr;
-  }
-}
 .slide-thumb {
   position: relative;
   overflow: hidden;
@@ -606,10 +592,16 @@ function onProviderChange(event: Event) {
 .health-val { font-size: 22px; line-height: 1.3; }
 .slide-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 173px), 1fr)); gap: 14px; }
 .label-row, .missing-item, .speaker-actions, .cloud-actions { flex-wrap: wrap; gap: 8px 12px; }
-.field-label { white-space: nowrap; }
+.field-label { overflow-wrap: anywhere; }
 .text-input, .select-input { min-height: 43px; background: var(--control-bg); }
 .advanced-toggle { min-height: 42px; }
 .speaker-box { padding: 14px; }
-@media (max-width: 870px) { .intake-view { grid-template-columns: minmax(0, 1fr); } }
-@media (max-width: 550px) { .health-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 880px) { .intake-view { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 560px) { .health-grid { grid-template-columns: minmax(0, 1fr); } }
+
+.file-meta, .health-sub, .missing-item > span { overflow-wrap: anywhere; }
+.health-card { background: var(--surface-chrome); }
+.slide-card { min-width: 0; background: var(--surface-panel); }
+.slide-thumb .page-num { padding: 2px 5px; border-radius: 5px; background: var(--surface-panel); }
+.missing-item + .missing-item { padding-top: 8px; border-top: 1px solid var(--status-warn-border); }
 </style>

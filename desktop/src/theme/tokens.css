@@ -249,6 +249,26 @@ button:disabled {
   background: var(--accent-soft);
 }
 
+/* Workspaces share a single scrolling surface; panels remain content-sized. */
+.studio-page {
+  width: min(100%, var(--studio-page-max, 1440px));
+  min-width: 0;
+  flex: 0 0 auto;
+  margin-inline: auto;
+  padding: clamp(14px, 2.2vw, 30px) var(--window-gutter);
+  gap: clamp(12px, 1.4vw, 20px);
+}
+.studio-panel {
+  min-width: 0;
+  padding: clamp(12px, 1.5vw, 22px);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-stage);
+  background: var(--surface-panel);
+}
+.studio-page input[type="checkbox"],
+.modal-card input[type="checkbox"],
+.modal-card input[type="radio"] { accent-color: var(--accent-primary); }
+
 /* Modal / Drawer overlay */
 .modal-backdrop {
   position: fixed;
@@ -257,13 +277,13 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: var(--space-6);
+  padding: clamp(8px, 3vw, 24px);
   background: var(--backdrop-overlay);
 }
 
 .modal-card {
   width: min(760px, 100%);
-  max-height: min(86vh, 820px);
+  max-height: min(88dvh, 820px);
   display: flex;
   flex-direction: column;
   background: var(--surface-panel);
@@ -273,7 +293,10 @@ button:disabled {
   overflow: hidden;
 }
 
+.modal-card--form { width: min(640px, 100%); }
+
 .modal-header {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -284,12 +307,15 @@ button:disabled {
 }
 
 .modal-body {
+  min-height: 0;
   padding: var(--space-5) var(--space-6);
   overflow-y: auto;
   flex: 1;
 }
 
 .modal-footer {
+  flex: 0 0 auto;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -299,6 +325,12 @@ button:disabled {
   background: var(--surface-chrome);
 }
 
+.modal-header > div { min-width: 0; overflow-wrap: anywhere; }
+.modal-header > button { flex-shrink: 0; }
+@media (max-width: 640px), (max-height: 700px) {
+  .modal-header, .modal-body, .modal-footer { padding: 12px 14px; }
+  .modal-footer { gap: 8px; }
+}
 /* Responsive & high-DPI rules (UI.md: shrink sidebars before body text) */
 @media (max-width: 1160px) {
   :root {

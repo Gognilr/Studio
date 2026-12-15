@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { handleModalKeydown } from '../components/shell/modalKeyboard';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { isTauriRuntime } from '../ipc/client';
 import { useImportSessionStore } from '../stores/session';
@@ -52,29 +53,7 @@ function closeAndRestoreFocus() {
 }
 
 function handleKeydown(e: KeyboardEvent) {
-  const dialog = dialogRef.value;
-  if (!dialog || e.isComposing || e.keyCode === 229) return;
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    e.stopPropagation();
-    closeAndRestoreFocus();
-    return;
-  }
-  if (e.key !== 'Tab' || e.ctrlKey || e.metaKey || e.altKey) return;
-  const controls = Array.from(dialog.querySelectorAll<HTMLElement>(
-    'button, input:not([type="hidden"]), select, textarea, a[href], audio[controls], [tabindex], [contenteditable="true"]',
-  )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled') &&
-    !el.closest('[hidden], [inert]') && el.getClientRects().length > 0 &&
-    getComputedStyle(el).visibility !== 'hidden');
-  const first = controls[0];
-  const last = controls[controls.length - 1];
-  const active = document.activeElement;
-  const outsideSequence = !active || !controls.includes(active as HTMLElement);
-  if (!first || outsideSequence || (e.shiftKey ? active === first : active === last)) {
-    e.preventDefault();
-    e.stopPropagation();
-    ((e.shiftKey ? last : first) ?? dialog).focus();
-  }
+  handleModalKeydown(e, dialogRef.value, closeAndRestoreFocus);
 }
 
 async function saveNewSpeaker() {
@@ -138,7 +117,7 @@ onBeforeUnmount(() => {
   <div class="modal-backdrop" @click.self="closeAndRestoreFocus">
     <div
       ref="dialogRef"
-      class="modal-card"
+      class="modal-card modal-card--form"
       role="dialog"
       aria-modal="true"
       aria-labelledby="speaker-sheet-title"
@@ -332,4 +311,13 @@ onBeforeUnmount(() => {
   color: var(--status-warn);
   font-size: 13px;
 }
+
+.step-tabs { align-items: stretch; gap: 4px; padding: 4px; border-radius: var(--radius-btn); background: var(--surface-track); }
+.step-tabs > button { flex: 1 1 auto; min-height: 36px; }
+.step-tabs .active { background: var(--surface-panel); border: 1px solid var(--accent-border); font-weight: 600; }
+.speaker-row { flex-wrap: wrap; align-items: center; }
+.speaker-row > div { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.voice-only-bar { flex-wrap: wrap; }
+.text-input { background: var(--surface-chrome); min-width: 0; min-height: 42px; }
+.modal-sub { color: var(--text-secondary); }
 </style>

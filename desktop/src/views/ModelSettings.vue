@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { handleModalKeydown } from '../components/shell/modalKeyboard';
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useImportSessionStore } from '../stores/session';
 
@@ -26,10 +27,7 @@ function closeAndRestoreFocus() {
 }
 
 function handleKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    closeAndRestoreFocus();
-  }
+  handleModalKeydown(e, dialogRef.value, closeAndRestoreFocus);
 }
 
 function handleSaveKey() {
@@ -39,12 +37,12 @@ function handleSaveKey() {
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', handleKeydown);
+  window.addEventListener('keydown', handleKeydown, true);
   dialogRef.value?.focus();
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleKeydown);
+  window.removeEventListener('keydown', handleKeydown, true);
 });
 </script>
 
@@ -52,11 +50,12 @@ onBeforeUnmount(() => {
   <div class="modal-backdrop" @click.self="closeAndRestoreFocus">
     <div
       ref="dialogRef"
-      class="modal-card"
+      class="modal-card modal-card--form"
       role="dialog"
       aria-modal="true"
       aria-labelledby="model-settings-title"
       tabindex="-1"
+      @keydown.stop
     >
       <header class="modal-header">
         <div>
@@ -249,4 +248,13 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: var(--space-3);
 }
+
+.toggle-row { min-width: 0; padding: 10px 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-input); background: var(--surface-chrome); }
+.toggle-row > div, .field-group { min-width: 0; }
+.field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.key-row, .diag-row { flex-wrap: wrap; gap: 8px; }
+.key-row .text-input { flex: 1 1 180px; }
+.text-input { min-height: 42px; min-width: 0; background: var(--surface-chrome); color: var(--text-primary); }
+.muted { overflow-wrap: anywhere; }
+@media (max-width: 570px) { .field-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

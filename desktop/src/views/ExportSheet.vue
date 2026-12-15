@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { handleModalKeydown } from '../components/shell/modalKeyboard';
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useProductionStore } from '../stores/production';
 import { useImportSessionStore } from '../stores/session';
@@ -25,19 +26,16 @@ function closeAndRestoreFocus() {
 }
 
 function handleKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    closeAndRestoreFocus();
-  }
+  handleModalKeydown(e, dialogRef.value, closeAndRestoreFocus);
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', handleKeydown);
+  window.addEventListener('keydown', handleKeydown, true);
   dialogRef.value?.focus();
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleKeydown);
+  window.removeEventListener('keydown', handleKeydown, true);
 });
 </script>
 
@@ -50,6 +48,7 @@ onBeforeUnmount(() => {
       aria-modal="true"
       aria-labelledby="export-sheet-title"
       tabindex="-1"
+      @keydown.stop
     >
       <header class="modal-header">
         <div>
@@ -189,4 +188,11 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: var(--text-secondary);
 }
+
+.manifest-box { background: var(--surface-panel); }
+.manifest-list { padding-inline-start: 22px; }
+.manifest-list > li { padding: 5px 0; overflow-wrap: anywhere; }
+.manifest-list > li + li { border-top: 1px solid var(--border-subtle); }
+.radio-opt { min-height: 34px; border-radius: var(--radius-input); background: var(--surface-panel); padding: 4px 8px; }
+.done-file, .modal-sub { overflow-wrap: anywhere; }
 </style>
