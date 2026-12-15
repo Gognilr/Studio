@@ -1,16 +1,18 @@
 //! Local SQLite library store with WAL, atomic temp-file + receipt saves,
 //! optimistic locking (`base_revision` + `draft_seq`), schema version guards, and crash recovery.
 
+mod backup;
 pub mod legacy;
+mod snapshot;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use snapshot::{Access, Snapshot};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use studio_domain::{sha256_hex, DraftCourse};
+use studio_domain::DraftCourse;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -104,13 +106,20 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         Uuid::new_v4().simple()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    result.map_err(Into::into)
 }
 
 impl StudioStore {
@@ -123,9 +132,9 @@ impl StudioStore {
 
         // Pre-check existing schema version before attempting write migrations.
         if db_path.exists() {
-            let ro_opts =
-                SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))?
-                    .read_only(true);
+            let ro_opts = SqliteConnectOptions::new()
+                .filename(&db_path)
+                .read_only(true);
             let ro_pool = SqlitePoolOptions::new()
                 .max_connections(1)
                 .connect_with(ro_opts)
@@ -152,29 +161,26 @@ impl StudioStore {
                     });
                 }
             }
+            backup::backup_library(&ro_pool, &data_root).await?;
             ro_pool.close().await;
-            // Backup before migration check.
-            let backup_dir = data_root.join("backups");
-            fs::create_dir_all(&backup_dir)?;
-            let backup_path = backup_dir.join(format!(
-                "library_{}.sqlite.bak",
-                Utc::now().format("%Y%m%dT%H%M%SZ")
-            ));
-            fs::copy(&db_path, &backup_path)?;
         }
 
-        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))?
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
+            .synchronous(SqliteSynchronous::Full)
             .busy_timeout(std::time::Duration::from_secs(5));
 
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(opts)
             .await?;
-        sqlx::raw_sql(MIGRATION_0001).execute(&pool).await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::raw_sql(MIGRATION_0001).execute(&mut *tx).await?;
+        Self::sync_project_pointers(&data_root, &mut tx, None).await?;
+        tx.commit().await?;
 
         Ok(StoreOpenResult {
             store: Self {
@@ -230,20 +236,14 @@ impl StudioStore {
             fs::create_dir_all(proj_dir.join(sub))?;
         }
 
-        let draft_bytes = serde_json::to_vec_pretty(initial_draft)?;
-        let draft_sha = sha256_hex(&draft_bytes);
-        atomic_write(&rev_dir.join("draft.json"), &draft_bytes)?;
-        let receipt = DraftReceipt {
-            project_id: id.clone(),
-            revision: 1,
-            draft_seq: 1,
-            draft_sha256: draft_sha.clone(),
-            saved_at: now.clone(),
-        };
-        atomic_write(
-            &rev_dir.join("draft.receipt.json"),
-            &serde_json::to_vec_pretty(&receipt)?,
-        )?;
+        let initial = Snapshot::new(
+            &id,
+            1,
+            1,
+            serde_json::to_string_pretty(initial_draft)?,
+            &now,
+        );
+        initial.stage(&rev_dir)?;
         let meta = ProjectMetadataFile {
             schema_version: 1,
             id: id.clone(),
@@ -277,7 +277,7 @@ impl StudioStore {
         )
         .bind(&id)
         .bind(source_sha)
-        .bind(&draft_sha)
+        .bind(&initial.receipt.draft_sha256)
         .bind(&now)
         .execute(&mut *tx)
         .await?;
@@ -355,8 +355,101 @@ impl StudioStore {
             .collect())
     }
 
-    /// Save draft with optimistic locking (`base_revision` + `expected_seq`).
-    /// Writes staging file -> receipt -> DB transaction so crashes never corrupt committed state.
+    /// Editing is only valid for the currently selected, unarchived draft.
+    /// This is a UI hint: save_draft re-checks these constraints under lock.
+    pub async fn is_editable_revision(
+        &self,
+        project_id: &str,
+        rev: u32,
+    ) -> Result<bool, StoreError> {
+        if self.read_only {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM projects p
+             JOIN revisions r ON r.project_id = p.id AND r.rev = p.active_rev
+             WHERE p.id = ?1 AND p.active_rev = ?2 AND p.archived_at IS NULL AND r.state = 'draft')"
+        ).bind(project_id).bind(i64::from(rev)).fetch_one(&self.pool).await?)
+    }
+
+    /// Repair only the indexed pointer on known v1 files (older builds did
+    /// not update it on fork). A detached/invalid project must not prevent
+    /// opening the other projects or be recreated in an unrelated directory.
+    async fn sync_project_pointers(
+        root: &Path,
+        conn: &mut SqliteConnection,
+        only_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, source_sha, active_rev, last_good_rev, updated_at FROM projects
+             WHERE ?1 IS NULL OR id = ?1",
+        )
+        .bind(only_id)
+        .fetch_all(conn)
+        .await?;
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            if Uuid::parse_str(&id).is_err() {
+                continue;
+            }
+            let path = root.join("projects").join(&id).join("project.json");
+            let Some(mut meta) = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<ProjectMetadataFile>(&bytes).ok())
+            else {
+                continue;
+            };
+            let active = row.try_get("active_rev")?;
+            let last_good = row.try_get("last_good_rev")?;
+            if meta.schema_version != 1
+                || meta.id != id
+                || meta.source_sha256 != row.try_get::<String, _>("source_sha")?
+                || (meta.active_revision == active && meta.last_good_revision == last_good)
+            {
+                continue;
+            }
+            meta.active_revision = active;
+            meta.last_good_revision = last_good;
+            meta.updated_at = row.try_get("updated_at")?;
+            // A locked mirror can be retried on the next open; SQLite is authoritative.
+            let _ = atomic_write(&path, &serde_json::to_vec_pretty(&meta)?);
+        }
+        Ok(())
+    }
+
+    fn revision_dir(&self, id: &str, rev: u32) -> PathBuf {
+        self.project_dir(id).join(format!("versions/v{rev:04}"))
+    }
+
+    async fn verified_snapshot(
+        &self,
+        conn: &mut SqliteConnection,
+        id: &str,
+        rev: u32,
+        access: Access,
+    ) -> Result<Snapshot, StoreError> {
+        let row = sqlx::query(
+            "SELECT draft_seq, plan_sha FROM revisions WHERE project_id = ?1 AND rev = ?2",
+        )
+        .bind(id)
+        .bind(i64::from(rev))
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("{id}@v{rev}")))?;
+        let seq = row.try_get("draft_seq")?;
+        let sha: Option<String> = row.try_get("plan_sha")?;
+        Snapshot::committed(
+            &self.revision_dir(id, rev),
+            id,
+            rev,
+            seq,
+            sha.as_deref(),
+            access,
+        )
+    }
+
+    /// expected_seq is the current sequence, not the one being requested.
+    /// SQLite publishes the new sequence only after the other slot is durable.
     pub async fn save_draft(
         &self,
         project_id: &str,
@@ -365,153 +458,147 @@ impl StudioStore {
         draft: &DraftCourse,
     ) -> Result<u32, StoreError> {
         self.ensure_writable()?;
-        let now = Utc::now().to_rfc3339();
-        let new_seq = expected_seq + 1;
-
-        let rev_dir = self
-            .project_dir(project_id)
-            .join(format!("versions/v{base_revision:04}"));
-        let staging_path = rev_dir.join(format!(
-            "draft.seq{new_seq}.{}.staging.json",
-            Uuid::new_v4().simple()
-        ));
-        let draft_bytes = serde_json::to_vec_pretty(draft)?;
-        let draft_sha = sha256_hex(&draft_bytes);
-        atomic_write(&staging_path, &draft_bytes)?;
-
-        // Optimistic lock check + update inside a single SQLite write transaction.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query(
-            "SELECT draft_seq, state FROM revisions WHERE project_id = ?1 AND rev = ?2",
+            "SELECT p.active_rev, p.archived_at, r.draft_seq, r.state, r.plan_sha
+             FROM projects p JOIN revisions r ON r.project_id = p.id AND r.rev = p.active_rev
+             WHERE p.id = ?1",
         )
         .bind(project_id)
-        .bind(i64::from(base_revision))
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| StoreError::NotFound(format!("{project_id}@v{base_revision}")))?;
-
-        let actual_seq = row.get::<i64, _>("draft_seq") as u32;
-        let state: String = row.get("state");
-        if state != "draft" {
-            let _ = fs::remove_file(&staging_path);
+        .ok_or_else(|| StoreError::NotFound(project_id.to_owned()))?;
+        let actual_rev = row.try_get("active_rev")?;
+        let actual_seq = row.try_get("draft_seq")?;
+        let conflict = || StoreError::RevisionConflict {
+            expected_rev: base_revision,
+            expected_seq,
+            actual_rev,
+            actual_seq,
+        };
+        if actual_rev != base_revision || expected_seq != actual_seq {
+            return Err(conflict());
+        }
+        if row.try_get::<String, _>("state")? != "draft"
+            || row.try_get::<Option<String>, _>("archived_at")?.is_some()
+        {
             return Err(StoreError::FrozenRevision(base_revision));
         }
-        if actual_seq != expected_seq {
-            let _ = fs::remove_file(&staging_path);
-            return Err(StoreError::RevisionConflict {
-                expected_rev: base_revision,
-                expected_seq,
-                actual_rev: base_revision,
-                actual_seq,
-            });
-        }
 
+        let new_seq = actual_seq.checked_add(1).ok_or_else(conflict)?;
+        let dir = self.revision_dir(project_id, base_revision);
+        let sha: Option<String> = row.try_get("plan_sha")?;
+        let committed = |access| {
+            Snapshot::committed(
+                &dir,
+                project_id,
+                base_revision,
+                actual_seq,
+                sha.as_deref(),
+                access,
+            )
+        };
+        committed(Access::BeforeSave)?;
+        let now = Utc::now().to_rfc3339();
+        let next = Snapshot::new(
+            project_id,
+            base_revision,
+            new_seq,
+            serde_json::to_string_pretty(draft)?,
+            &now,
+        );
         let res = sqlx::query(
             "UPDATE revisions SET draft_seq = ?1, plan_sha = ?2
              WHERE project_id = ?3 AND rev = ?4 AND draft_seq = ?5 AND state = 'draft'",
         )
         .bind(i64::from(new_seq))
-        .bind(&draft_sha)
+        .bind(&next.receipt.draft_sha256)
         .bind(project_id)
         .bind(i64::from(base_revision))
         .bind(i64::from(expected_seq))
         .execute(&mut *tx)
         .await?;
-
         if res.rows_affected() != 1 {
-            let _ = fs::remove_file(&staging_path);
-            return Err(StoreError::RevisionConflict {
-                expected_rev: base_revision,
-                expected_seq,
-                actual_rev: base_revision,
-                actual_seq,
-            });
+            return Err(conflict());
         }
-
         sqlx::query("UPDATE projects SET updated_at = ?1 WHERE id = ?2")
             .bind(&now)
             .bind(project_id)
             .execute(&mut *tx)
             .await?;
-
-        // Promote staging file and write receipt before committing index.
-        fs::rename(&staging_path, rev_dir.join("draft.json"))?;
-        let receipt = DraftReceipt {
-            project_id: project_id.to_string(),
-            revision: base_revision,
-            draft_seq: new_seq,
-            draft_sha256: draft_sha,
-            saved_at: now,
-        };
-        atomic_write(
-            &rev_dir.join("draft.receipt.json"),
-            &serde_json::to_vec_pretty(&receipt)?,
-        )?;
-        tx.commit().await?;
+        if let Err(err) = next.stage(&dir) {
+            let _ = committed(Access::Recover); // restore a receipt if only its replacement succeeded
+            return Err(err);
+        }
+        if let Err(err) = tx.commit().await {
+            // Reacquire the lock and consult the actual pointer; a different
+            // writer may already have succeeded by the time we regain it.
+            let _ = self.load_verified_draft(project_id, base_revision).await;
+            return Err(err.into());
+        }
         Ok(new_seq)
     }
 
-    /// Freeze a draft revision so future edits must fork a new revision.
+    /// Freeze only a verified committed snapshot, never a concurrent mirror.
     pub async fn freeze_revision(&self, project_id: &str, rev: u32) -> Result<String, StoreError> {
         self.ensure_writable()?;
-        let rev_dir = self
-            .project_dir(project_id)
-            .join(format!("versions/v{rev:04}"));
-        let bytes = fs::read(rev_dir.join("draft.json"))?;
-        let digest = sha256_hex(&bytes);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let source = self
+            .verified_snapshot(&mut tx, project_id, rev, Access::Recover)
+            .await?;
+        let digest = source.receipt.draft_sha256;
         let res = sqlx::query(
             "UPDATE revisions SET state = 'frozen', plan_sha = ?1 WHERE project_id = ?2 AND rev = ?3 AND state = 'draft'",
         )
         .bind(&digest)
         .bind(project_id)
         .bind(i64::from(rev))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         if res.rows_affected() != 1 {
             return Err(StoreError::FrozenRevision(rev));
         }
+        tx.commit().await?;
         Ok(digest)
     }
 
-    /// Fork an existing revision into a brand new editable draft revision.
+    /// Copy only a verified revision; project.json mirrors the SQLite pointer.
     pub async fn fork_revision(&self, project_id: &str, from_rev: u32) -> Result<u32, StoreError> {
         self.ensure_writable()?;
-        let now = Utc::now().to_rfc3339();
-        let src_dir = self
-            .project_dir(project_id)
-            .join(format!("versions/v{from_rev:04}"));
-        let draft_bytes = fs::read(src_dir.join("draft.json"))?;
-        let draft_sha = sha256_hex(&draft_bytes);
-
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let max_rev: i64 =
-            sqlx::query_scalar("SELECT COALESCE(MAX(rev), 0) FROM revisions WHERE project_id = ?1")
-                .bind(project_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let source_sha: String =
-            sqlx::query_scalar("SELECT source_sha FROM projects WHERE id = ?1")
-                .bind(project_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let new_rev = (max_rev + 1) as u32;
-        let dst_dir = self
-            .project_dir(project_id)
-            .join(format!("versions/v{new_rev:04}"));
-        fs::create_dir_all(&dst_dir)?;
-        atomic_write(&dst_dir.join("draft.json"), &draft_bytes)?;
-        let receipt = DraftReceipt {
-            project_id: project_id.to_string(),
-            revision: new_rev,
-            draft_seq: 1,
-            draft_sha256: draft_sha.clone(),
-            saved_at: now.clone(),
+        let source = self
+            .verified_snapshot(&mut tx, project_id, from_rev, Access::Recover)
+            .await?;
+        let meta_path = self.project_dir(project_id).join("project.json");
+        let mut meta: ProjectMetadataFile = serde_json::from_slice(&fs::read(&meta_path)?)?;
+        let row = sqlx::query(
+            "SELECT source_sha, last_good_rev, (SELECT MAX(rev) FROM revisions WHERE project_id = ?1) AS max_rev
+             FROM projects WHERE id = ?1"
+        ).bind(project_id).fetch_one(&mut *tx).await?;
+        let source_sha: String = row.try_get("source_sha")?;
+        if meta.id != project_id || meta.schema_version != 1 || meta.source_sha256 != source_sha {
+            return Err(StoreError::NotFound("project metadata mismatch".to_owned()));
+        }
+        let mut new_rev: u32 = row.try_get("max_rev")?;
+        // A previous interrupted fork (or an unindexed user directory) may
+        // occupy the next name. Do not overwrite or delete those files.
+        let dst_dir = loop {
+            new_rev = new_rev.checked_add(1).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "project revision exhausted",
+                )
+            })?;
+            let path = self.revision_dir(project_id, new_rev);
+            match fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
         };
-        atomic_write(
-            &dst_dir.join("draft.receipt.json"),
-            &serde_json::to_vec_pretty(&receipt)?,
-        )?;
-
+        let now = Utc::now().to_rfc3339();
+        let fork = Snapshot::new(project_id, new_rev, 1, source.draft_json, &now);
+        fork.stage(&dst_dir)?;
         sqlx::query(
             "INSERT INTO revisions (project_id, rev, parent_rev, draft_seq, source_sha, plan_sha, speaker_rev, engine_sha, state, created_at)
              VALUES (?1, ?2, ?3, 1, ?4, ?5, NULL, NULL, 'draft', ?6)",
@@ -520,7 +607,7 @@ impl StudioStore {
         .bind(i64::from(new_rev))
         .bind(i64::from(from_rev))
         .bind(&source_sha)
-        .bind(&draft_sha)
+        .bind(&fork.receipt.draft_sha256)
         .bind(&now)
         .execute(&mut *tx)
         .await?;
@@ -531,51 +618,45 @@ impl StudioStore {
             .bind(project_id)
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
+        meta.active_revision = new_rev;
+        meta.last_good_revision = row.try_get("last_good_rev")?;
+        meta.updated_at = now;
+        atomic_write(&meta_path, &serde_json::to_vec_pretty(&meta)?)?;
+        if let Err(err) = tx.commit().await {
+            if let Ok(mut recovery) = self.pool.begin_with("BEGIN IMMEDIATE").await {
+                let _ =
+                    Self::sync_project_pointers(&self.data_root, &mut recovery, Some(project_id))
+                        .await;
+                let _ = recovery.commit().await;
+            }
+            return Err(err.into());
+        }
         Ok(new_rev)
     }
 
-    /// Load the latest committed draft and verify its receipt hash; cleans up orphaned staging files.
+    /// Only v1 writable stores may repair their mirrors or remove old staging files.
     pub async fn load_verified_draft(
         &self,
         project_id: &str,
         rev: u32,
     ) -> Result<(DraftCourse, u32), StoreError> {
-        let rev_dir = self
-            .project_dir(project_id)
-            .join(format!("versions/v{rev:04}"));
-        // Clean orphaned staging files left by a crash before DB commit.
-        if let Ok(entries) = fs::read_dir(&rev_dir) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.ends_with(".staging.json") {
-                        let _ = fs::remove_file(entry.path());
-                    }
-                }
-            }
+        let (mut tx, access) = if self.read_only {
+            (self.pool.begin().await?, Access::ReadOnly)
+        } else {
+            (
+                self.pool.begin_with("BEGIN IMMEDIATE").await?,
+                Access::Recover,
+            )
+        };
+        let snapshot = self
+            .verified_snapshot(&mut tx, project_id, rev, access)
+            .await?;
+        let draft = serde_json::from_str(&snapshot.draft_json)?;
+        if !self.read_only {
+            snapshot::cleanup_staging(&self.revision_dir(project_id, rev));
         }
-        let row = sqlx::query(
-            "SELECT draft_seq, plan_sha FROM revisions WHERE project_id = ?1 AND rev = ?2",
-        )
-        .bind(project_id)
-        .bind(i64::from(rev))
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| StoreError::NotFound(format!("{project_id}@v{rev}")))?;
-
-        let db_seq = row.get::<i64, _>("draft_seq") as u32;
-        let db_sha: Option<String> = row.get("plan_sha");
-        let bytes = fs::read(rev_dir.join("draft.json"))?;
-        let actual_sha = sha256_hex(&bytes);
-        if let Some(expected_sha) = db_sha {
-            if actual_sha != expected_sha {
-                return Err(StoreError::NotFound(format!(
-                    "draft digest mismatch for {project_id}@v{rev}"
-                )));
-            }
-        }
-        let draft: DraftCourse = serde_json::from_slice(&bytes)?;
-        Ok((draft, db_seq))
+        tx.commit().await?;
+        Ok((draft, snapshot.receipt.draft_seq))
     }
 
     pub async fn archive_project(&self, project_id: &str) -> Result<(), StoreError> {

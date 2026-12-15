@@ -1,7 +1,9 @@
+use std::fs;
+use std::path::PathBuf;
 use studio_domain::{
     sha256_hex, DraftChapter, DraftCoreItem, DraftCourse, DraftUnit, UnitKind, VoiceTone,
 };
-use studio_store::{StoreError, StudioStore};
+use studio_store::{ProjectMetadataFile, StoreError, StudioStore};
 use tempfile::tempdir;
 
 fn sample_draft(title: &str) -> DraftCourse {
@@ -151,4 +153,435 @@ async fn higher_schema_version_opens_read_only_and_refuses_writes() {
         .await
         .unwrap_err();
     assert!(matches!(err, StoreError::ReadOnlyHigherSchema { .. }));
+}
+
+async fn setup_project() -> (tempfile::TempDir, StudioStore, String, DraftCourse) {
+    let dir = tempdir().unwrap();
+    let store = StudioStore::open(dir.path()).await.unwrap().store;
+    let draft = sample_draft("已提交原稿");
+    let project = store
+        .create_project(&draft.title, &draft.source_sha256, &draft)
+        .await
+        .unwrap();
+    (dir, store, project.id, draft)
+}
+
+fn rev_dir(store: &StudioStore, id: &str) -> PathBuf {
+    store.project_dir(id).join("versions/v0001")
+}
+
+fn read_meta(store: &StudioStore, id: &str) -> ProjectMetadataFile {
+    serde_json::from_slice(&fs::read(store.project_dir(id).join("project.json")).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn blocked_receipt_does_not_replace_old_draft_or_report_success() {
+    let (dir, store, id, old) = setup_project().await;
+    let rev = rev_dir(&store, &id);
+    let receipt = rev.join("draft.receipt.json");
+    let old_bytes = fs::read(rev.join("draft.json")).unwrap();
+    fs::rename(&receipt, rev.join("original-receipt")).unwrap();
+    fs::create_dir(&receipt).unwrap(); // simulate a blocked rename, even as admin
+    assert!(store
+        .save_draft(&id, 1, 1, &sample_draft("不可见的新稿"))
+        .await
+        .is_err());
+    let loaded = store.load_verified_draft(&id, 1).await.unwrap();
+    assert_eq!(loaded, (old.clone(), 1));
+    assert_eq!(fs::read(rev.join("draft.json")).unwrap(), old_bytes);
+    assert!(receipt.is_dir());
+    store.pool().close().await;
+    let reopened = StudioStore::open(dir.path()).await.unwrap().store;
+    assert_eq!(
+        reopened.load_verified_draft(&id, 1).await.unwrap(),
+        (old, 1)
+    );
+    fs::remove_dir(&receipt).unwrap();
+    let fresh = sample_draft("重试成功");
+    assert_eq!(reopened.save_draft(&id, 1, 1, &fresh).await.unwrap(), 2);
+    assert_eq!(
+        reopened.load_verified_draft(&id, 1).await.unwrap(),
+        (fresh, 2)
+    );
+    assert!(!fs::read_dir(rev)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().ends_with(".tmp")));
+}
+
+#[tokio::test]
+async fn pre_migration_backup_is_a_standalone_snapshot_including_live_wal() {
+    let (dir, store, id, _) = setup_project().await;
+    let mut db = store.pool().acquire().await.unwrap();
+    sqlx::query("PRAGMA wal_autocheckpoint = 0")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE projects SET title = '仅在 WAL 内已提交' WHERE id = ?1")
+        .bind(&id)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    let new_draft = sample_draft("仅在 WAL 内新增");
+    let inserted = store
+        .create_project(&new_draft.title, &new_draft.source_sha256, &new_draft)
+        .await
+        .unwrap();
+    assert!(
+        fs::metadata(dir.path().join("library.sqlite-wal"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    let other = StudioStore::open(dir.path()).await.unwrap().store;
+    let backups: Vec<_> = fs::read_dir(dir.path().join("backups"))
+        .unwrap()
+        .flatten()
+        .filter(|p| p.path().extension().is_some_and(|s| s == "bak"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let restored = tempdir().unwrap();
+    fs::copy(backups[0].path(), restored.path().join("library.sqlite")).unwrap();
+    let recovery = StudioStore::open(restored.path()).await.unwrap().store;
+    let projects = recovery.list_projects(false).await.unwrap();
+    assert_eq!(projects.len(), 2);
+    assert!(projects
+        .iter()
+        .any(|project| project.id == id && project.title == "仅在 WAL 内已提交"));
+    assert!(projects.contains(&inserted));
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+            .fetch_one(recovery.pool())
+            .await
+            .unwrap(),
+        "ok"
+    );
+    other.pool().close().await;
+    drop(db);
+}
+
+#[tokio::test]
+async fn fork_updates_project_json_and_rejects_a_stale_writer_even_if_old_rev_is_draft() {
+    let (dir, store, id, old) = setup_project().await;
+    let original_meta = read_meta(&store, &id);
+    assert_eq!(store.fork_revision(&id, 1).await.unwrap(), 2);
+    let current = &store.list_projects(false).await.unwrap()[0];
+    let meta = read_meta(&store, &id);
+    assert_eq!(meta.active_revision, current.active_rev);
+    assert_eq!(meta.updated_at, current.updated_at);
+    assert!(matches!(
+        store.save_draft(&id, 1, 1, &sample_draft("旧窗口")).await,
+        Err(StoreError::RevisionConflict {
+            actual_rev: 2,
+            actual_seq: 1,
+            ..
+        })
+    ));
+    assert_eq!(
+        store.load_verified_draft(&id, 1).await.unwrap(),
+        (old.clone(), 1)
+    );
+    // Emulate legacy versions that only updated SQLite on fork.
+    fs::write(
+        store.project_dir(&id).join("project.json"),
+        serde_json::to_vec(&original_meta).unwrap(),
+    )
+    .unwrap();
+    store.pool().close().await;
+    let reopened = StudioStore::open(dir.path()).await.unwrap().store;
+    assert_eq!(read_meta(&reopened, &id).active_revision, 2);
+    assert_eq!(
+        reopened.load_verified_draft(&id, 2).await.unwrap(),
+        (old, 1)
+    );
+}
+
+async fn install_commit_failure(store: &StudioStore, condition: &str) {
+    // An immediately successful UPDATE but deferred foreign-key violation at COMMIT.
+    let sql = format!(
+        "CREATE TABLE commit_failure(
+        project TEXT REFERENCES projects(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER fail_commit AFTER UPDATE ON projects WHEN {condition}
+        BEGIN INSERT INTO commit_failure VALUES ('does-not-exist'); END;"
+    );
+    sqlx::raw_sql(&sql).execute(store.pool()).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_database_commit_does_not_publish_a_new_seq_or_fork() {
+    let (dir, store, id, old) = setup_project().await;
+    install_commit_failure(&store, "1").await;
+    let failed = store.save_draft(&id, 1, 1, &sample_draft("未提交")).await;
+    assert!(matches!(failed, Err(StoreError::Sqlx(_))));
+    assert_eq!(
+        store.load_verified_draft(&id, 1).await.unwrap(),
+        (old.clone(), 1)
+    );
+    assert!(matches!(
+        store.fork_revision(&id, 1).await,
+        Err(StoreError::Sqlx(_))
+    ));
+    assert_eq!(read_meta(&store, &id).active_revision, 1);
+    store.pool().close().await;
+    let reopened = StudioStore::open(dir.path()).await.unwrap().store;
+    assert_eq!(
+        reopened.load_verified_draft(&id, 1).await.unwrap(),
+        (old, 1)
+    );
+    assert!(reopened.load_verified_draft(&id, 2).await.is_err());
+    assert_eq!(read_meta(&reopened, &id).active_revision, 1);
+}
+
+#[tokio::test]
+async fn external_change_is_never_saved_frozen_or_forked_as_committed() {
+    let (_dir, store, id, old) = setup_project().await;
+    let path = rev_dir(&store, &id).join("draft.json");
+    let edit = serde_json::to_vec_pretty(&sample_draft("外部改动")).unwrap();
+    fs::write(&path, &edit).unwrap();
+    assert!(matches!(
+        store.save_draft(&id, 1, 1, &old).await,
+        Err(StoreError::RevisionConflict { .. })
+    ));
+    assert!(store.freeze_revision(&id, 1).await.is_err());
+    assert!(store.fork_revision(&id, 1).await.is_err());
+    assert_eq!(fs::read(path).unwrap(), edit);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn real_windows_locks_preserve_receipt_draft_and_project_pointer() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_dir, store, id, old) = setup_project().await;
+    let rev = rev_dir(&store, &id);
+    let receipt = rev.join("draft.receipt.json");
+    let before = fs::read(&receipt).unwrap();
+    // Windows FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
+    for path in [receipt.clone(), rev.join("draft.json")] {
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .open(path)
+            .unwrap();
+        assert!(matches!(
+            store.save_draft(&id, 1, 1, &sample_draft("被占用")).await,
+            Err(StoreError::Io(_))
+        ));
+        drop(lock);
+        assert_eq!(fs::read(&receipt).unwrap(), before);
+        assert_eq!(
+            store.load_verified_draft(&id, 1).await.unwrap(),
+            (old.clone(), 1)
+        );
+    }
+    let meta_lock = fs::File::options()
+        .read(true)
+        .share_mode(3)
+        .open(store.project_dir(&id).join("project.json"))
+        .unwrap();
+    assert!(matches!(
+        store.fork_revision(&id, 1).await,
+        Err(StoreError::Io(_))
+    ));
+    drop(meta_lock);
+    assert_eq!(store.list_projects(false).await.unwrap()[0].active_rev, 1);
+    assert_eq!(read_meta(&store, &id).active_revision, 1);
+    assert_eq!(store.load_verified_draft(&id, 1).await.unwrap(), (old, 1));
+}
+
+#[tokio::test]
+async fn pre_journal_store_survives_failed_first_save_then_retries() {
+    for missing_db_digest in [false, true] {
+        let (dir, store, id, old) = setup_project().await;
+        let rev = rev_dir(&store, &id);
+        fs::remove_file(rev.join("draft.slot1.json")).unwrap();
+        if missing_db_digest {
+            sqlx::query("UPDATE revisions SET plan_sha = NULL")
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+        install_commit_failure(&store, "1").await;
+        assert!(store
+            .save_draft(&id, 1, 1, &sample_draft("未提交"))
+            .await
+            .is_err());
+        store.pool().close().await;
+        let reopened = StudioStore::open(dir.path()).await.unwrap().store;
+        assert_eq!(
+            reopened.load_verified_draft(&id, 1).await.unwrap(),
+            (old, 1)
+        );
+        sqlx::query("DROP TRIGGER fail_commit")
+            .execute(reopened.pool())
+            .await
+            .unwrap();
+        for seq in 1..=5 {
+            let next = sample_draft(&format!("保存第{seq}次"));
+            assert_eq!(
+                reopened.save_draft(&id, 1, seq, &next).await.unwrap(),
+                seq + 1
+            );
+            assert_eq!(
+                reopened.load_verified_draft(&id, 1).await.unwrap(),
+                (next, seq + 1)
+            );
+        }
+        let slots = fs::read_dir(rev)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("draft.slot")
+            })
+            .count();
+        assert_eq!(slots, 2);
+    }
+}
+
+#[tokio::test]
+async fn reopened_uncommitted_mirrors_roll_back_by_sequence_and_digest() {
+    let (dir, store, id, old) = setup_project().await;
+    let rev = rev_dir(&store, &id);
+    let receipt = rev.join("draft.receipt.json");
+    let bytes = fs::read(rev.join("draft.json")).unwrap();
+    let old_receipt = fs::read(&receipt).unwrap();
+    store
+        .save_draft(&id, 1, 1, &sample_draft("已落盘但提交前中断"))
+        .await
+        .unwrap();
+    // Recreate the exact on-disk boundary at crash: both new files published,
+    // but SQLite's durable pointer is still the previous committed tuple.
+    sqlx::query("UPDATE revisions SET draft_seq=1, plan_sha=?1")
+        .bind(sha256_hex(&bytes))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.pool().close().await;
+    let reopened = StudioStore::open(dir.path()).await.unwrap().store;
+    assert_eq!(
+        reopened.load_verified_draft(&id, 1).await.unwrap(),
+        (old, 1)
+    );
+    assert_eq!(fs::read(rev.join("draft.json")).unwrap(), bytes);
+    assert_eq!(fs::read(receipt).unwrap(), old_receipt);
+    assert_eq!(
+        reopened.freeze_revision(&id, 1).await.unwrap(),
+        sha256_hex(&bytes)
+    );
+}
+
+#[tokio::test]
+async fn read_only_load_never_repairs_mirrors_or_deletes_staging() {
+    let (dir, store, id, old) = setup_project().await;
+    let rev = rev_dir(&store, &id);
+    let staging = rev.join("draft.seq2.staging.json");
+    let user_file = rev.join("my-notes.staging.json");
+    fs::write(&user_file, "keep").unwrap();
+    store.load_verified_draft(&id, 1).await.unwrap();
+    assert_eq!(fs::read_to_string(user_file).unwrap(), "keep");
+    fs::write(&staging, "keep").unwrap();
+    fs::remove_file(rev.join("draft.receipt.json")).unwrap();
+    sqlx::query("UPDATE schema_meta SET schema_version = 99")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.pool().close().await;
+    let ro = StudioStore::open(dir.path()).await.unwrap().store;
+    assert!(!ro.is_editable_revision(&id, 1).await.unwrap());
+    assert_eq!(ro.load_verified_draft(&id, 1).await.unwrap(), (old, 1));
+    assert_eq!(fs::read_to_string(staging).unwrap(), "keep");
+    assert!(!rev.join("draft.receipt.json").exists());
+    assert!(!dir.path().join("backups").exists());
+}
+
+#[tokio::test]
+async fn editable_hint_matches_actual_active_frozen_and_archived_guards() {
+    let (_dir, store, id, old) = setup_project().await;
+    assert!(!store.is_editable_revision("missing", 1).await.unwrap());
+    assert!(store.is_editable_revision(&id, 1).await.unwrap());
+    assert!(!store.is_editable_revision(&id, 2).await.unwrap());
+    assert!(matches!(
+        store.save_draft(&id, 1, 2, &old).await,
+        Err(StoreError::RevisionConflict { actual_seq: 1, .. })
+    ));
+    store.freeze_revision(&id, 1).await.unwrap();
+    assert!(!store.is_editable_revision(&id, 1).await.unwrap());
+    let orphan = store.project_dir(&id).join("versions/v0002");
+    fs::create_dir(&orphan).unwrap();
+    fs::write(orphan.join("draft.json"), "keep").unwrap();
+    let rev = store.fork_revision(&id, 1).await.unwrap();
+    assert_eq!(rev, 3);
+    assert_eq!(
+        fs::read_to_string(orphan.join("draft.json")).unwrap(),
+        "keep"
+    );
+    assert!(store.is_editable_revision(&id, rev).await.unwrap());
+    store.archive_project(&id).await.unwrap();
+    assert!(!store.is_editable_revision(&id, rev).await.unwrap());
+    assert!(store.save_draft(&id, rev, 1, &old).await.is_err());
+    assert_eq!(store.load_verified_draft(&id, rev).await.unwrap(), (old, 1));
+}
+
+#[tokio::test]
+async fn external_paste_of_a_previous_body_is_not_a_recovery_request() {
+    let (_dir, store, id, old) = setup_project().await;
+    let path = rev_dir(&store, &id).join("draft.json");
+    let previous = fs::read(&path).unwrap();
+    store
+        .save_draft(&id, 1, 1, &sample_draft("当前提交"))
+        .await
+        .unwrap();
+    fs::write(&path, &previous).unwrap();
+    assert!(matches!(
+        store.save_draft(&id, 1, 2, &old).await,
+        Err(StoreError::RevisionConflict { .. })
+    ));
+    assert_eq!(fs::read(&path).unwrap(), previous);
+}
+
+#[tokio::test]
+async fn migration_failure_rolls_back_all_ddl_and_preserves_existing_records() {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::{Connection, SqliteConnection};
+    let dir = tempdir().unwrap();
+    let opts = SqliteConnectOptions::new()
+        .filename(dir.path().join("library.sqlite"))
+        .create_if_missing(true);
+    let mut db = SqliteConnection::connect_with(&opts).await.unwrap();
+    // The last source_sha index in v1 cannot be built on this old table.
+    sqlx::raw_sql(
+        "CREATE TABLE projects(id TEXT PRIMARY KEY);
+                   INSERT INTO projects VALUES ('before-migration');",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    assert!(matches!(
+        StudioStore::open(dir.path()).await,
+        Err(StoreError::Sqlx(_))
+    ));
+    let mut db = SqliteConnection::connect_with(&opts.read_only(true))
+        .await
+        .unwrap();
+    let tables =
+        sqlx::query_scalar::<_, String>("SELECT name FROM sqlite_master WHERE type='table'")
+            .fetch_all(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(tables, ["projects"]);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT id FROM projects")
+            .fetch_one(&mut db)
+            .await
+            .unwrap(),
+        "before-migration"
+    );
+    db.close().await.unwrap();
 }
