@@ -22,12 +22,12 @@ defineProps<{
         height="28"
         rx="8"
         fill="var(--surface-track)"
-        stroke="var(--accent-primary)"
+        stroke="var(--brand-mark)"
         stroke-width="1.75"
       />
       <path
         d="M8 18.5C10.2 18.5 10.6 11.5 12.8 11.5C15 11.5 15.4 21 17.6 21C19.8 21 20.4 13.5 22.6 13.5C23.5 13.5 24 16 24.8 16"
-        stroke="var(--accent-primary)"
+        stroke="var(--brand-mark)"
         stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
@@ -44,7 +44,7 @@ defineProps<{
     >
       <path
         d="M8 62 C 74 18, 134 86, 206 46 C 276 8, 342 74, 412 30"
-        stroke="var(--accent-primary)"
+        stroke="var(--brand-mark)"
         stroke-opacity="0.55"
         stroke-width="2"
         stroke-linecap="round"

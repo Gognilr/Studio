@@ -1,13 +1,13 @@
-:root,
-:root[data-theme='light'] {
+:root {
   color-scheme: light;
 
-  /* Slate workbench and restrained burnt-orange controls */
-  --surface-shell: #f1f3f6;
-  --surface-chrome: #fbfcfd;
+  /* Light studio workbench; legacy theme preferences inherit these tokens */
+  --surface-shell: #e9edf3;
+  --surface-chrome: #f7f9fb;
   --surface-panel: #ffffff;
-  --surface-track: #edf0f4;
-  --surface-active-cue: #fbefe9;
+  --surface-track: #edf0f5;
+  --surface-stage: #141824;
+  --surface-active-cue: #eef0fe;
   --border-subtle: #d8dfe7;
   --control-bg: #ffffff;
   --control-bg-hover: #edf1f6;
@@ -15,27 +15,29 @@
   /* Ink and accent */
   --text-primary: #182334;
   --text-secondary: #47576a;
-  --accent-primary: #a64428;
-  --accent-primary-hover: #8d341d;
+  --accent-primary: #4f5bd5;
+  --brand-mark: #a64428;
+  --mark-orange: #c75b39;
+  --accent-primary-hover: #3f4ac4;
   --accent-primary-ink: #ffffff;
-  --accent-soft: rgba(166, 68, 40, 0.09);
-  --accent-border: rgba(166, 68, 40, 0.32);
+  --accent-soft: rgba(79, 91, 213, 0.09);
+  --accent-border: rgba(79, 91, 213, 0.32);
 
   /* Semantic statuses tuned for light background contrast */
   --status-ok: #16794b;
   --status-ok-bg: rgba(22, 121, 75, 0.09);
   --status-ok-border: rgba(22, 121, 75, 0.28);
-  --status-warn: #b45309;
-  --status-warn-bg: rgba(180, 83, 9, 0.09);
-  --status-warn-border: rgba(180, 83, 9, 0.28);
+  --status-warn: #934306;
+  --status-warn-bg: rgba(147, 67, 6, 0.09);
+  --status-warn-border: rgba(147, 67, 6, 0.28);
   --status-block: #c02638;
   --status-block-bg: rgba(192, 38, 56, 0.08);
   --status-block-border: rgba(192, 38, 56, 0.28);
-  --focus-ring: #a64428;
+  --focus-ring: #4f5bd5;
 
   /* Media, waveform & elevation */
-  --wave-played: #a64428;
-  --wave-unplayed: #cbd5e0;
+  --wave-played: #4f5bd5;
+  --wave-unplayed: #78859a;
   --wave-tick: rgba(28, 25, 23, 0.14);
   --subtitle-bg: rgba(28, 25, 23, 0.86);
   --subtitle-ink: #ffffff;
@@ -64,7 +66,7 @@
   --space-6: 24px;
   --space-8: 32px;
   --space-12: 48px;
-  --window-gutter: clamp(18px, 3.4vw, 54px);
+  --window-gutter: clamp(18px, 3.15vw, 32px);
 
   /* Shapes */
   --radius-input: 8px;
@@ -83,49 +85,6 @@
   --motion-fast: 150ms;
   --motion-drawer: 200ms;
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
-}
-
-:root[data-theme='dark'] {
-  color-scheme: dark;
-
-  /* Studio Mixer Dark Console (optional dark theme) */
-  --surface-shell: #10121b;
-  --surface-chrome: #151823;
-  --surface-panel: #181b27;
-  --surface-track: #1b1f2d;
-  --surface-active-cue: #282d49;
-  --border-subtle: #303443;
-  --control-bg: #3b4056;
-  --control-bg-hover: #474d67;
-
-  --text-primary: #f3f4fc;
-  --text-secondary: #adb3c8;
-  --accent-primary: #afbaff;
-  --accent-primary-hover: #c3ccff;
-  --accent-primary-ink: #181d3d;
-  --accent-soft: rgba(175, 186, 255, 0.12);
-  --accent-border: rgba(175, 186, 255, 0.42);
-
-  --status-ok: #72dcc1;
-  --status-ok-bg: rgba(114, 220, 193, 0.1);
-  --status-ok-border: rgba(114, 220, 193, 0.35);
-  --status-warn: #ffcd8c;
-  --status-warn-bg: rgba(255, 205, 140, 0.1);
-  --status-warn-border: rgba(255, 205, 140, 0.35);
-  --status-block: #ffa2b2;
-  --status-block-bg: rgba(255, 162, 178, 0.1);
-  --status-block-border: rgba(255, 162, 178, 0.4);
-  --focus-ring: #98e4ff;
-
-  --wave-played: #afbaff;
-  --wave-unplayed: #3b4056;
-  --wave-tick: rgba(243, 244, 252, 0.14);
-  --subtitle-bg: rgba(16, 18, 27, 0.88);
-  --subtitle-ink: #f3f4fc;
-  --backdrop-overlay: rgba(10, 12, 20, 0.72);
-  --shadow-card: none;
-  --shadow-control: none;
-  --shadow-modal: 0 24px 60px rgba(0, 0, 0, 0.55);
 }
 
 *,
@@ -300,7 +259,6 @@ button:disabled {
   justify-content: center;
   padding: var(--space-6);
   background: var(--backdrop-overlay);
-  backdrop-filter: blur(4px);
 }
 
 .modal-card {

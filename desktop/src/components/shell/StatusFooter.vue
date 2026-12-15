@@ -76,12 +76,8 @@ const emit = defineEmits<{
 .status-hint { grid-column: 2; color: var(--text-secondary); overflow-wrap: anywhere; }
 .footer-right { flex: none; }
 .primary-cta { min-width: 164px; white-space: nowrap; }
-.footer-at-start .primary-cta {
-  background: var(--surface-panel);
-  border-color: var(--border-subtle);
-  color: var(--text-primary);
-}
-.footer-at-start .primary-cta:hover:not(:disabled) { background: var(--surface-track); border-color: var(--accent-border); }
+/* The start workspace already exposes the identical demo action next to import. */
+.footer-at-start .footer-right { display: none; }
 @media (max-height: 730px) { .status-footer { min-height: 65px; padding-block: 7px; } }
 @media (max-width: 760px) {
   .footer-left { flex-wrap: wrap; row-gap: 6px; }

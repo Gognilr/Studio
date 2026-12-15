@@ -166,6 +166,7 @@ function handleStepClick(step: StepItem) {
   display: flex;
   width: 100%;
   min-height: 45px;
+  padding-bottom: 3px;
   align-items: center;
   gap: 11px;
   padding: 0 clamp(8px, 1.2vw, 18px);
@@ -177,11 +178,22 @@ function handleStepClick(step: StepItem) {
   font-size: 14px;
   font-weight: 600;
 }
+/* Segment markers show progression without motion or changing step availability. */
+.step-btn::after {
+  content: '';
+  position: absolute;
+  inset: auto 10px 3px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--border-subtle);
+}
+.step-btn.active::after,
+.step-btn.done::after { background: var(--accent-primary); }
 .step-btn:disabled { opacity: 1; color: var(--text-secondary); }
 .step-btn:hover:not(:disabled) { background: var(--surface-track); color: var(--text-primary); }
 .step-btn.active { background: var(--surface-active-cue); border-color: var(--accent-border); color: var(--accent-primary); }
 .step-btn.active .step-circle { background: var(--accent-primary); color: var(--accent-primary-ink); border-color: transparent; }
-.step-btn.done .step-circle { background: var(--status-ok-bg); border-color: var(--status-ok-border); color: var(--status-ok); }
+.step-btn.done .step-circle { background: var(--surface-active-cue); border-color: var(--accent-border); color: var(--accent-primary); }
 .step-label { white-space: nowrap; }
 .step-circle {
   width: 25px;
