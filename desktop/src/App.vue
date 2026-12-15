@@ -54,7 +54,11 @@ const modalTriggerEl = ref<HTMLElement | null>(null);
 
 function openModal(kind: 'speaker' | 'settings' | 'scope' | 'export', trigger: HTMLElement | null) {
   if (kind === 'export' && !prod.canPreviewDemo) return;
-  modalTriggerEl.value = trigger;
+  const focused = document.activeElement;
+  modalTriggerEl.value = trigger ?? (
+    kind === 'speaker' && focused instanceof HTMLElement && focused !== document.body
+      ? focused : null
+  );
   activeModal.value = kind;
 }
 

@@ -52,9 +52,28 @@ function closeAndRestoreFocus() {
 }
 
 function handleKeydown(e: KeyboardEvent) {
+  const dialog = dialogRef.value;
+  if (!dialog || e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Escape') {
     e.preventDefault();
+    e.stopPropagation();
     closeAndRestoreFocus();
+    return;
+  }
+  if (e.key !== 'Tab' || e.ctrlKey || e.metaKey || e.altKey) return;
+  const controls = Array.from(dialog.querySelectorAll<HTMLElement>(
+    'button, input:not([type="hidden"]), select, textarea, a[href], audio[controls], [tabindex], [contenteditable="true"]',
+  )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled') &&
+    !el.closest('[hidden], [inert]') && el.getClientRects().length > 0 &&
+    getComputedStyle(el).visibility !== 'hidden');
+  const first = controls[0];
+  const last = controls[controls.length - 1];
+  const active = document.activeElement;
+  const outsideSequence = !active || !controls.includes(active as HTMLElement);
+  if (!first || outsideSequence || (e.shiftKey ? active === first : active === last)) {
+    e.preventDefault();
+    e.stopPropagation();
+    ((e.shiftKey ? last : first) ?? dialog).focus();
   }
 }
 
@@ -105,13 +124,13 @@ function handleVoiceOnly() {
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', handleKeydown);
+  window.addEventListener('keydown', handleKeydown, true);
   dialogRef.value?.focus();
 });
 
 onBeforeUnmount(() => {
   if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
-  window.removeEventListener('keydown', handleKeydown);
+  window.removeEventListener('keydown', handleKeydown, true);
 });
 </script>
 
@@ -124,6 +143,7 @@ onBeforeUnmount(() => {
       aria-modal="true"
       aria-labelledby="speaker-sheet-title"
       tabindex="-1"
+      @keydown.stop
     >
       <header class="modal-header">
         <div>
