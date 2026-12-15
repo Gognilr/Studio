@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { DemoSlideMeta } from '../../fixtures/demoCourse';
 import { useEditorStore } from '../../stores/editor';
 import { useImportSessionStore } from '../../stores/session';
@@ -24,7 +24,7 @@ const isComposing = ref(false);
 const showSourceNotes = ref(false);
 
 // Simple windowing for long lessons (155+ units) while keeping selected unit always reachable
-const ROW_ESTIMATE = 128;
+const rowEstimate = ref(128);
 const VIEWPORT_ROWS = 14;
 
 const activeUnitIndex = computed(() =>
@@ -36,7 +36,8 @@ const visibleRange = computed(() => {
   if (total <= 30) {
     return { start: 0, end: total };
   }
-  const start = Math.max(0, Math.floor(scrollTop.value / ROW_ESTIMATE) - 3);
+  const first = Math.floor(scrollTop.value / rowEstimate.value) - 3;
+  const start = Math.min(total - VIEWPORT_ROWS - 6, Math.max(0, first));
   const end = Math.min(total, start + VIEWPORT_ROWS + 6);
   return { start, end };
 });
@@ -45,9 +46,9 @@ const visibleUnits = computed(() =>
   editor.units.slice(visibleRange.value.start, visibleRange.value.end)
 );
 
-const topSpacerHeight = computed(() => visibleRange.value.start * ROW_ESTIMATE);
+const topSpacerHeight = computed(() => visibleRange.value.start * rowEstimate.value);
 const bottomSpacerHeight = computed(
-  () => Math.max(0, editor.units.length - visibleRange.value.end) * ROW_ESTIMATE
+  () => Math.max(0, editor.units.length - visibleRange.value.end) * rowEstimate.value
 );
 
 // Sample-mode segment tuning controls
@@ -63,25 +64,78 @@ watch(() => editor.isPlaying, playing => { if (playing) comparisonAudio.value?.p
 const comparisonSrc = computed(() => editor.pendingRedub?.activeTrack === 'A'
   ? editor.selectedUnit?.audioDataUrl : editor.pendingRedub?.audioDataUrl);
 
+// Scroll only this list, never the page or its preview. A programmatic jump
+// emits a scroll event too, but must not turn off following or remount the row.
+let jumpTop: number | null = null;
+
 function handleListScroll(e: Event) {
   const el = e.target as HTMLElement;
+  const isJump = jumpTop !== null && Math.abs(el.scrollTop - jumpTop) < 1;
+  jumpTop = null;
+  if (isJump) return;
   scrollTop.value = el.scrollTop;
-  if (editor.autoFollow) {
-    editor.autoFollow = false;
-  }
+  editor.autoFollow = false;
 }
+
+async function revealSelected() {
+  const list = listScrollRef.value;
+  const index = activeUnitIndex.value;
+  if (!list || index < 0 || editor.units[index]?.page !== editor.selectedPage) return;
+  const editing = () => isComposing.value || list.querySelector('textarea:focus, input:focus');
+  if (editing()) return;
+
+  // Virtualization needs a coarse window before the active card exists.
+  // Its true height depends on wrapping, pronunciation, and suggestions.
+  if (index < visibleRange.value.start || index >= visibleRange.value.end) {
+    scrollTop.value = index * rowEstimate.value;
+    await nextTick();
+  }
+  if (list !== listScrollRef.value || index !== activeUnitIndex.value || editing()) return;
+  const card = list.querySelector<HTMLElement>('.cue-card.active');
+  if (!card) return;
+  const delta = card.getBoundingClientRect().top - list.getBoundingClientRect().top - list.clientTop;
+  list.scrollTop += delta;
+  jumpTop = list.scrollTop;
+}
+
+// Explicit page navigation also works while automatic playback-follow is
+// paused, even if the same thumbnail is clicked after scrolling away.
+const pageRequest = ref(0);
+editor.$onAction(({ name, after }) => {
+  if (name === 'selectPage') after(() => { pageRequest.value++; });
+});
+let resize: ResizeObserver | undefined;
+onMounted(() => {
+  const list = listScrollRef.value;
+  if (!list) return;
+  const first = list.querySelector<HTMLElement>('.cue-card');
+  if (first?.offsetHeight) {
+    rowEstimate.value = first.offsetHeight + (parseFloat(getComputedStyle(list).rowGap) || 0);
+  }
+  void revealSelected();
+  if (typeof ResizeObserver !== 'undefined') {
+    resize = new ResizeObserver(() => {
+      if (editor.autoFollow) void revealSelected();
+    });
+    resize.observe(list);
+  }
+});
+onBeforeUnmount(() => resize?.disconnect());
+watch([() => editor.selectedUnitId, pageRequest], ([, request], [, prior]) => {
+  if (editor.autoFollow || request !== prior) void revealSelected();
+}, { flush: 'post' });
 
 function scrollBackToSelected() {
   editor.autoFollow = true;
-  if (listScrollRef.value && activeUnitIndex.value >= 0) {
-    listScrollRef.value.scrollTop = Math.max(0, activeUnitIndex.value * ROW_ESTIMATE - 60);
-    scrollTop.value = listScrollRef.value.scrollTop;
-  }
+  void revealSelected();
 }
 
-onMounted(() => {
-  if (activeUnitIndex.value >= visibleRange.value.end) scrollBackToSelected();
-});
+function selectFocusedUnit(id: string, e: FocusEvent) {
+  const target = e.target;
+  if (target instanceof HTMLElement && target.matches('textarea, input') && id !== editor.selectedUnitId) {
+    editor.selectUnit(id);
+  }
+}
 
 function onNarrationInput(unitId: string, event: Event) {
   if (isComposing.value) return;
@@ -193,6 +247,7 @@ function triggerSegmentRedub() {
         role="listitem"
         class="cue-card"
         :class="{ active: unit.id === editor.selectedUnitId, locked: unit.locked }"
+        @focusin="selectFocusedUnit(unit.id, $event)"
         @click="editor.selectUnit(unit.id)"
       >
         <div class="cue-head">
@@ -424,7 +479,12 @@ function triggerSegmentRedub() {
   gap: 6px;
 }
 
+.cue-list-scroll > * {
+  flex-shrink: 0;
+}
+
 .cue-list-scroll {
+  overflow-anchor: none;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
