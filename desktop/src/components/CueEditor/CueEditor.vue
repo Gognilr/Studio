@@ -162,7 +162,7 @@ function triggerSegmentRedub() {
 </script>
 
 <template>
-  <aside class="cue-editor" aria-label="讲稿与语段编辑工作区">
+  <aside class="cue-editor" :class="{ 'cue-editor--script': mode === 'script' }" aria-label="讲稿与语段编辑工作区">
     <!-- Read-only source notes for active page -->
     <div class="source-note-box">
       <div class="box-head">
@@ -201,6 +201,10 @@ function triggerSegmentRedub() {
 
     <!-- Toolbar: Jump back to active cue & undo -->
     <div class="cue-toolbar">
+      <div v-if="mode === 'script'" class="editor-heading">
+        <h2>讲稿</h2>
+        <span class="tabular-nums">第 {{ editor.selectedPage }} 页</span>
+      </div>
       <span class="tabular-nums cue-stats">
         共 {{ editor.units.length }} 句 · 待核 {{ editor.unreviewedCount }}
       </span>
@@ -691,5 +695,51 @@ textarea {
   .cue-toolbar { flex-wrap: wrap; gap: 8px; }
   .cue-toolbar > :first-child { flex-basis: 100%; }
   .toolbar-actions { justify-content: flex-start; }
+}
+
+.cue-editor--script { gap: 10px; padding: clamp(12px, 1.4vw, 20px); }
+.cue-editor--script .source-note-box { padding: 7px 10px; }
+.cue-editor--script .box-head { margin-bottom: 0; }
+.cue-editor--script .source-note-text { margin-top: 6px; max-height: min(12vh, 96px); overflow-y: auto; overflow-wrap: anywhere; }
+.cue-editor--script .source-note-empty { margin-top: 6px; }
+.cue-editor--script .cue-toolbar { flex-wrap: wrap; column-gap: 12px; row-gap: 4px; }
+.editor-heading { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.editor-heading h2 { color: var(--text-primary); font-size: 16px; font-weight: 650; margin: 0; }
+.editor-heading span { color: var(--text-secondary); font-size: 12px; white-space: nowrap; }
+.cue-editor--script .cue-stats { margin-inline-start: auto; }
+.cue-editor--script .toolbar-actions { flex-basis: 100%; justify-content: flex-end; }
+.cue-editor--script .cue-list-scroll { padding: 1px 5px 1px 1px; }
+.cue-editor--script .cue-card {
+  padding: 12px;
+  border-radius: 10px;
+  border-inline-start: 3px solid var(--border-subtle);
+  background: var(--surface-panel);
+}
+.cue-editor--script .cue-card.active {
+  background: var(--surface-active-cue);
+  border-color: var(--accent-border);
+  border-inline-start-color: var(--accent-primary);
+}
+.cue-editor--script .cue-head { min-width: 0; }
+.cue-editor--script .cue-id { overflow-wrap: anywhere; }
+.cue-editor--script .cue-badges { justify-content: flex-end; flex: 0 1 auto; }
+.cue-editor--script .cue-textarea,
+.cue-editor--script .tts-input {
+  min-width: 0;
+  background: var(--surface-panel);
+  color: var(--text-primary);
+}
+.cue-editor--script .cue-textarea { font-size: 15px; line-height: 1.6; display: block; }
+.cue-editor--script .tts-input { min-height: 30px; }
+.cue-editor--script :is(button, textarea, input):focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+@media (max-height: 740px) {
+  .cue-editor--script .cue-textarea { height: 112px; min-height: 88px; }
+  .cue-editor--script .cue-card { padding: 8px 10px; }
+}
+@media (max-width: 1160px) {
+  .cue-editor--script .cue-toolbar > :first-child { flex-basis: auto; }
 }
 </style>

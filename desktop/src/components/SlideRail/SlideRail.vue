@@ -18,7 +18,7 @@ const totalPages = computed(() => props.slides.length);
 </script>
 
 <template>
-  <aside class="slide-rail" aria-label="课件页面列表">
+  <aside class="slide-rail" :class="{ 'slide-rail--script': mode === 'script' }" aria-label="课件页面列表">
     <div class="rail-header">
       <span class="rail-title">页面列表</span>
       <span class="rail-count tabular-nums">{{ selectedPage }} / {{ totalPages }}</span>
@@ -232,5 +232,24 @@ const totalPages = computed(() => props.slides.length);
   .slide-rail { width: 100%; flex: none; border-right: 0; border-bottom: 1px solid var(--border-subtle); }
   .slide-list { display: flex; flex-direction: row; overflow-x: auto; }
   .slide-item { flex: 0 0 144px; }
+}
+
+.slide-rail--script .rail-header { min-height: 42px; }
+.slide-rail--script .slide-list { gap: 8px; }
+.slide-rail--script .slide-item { border-radius: 10px; }
+.slide-rail--script .slide-btn:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
+}
+.slide-rail--script .thumb-page {
+  background: var(--surface-panel);
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+.slide-rail--script .thumb-text-preview { inset-block-start: 25px; }
+@media (min-width: 991px) and (max-width: 1000px) {
+  .slide-rail--script { width: var(--rail-left-width); border-right: 1px solid var(--border-subtle); }
+  .slide-rail--script .slide-list { flex-direction: column; overflow: hidden auto; }
+  .slide-rail--script .slide-item { min-width: 0; }
 }
 </style>

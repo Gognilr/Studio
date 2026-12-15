@@ -287,7 +287,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="lesson-desk" :aria-label="props.mode === 'script' ? '编排讲稿工作台' : '预览样片工作台'">
+  <section class="lesson-desk" :class="{ 'lesson-desk--script': props.mode === 'script' }" :aria-label="props.mode === 'script' ? '编排讲稿工作台' : '预览样片工作台'">
     <SlideRail
       v-if="!session.voiceOnlyMode"
       :slides="session.slides"
@@ -466,5 +466,18 @@ onBeforeUnmount(() => {
 @media (max-width: 990px) {
   .lesson-desk { flex-direction: column; overflow-y: visible; height: auto; }
   .center-stage { overflow: visible; flex: none; }
+}
+
+/* The text is the editing surface; the center remains an independent scroll pane. */
+.lesson-desk--script {
+  --rail-left-width: clamp(148px, 14.2vw, 208px);
+  --rail-right-width: clamp(328px, 28vw, 420px);
+}
+.lesson-desk--script .center-stage {
+  gap: 14px;
+  padding: clamp(12px, 1.5vw, 22px);
+}
+@media (min-width: 991px) and (max-width: 1160px) {
+  .lesson-desk--script .center-stage { gap: 10px; padding: 12px; }
 }
 </style>
