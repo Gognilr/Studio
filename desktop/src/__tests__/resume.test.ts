@@ -75,6 +75,7 @@ describe('Project entry points and receipt-driven persistence', () => {
     invokeMock.mockReset().mockImplementation((cmd, args) => {
       if (cmd === 'runtime_probe') return ok({ os: 'win', arch: 'test', read_only_store: false });
       if (cmd === 'project_list') return ok([opened.project]);
+      if (cmd === 'legacy_list_copies') return ok([]);
       if (cmd === 'project_open') return ok(opened, opened.project.active_rev, 9);
       const { req } = args;
       if (cmd === 'draft_save') return ok(req.draft_seq + 1, req.base_revision, req.draft_seq + 1);
@@ -123,6 +124,8 @@ describe('Project entry points and receipt-driven persistence', () => {
 
   it('keeps the row active on a rejected archive and disables writes for a read-only library', async () => {
     await wrapper.get('.footer-left button').trigger('click');
+    await flushPromises();
+    expect(requests('legacy_list_copies')).toHaveLength(1);
     invokeMock.mockResolvedValueOnce(fail('PROJECT_BUSY'));
     await wrapper.get('.row-actions button:last-child').trigger('click');
     await flushPromises();
