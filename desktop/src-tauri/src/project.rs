@@ -20,17 +20,17 @@ pub struct OpenBody {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Annotation {
-    id: String,
-    kind: Option<String>,
-    page: u32,
-    unit_id: String,
-    label: String,
-    trigger_word: String,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
+pub(crate) struct Annotation {
+    pub(crate) id: String,
+    pub(crate) kind: Option<String>,
+    pub(crate) page: u32,
+    pub(crate) unit_id: String,
+    pub(crate) label: String,
+    pub(crate) trigger_word: String,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) w: f64,
+    pub(crate) h: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,7 +47,7 @@ pub struct Workspace {
     last_step: String,
     teaching_style: String,
     reviewed_ids: Vec<String>,
-    annotations: Vec<Annotation>,
+    pub(crate) annotations: Vec<Annotation>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -302,9 +302,6 @@ pub(crate) async fn render_snapshot(
             "尚有 {} 段讲稿未核对，请完成当前版本审稿",
             expected.difference(&actual).count()
         ));
-    }
-    if !workspace.annotations.is_empty() {
-        return Err("全课渲染暂不支持编排标注，请勿静默丢弃；需移除或待标注渲染支持".into());
     }
     let hash = sha256_hex(&serde_json::to_vec(&(&draft, &workspace)).map_err(|e| e.to_string())?);
     Ok((draft, workspace, hash))

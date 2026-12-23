@@ -694,11 +694,13 @@ async fn synthesize_controlled(
     let checked = check_units(&out, &units, request.speaker_id, preview, precise)?;
     let result = if preview {
         let wav = mono_wave(checked.rate, &checked.samples).map_err(|e| e.to_string())?;
-        let duration_ms = decode_pcm16(&wav).map_err(|e| e.to_string())?.duration_ms();
+        let pcm = decode_pcm16(&wav).map_err(|e| e.to_string())?;
+        let duration_ms = pcm.duration_ms();
         if precise {
             if checked.needs_review || checked.cues.last().is_none_or(|c| c.end_ms > duration_ms) {
                 return Err(BAD_RECEIPT.into());
             }
+            let duration_ms = (pcm.frames * 1000).div_ceil(u64::from(pcm.rate));
             VoiceOutput::Course {
                 wav_sha256: sha256_hex(&wav),
                 wav,
