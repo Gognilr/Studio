@@ -176,3 +176,81 @@ pub fn verify_workspace(
     }
     Ok(())
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeImageIndex {
+    source_sha256: String,
+    pages: BTreeMap<u32, (u32, String)>,
+}
+
+/// Called exactly once following the normal import's Office identity check.
+/// Never generate this index retrospectively from a reopened cache.
+pub fn record_native_images(dir: &Path, deck: &ParsedDeckResult) -> Result<(), String> {
+    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    if dir.join("native.images.json").exists() {
+        return Err("原生页图索引已存在".into());
+    }
+    let mut pages = BTreeMap::new();
+    let mut budget = DECK_LIMIT;
+    if let Some(images) = child(&dir, "slides") {
+        for slide in &deck.slides {
+            if let Some(bytes) = read_image(&images, slide.page, None, budget) {
+                budget -= bytes.len() as u64;
+                pages.insert(slide.page, (slide.slide_id, sha256_hex(&bytes)));
+            }
+        }
+    }
+    let receipt = NativeImageIndex {
+        source_sha256: deck.snapshot.sha256.clone(),
+        pages,
+    };
+    atomic_write(
+        &dir.join("native.images.json"),
+        &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(super) fn production_images(
+    dir: &Path,
+    deck: &ParsedDeckResult,
+    manual: &BTreeMap<u32, String>,
+) -> Result<BTreeMap<u32, Vec<u8>>, String> {
+    let images = child(dir, "slides").ok_or("课件缺少图片目录，请重新导入或补图")?;
+    let native: Option<NativeImageIndex> =
+        bounded_read(dir, "native.images.json", super::MAX_DECK_INDEX)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let mut budget = DECK_LIMIT;
+    let mut result = BTreeMap::new();
+    for slide in &deck.slides {
+        if slide.has_staticized_animation {
+            return Err(format!(
+                "第 {} 页有静态化动画，暂不支持完整动画生产",
+                slide.page
+            ));
+        }
+        let bytes = if let Some(hash) = manual.get(&slide.page) {
+            read_image(&images, slide.page, Some(hash), budget)
+        } else {
+            let (id, hash) = native
+                .as_ref()
+                .filter(|n| n.source_sha256 == deck.snapshot.sha256)
+                .and_then(|n| n.pages.get(&slide.page))
+                .ok_or_else(|| {
+                    format!(
+                        "第 {} 页缺少导入时的原生页图校验回执，请重新导入或补图",
+                        slide.page
+                    )
+                })?;
+            if *id != slide.slide_id || !valid_hash(hash) {
+                return Err(format!("第 {} 页原生图来源无效", slide.page));
+            }
+            read_image(&images, slide.page, None, budget).filter(|b| sha256_hex(b) == *hash)
+        }
+        .ok_or_else(|| format!("第 {} 页图缺失、损坏、校验不符或超过容量限制", slide.page))?;
+        budget -= bytes.len() as u64;
+        result.insert(slide.page, bytes);
+    }
+    Ok(result)
+}

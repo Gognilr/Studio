@@ -39,6 +39,7 @@ const PINNED: &[(&str, &str)] = &[
     ("app/speech_engine.py","9d75bb5617ef0e75100d212ed32af032d04004bc00dd6c3e71afa903a607aa66"),
     (GUARD,"a3eb15dba7ec8fcc049982e9dbf3981c2df859542b48252712379da21b8e0765"),
     ("runtime/ffmpeg/bin/ffmpeg.exe","09948d4cdd0650da6ff5a87577469f2a218dc2615ae379f8f734d24c49de0f73"),
+    ("runtime/ffmpeg/bin/ffprobe.exe","a6618e99bb58869ded3c6f37b53aa1a8d701c3591dbb7b5b317d47369c112be2"),
     ("runtime/GPT-SoVITS/GPT_SoVITS/TTS_infer_pack/TTS.py","cdc51d91d13649274f1d75b81566239e82660053140627a2d5454b5945d07161"),
     ("runtime/GPT-SoVITS/GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt",T2S),
     ("runtime/GPT-SoVITS/GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s2G2333k.pth",VITS),
@@ -80,6 +81,15 @@ fn runtime_root(resources: &Path) -> Result<PathBuf, String> {
         return Ok(root);
     }
     Err("未安装 TrainingVoiceOffline 离线配音引擎。".into())
+}
+
+/// Locate only integrity-pinned, bundled production media tools.
+pub fn production_media_tools(resources: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let root = runtime_root(resources)?;
+    Ok((
+        root.join("runtime/ffmpeg/bin/ffmpeg.exe"),
+        root.join("runtime/ffmpeg/bin/ffprobe.exe"),
+    ))
 }
 
 pub enum VoiceMode {
@@ -422,6 +432,42 @@ pub async fn synthesize(
     registry: &Mutex<SpeakerRegistry>,
     request: VoiceRequest<'_>,
 ) -> Result<VoiceOutput, String> {
+    synthesize_controlled(resources, data, registry, request, None).await
+}
+
+pub struct CourseVoiceControls<'a> {
+    pub temperature: f64,
+    pub seed: u32,
+    pub critical_phrases: &'a [String],
+    pub protected_terms: &'a [String],
+}
+
+/// Course units use the same pinned offline engine and receipt verification as
+/// existing standalone/preview workflows. Production accepts the returned WAV
+/// only when the receipt has no speech review flags.
+pub async fn synthesize_course_unit(
+    resources: &Path,
+    data: &Path,
+    registry: &Mutex<SpeakerRegistry>,
+    request: VoiceRequest<'_>,
+    controls: CourseVoiceControls<'_>,
+) -> Result<VoiceOutput, String> {
+    if !matches!(request.mode, VoiceMode::Preview)
+        || !controls.temperature.is_finite()
+        || !(0.05..=1.5).contains(&controls.temperature)
+    {
+        return Err("课程语音参数无效".into());
+    }
+    synthesize_controlled(resources, data, registry, request, Some(controls)).await
+}
+
+async fn synthesize_controlled(
+    resources: &Path,
+    data: &Path,
+    registry: &Mutex<SpeakerRegistry>,
+    request: VoiceRequest<'_>,
+    controls: Option<CourseVoiceControls<'_>>,
+) -> Result<VoiceOutput, String> {
     let _guard = VOICE_BUSY
         .try_lock()
         .map_err(|_| "本机已有配音任务运行，请稍后重试。")?;
@@ -464,7 +510,15 @@ pub async fn synthesize(
     )?;
     session.run(ManagedCommand::VoiceEnrol).await?;
     check_enrolment(work, &voice)?;
-    let plan = json!({"title":"独立配音","units":units});
+    let mut plan = json!({"title":"独立配音","units":units});
+    if let Some(controls) = controls {
+        for u in plan["units"].as_array_mut().ok_or(BAD_RECEIPT)? {
+            u["temperature"] = json!(controls.temperature);
+            u["seed"] = json!(controls.seed);
+        }
+        plan["critical_phrases"] = json!(controls.critical_phrases);
+        plan["protected_terms"] = json!(controls.protected_terms);
+    }
     write_json(&work.join("script.json"), &plan)?;
     session.run(ManagedCommand::VoiceGenerate).await?;
     let stdout = session.run(ManagedCommand::VoiceReceiptGuard).await?;

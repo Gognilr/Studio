@@ -1,0 +1,274 @@
+//! Native course input boundary: saved project snapshot, reviewed unit set,
+//! content-addressed source page images and the currently authorized local voice.
+use crate::{project, AppState};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+use studio_domain::{sha256_hex, DraftCourse, VoiceTone};
+use studio_engine::voice::{
+    production_media_tools, synthesize_course_unit, CourseVoiceControls, VoiceMode, VoiceOutput,
+    VoiceRequest,
+};
+use studio_media::native_render::RenderScene;
+
+pub(crate) struct PreparedCourse {
+    pub draft: DraftCourse,
+    pub scenes: Vec<RenderScene>,
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
+    pub plan_sha: String,
+    pub speaker_id: String,
+    pub speaker_rev: u32,
+}
+
+struct Inputs {
+    draft: DraftCourse,
+    images: BTreeMap<u32, Vec<u8>>,
+    speaker_id: String,
+    speaker_rev: u32,
+    snapshot_sha: String,
+    plan_sha: String,
+}
+
+fn support(draft: &DraftCourse) -> Result<(), String> {
+    let pages: BTreeSet<_> = draft.units.iter().map(|u| u.page).collect();
+    if pages != (1..=draft.page_count).collect() {
+        return Err("存在没有讲稿语段的课件页，不能省略页面；请补齐讲稿".into());
+    }
+    let gaps = studio_director::outline::verify_outline_coverage(draft);
+    if !gaps.is_empty() {
+        return Err(format!(
+            "第 {} 页核心要点未覆盖：{}",
+            gaps[0].page, gaps[0].core_id
+        ));
+    }
+    for u in &draft.units {
+        if u.card.is_some()
+            || u.visual
+                .as_ref()
+                .is_some_and(|v| v.image.is_some() || !v.marks.is_empty() || v.board.is_some())
+        {
+            return Err(format!("第 {} 页语段 {} 含测验卡、替换图、板书或动态标注；当前生产器不支持这些视觉内容，未渲染",u.page,u.id));
+        }
+        if u.reference != VoiceTone::Neutral {
+            return Err(format!(
+                "第 {} 页语段 {} 的语气没有对应的本机授权录音，未渲染",
+                u.page, u.id
+            ));
+        }
+        if u.tts_input
+            .as_deref()
+            .unwrap_or(&u.narration)
+            .trim()
+            .is_empty()
+        {
+            return Err(format!("第 {} 页语段 {} 的配音文本为空", u.page, u.id));
+        }
+        if u.tts_input
+            .as_deref()
+            .unwrap_or(&u.narration)
+            .chars()
+            .count()
+            > 1800
+        {
+            return Err(format!(
+                "第 {} 页语段 {} 的配音超过 1800 字，请拆分",
+                u.page, u.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn voice_hash(state: &AppState, id: &str, rev: u32) -> Result<String, String> {
+    let reg = state.speakers.lock().map_err(|_| "讲师授权不可用")?;
+    let profile = reg
+        .verify_active_for_job(id, rev)
+        .map_err(|_| "当前版本的讲师已撤销或没有授权，请重新导入并选择已授权的讲师")?;
+    Ok(profile.reference_audio_sha256.clone())
+}
+
+async fn inputs(state: &AppState, id: &str, rev: u32, seq: u32) -> Result<Inputs, String> {
+    let (draft, workspace, snapshot_sha) =
+        project::render_snapshot(&state.store, id, rev, seq).await?;
+    support(&draft)?;
+    let speaker_id = workspace
+        .speaker_id
+        .clone()
+        .ok_or("请先导入、选择已授权讲师并保存当前课程")?;
+    let speaker_rev = workspace
+        .speaker_rev
+        .ok_or("讲师授权版本缺失，请重新选择并保存")?;
+    let voice = voice_hash(state, &speaker_id, speaker_rev)?;
+    let images = project::render_images(&state.data_dir, &workspace, &draft)?;
+    let hashes: BTreeMap<_, _> = images.iter().map(|(&p, b)| (p, sha256_hex(b))).collect();
+    let plan_sha = sha256_hex(
+        &serde_json::to_vec(&(
+            id,
+            rev,
+            seq,
+            &snapshot_sha,
+            &speaker_id,
+            speaker_rev,
+            voice,
+            hashes,
+        ))
+        .map_err(|e| e.to_string())?,
+    );
+    Ok(Inputs {
+        draft,
+        images,
+        speaker_id,
+        speaker_rev,
+        snapshot_sha,
+        plan_sha,
+    })
+}
+
+/// Revalidate all project, workspace, source, image and voice bindings. In
+/// particular, a same-sequence workspace replacement cannot authorize a
+/// different candidate. No private reference audio leaves the registry.
+pub(crate) async fn validate_source(
+    state: &AppState,
+    id: &str,
+    rev: u32,
+    seq: u32,
+    plan_sha: &str,
+) -> Result<(), String> {
+    if inputs(state, id, rev, seq).await?.plan_sha != plan_sha {
+        return Err("当前课程、页图、审稿或讲师绑定已变化，请重新制作".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn prepare(
+    state: &AppState,
+    resources: &Path,
+    id: &str,
+    rev: u32,
+    seq: u32,
+    job_dir: &Path,
+    mut on_boundary: impl FnMut(usize) -> Result<(), String>,
+) -> Result<PreparedCourse, String> {
+    let input = inputs(state, id, rev, seq).await?;
+    let Inputs {
+        draft,
+        images,
+        speaker_id,
+        speaker_rev,
+        snapshot_sha,
+        plan_sha,
+    } = input;
+    // Trusted resource directory only, never PATH, CWD or a webview setting.
+    let resources_owned = resources.to_path_buf();
+    let (ffmpeg, ffprobe) =
+        tokio::task::spawn_blocking(move || production_media_tools(&resources_owned))
+            .await
+            .map_err(|_| "无法检查离线媒体组件")??;
+    let root = job_dir.canonicalize().map_err(|e| e.to_string())?;
+    let work = root.join("native-inputs");
+    fs::create_dir(&work).map_err(|e| e.to_string())?; // cannot reuse stale artifacts
+    let result = async {
+        for (page, bytes) in images {
+            studio_store::atomic_write(&work.join(format!("page-{page:04}.png")), &bytes)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut scenes = Vec::with_capacity(draft.units.len());
+        for (i, u) in draft.units.iter().enumerate() {
+            on_boundary(i)?;
+            let (_, _, current_sha) = project::render_snapshot(&state.store, id, rev, seq).await?;
+            if current_sha != snapshot_sha {
+                return Err("制作中的项目编排或审稿已变化".into());
+            }
+            voice_hash(state, &speaker_id, speaker_rev)?;
+            let rendered = synthesize_course_unit(
+                resources,
+                &state.data_dir,
+                &state.speakers,
+                VoiceRequest {
+                    speaker_id: &speaker_id,
+                    speaker_rev,
+                    script: u.tts_input.as_deref().unwrap_or(&u.narration),
+                    glossary: "",
+                    speed: u.speed,
+                    mode: VoiceMode::Preview,
+                },
+                CourseVoiceControls {
+                    temperature: u.temperature,
+                    seed: u.seed,
+                    critical_phrases: &draft.critical_phrases,
+                    protected_terms: &draft.protected_terms,
+                },
+            )
+            .await
+            .map_err(|e| format!("第 {} 页语段 {}：{e}", u.page, u.id))?;
+            let VoiceOutput::Preview {
+                wav,
+                needs_review: false,
+                ..
+            } = rendered
+            else {
+                return Err(format!(
+                    "第 {} 页语段 {} 配音或转写需人工核对，不能进入正式生产",
+                    u.page, u.id
+                ));
+            };
+            let path = work.join(format!("unit-{i:04}.wav"));
+            studio_store::atomic_write(&path, &wav).map_err(|e| e.to_string())?;
+            scenes.push(RenderScene {
+                id: u.id.clone(),
+                chapter: u.chapter,
+                image: work.join(format!("page-{:04}.png", u.page)),
+                wav: path,
+                narration: u.narration.clone(),
+                pause_ms: u.pause_after_ms,
+                thinking_ms: u.thinking_ms,
+            });
+        }
+        on_boundary(scenes.len())?;
+        validate_source(state, id, rev, seq, &plan_sha).await?;
+        Ok(PreparedCourse {
+            draft,
+            scenes,
+            ffmpeg,
+            ffprobe,
+            plan_sha,
+            speaker_id,
+            speaker_rev,
+        })
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&work);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn draft() -> DraftCourse {
+        serde_json::from_value(json!({"schema_version":1,"title":"测试","audience":"测试","source_sha256":"a".repeat(64),"page_count":1,
+          "chapters":[{"id":1,"title":"测试"}],"core_items":[{"id":"k","page":1,"text":"讲稿"}],
+          "units":[{"id":"u","page":1,"chapter":1,"kind":"lecture","narration":"讲稿","core_ids":["k"]}]})).unwrap()
+    }
+    #[test]
+    fn supported_default_and_explicit_rejection_of_omissions() {
+        let mut d = draft();
+        assert!(support(&d).is_ok());
+        d.page_count = 2;
+        assert!(support(&d).unwrap_err().contains("课件页"));
+        d.page_count = 1;
+        d.units[0].reference = VoiceTone::Question;
+        assert!(support(&d).unwrap_err().contains("语气"));
+        d.units[0].reference = VoiceTone::Neutral;
+        d.units[0].visual = Some(
+            serde_json::from_value(json!({"board":{"title":"要点","items":[{"text":"板书"}]}}))
+                .unwrap(),
+        );
+        assert!(support(&d).unwrap_err().contains("板书"));
+    }
+}

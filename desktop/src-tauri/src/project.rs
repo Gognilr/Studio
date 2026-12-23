@@ -36,6 +36,10 @@ struct Annotation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workspace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) speaker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) speaker_rev: Option<u32>,
     source_slug: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     slide_images: BTreeMap<u32, String>,
@@ -216,6 +220,11 @@ impl Workspace {
                 "practical" | "concise" | "interactive"
             )
             && self.source_slug.as_deref().is_none_or(valid_id)
+            && match (&self.speaker_id, self.speaker_rev) {
+                (None, None) => true,
+                (Some(id), Some(rev)) => valid_id(id) && rev > 0,
+                _ => false,
+            }
             && self.slide_images.iter().all(|(&page, hash)| {
                 self.source_slug.is_some()
                     && (1..=draft.page_count).contains(&page)
@@ -258,6 +267,64 @@ fn load_workspace(
         && file.draft_sha == sha256_hex(&serde_json::to_vec(draft).ok()?)
         && file.workspace.matches(draft))
     .then_some(file.workspace)
+}
+
+/// Native worker input only; do not use restored display data or a renderer path.
+pub(crate) async fn render_snapshot(
+    store: &StudioStore,
+    id: &str,
+    rev: u32,
+    seq: u32,
+) -> Result<(DraftCourse, Workspace, String), String> {
+    let project = store
+        .list_projects(false)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|p| p.id == id && p.active_rev == rev)
+        .ok_or("项目版本已切换或归档")?;
+    let (draft, current) = store
+        .load_verified_draft(id, rev)
+        .await
+        .map_err(|e| e.to_string())?;
+    if current != seq
+        || draft.source_sha256 != project.source_sha
+        || validate_draft(&draft).is_err()
+    {
+        return Err("已保存课程版本或来源无效".into());
+    }
+    let workspace = load_workspace(store, id, rev, seq, &draft)
+        .ok_or("当前保存版本缺少有效编排回执，请重新保存")?;
+    let actual: BTreeSet<_> = workspace.reviewed_ids.iter().map(String::as_str).collect();
+    let expected: BTreeSet<_> = draft.units.iter().map(|u| u.id.as_str()).collect();
+    if actual != expected || actual.len() != workspace.reviewed_ids.len() {
+        return Err(format!(
+            "尚有 {} 段讲稿未核对，请完成当前版本审稿",
+            expected.difference(&actual).count()
+        ));
+    }
+    if !workspace.annotations.is_empty() {
+        return Err("全课渲染暂不支持编排标注，请勿静默丢弃；需移除或待标注渲染支持".into());
+    }
+    let hash = sha256_hex(&serde_json::to_vec(&(&draft, &workspace)).map_err(|e| e.to_string())?);
+    Ok((draft, workspace, hash))
+}
+
+pub(crate) fn render_images(
+    root: &Path,
+    workspace: &Workspace,
+    draft: &DraftCourse,
+) -> Result<BTreeMap<u32, Vec<u8>>, String> {
+    let slug = workspace
+        .source_slug
+        .as_deref()
+        .ok_or("未保存课程课件来源")?;
+    let dir = deck_dir(root, slug).ok_or("课件目录无效")?;
+    let deck = checked_deck(&dir, &draft.source_sha256).ok_or("课件原件或索引校验失败")?;
+    if deck.page_count != draft.page_count {
+        return Err("课件页数与讲稿不一致".into());
+    }
+    images::production_images(&dir, &deck, &workspace.slide_images)
 }
 
 pub async fn open(store: &StudioStore, req: IpcRequest<OpenBody>) -> IpcResponse<Opened> {
