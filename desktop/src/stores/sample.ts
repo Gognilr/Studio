@@ -8,9 +8,10 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
   const editor = useEditorStore(), session = useImportSessionStore();
   const busy = ref(false), error = ref(''), result = ref<SampleRenderResult | null>(null);
   const lock = ref<ProductionLock | null>(null);
+  const restoredMediaOnly = ref(false);
   let epoch = 0;
   const matching = computed(() => !!lock.value && !session.demoMode && !editor.hasUnsavedChanges &&
-    !session.sourceMissing && session.canSynthesizeVoice && !editor.readOnly &&
+    !session.sourceMissing && (session.canSynthesizeVoice || restoredMediaOnly.value) && !editor.readOnly &&
     lock.value.project_id === editor.projectId && lock.value.base_revision === editor.activeRevision &&
     lock.value.draft_seq === editor.draftSeq);
   const eligible = computed(() => !session.demoMode && session.canSynthesizeVoice &&
@@ -21,6 +22,7 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
     ++epoch;
     result.value = null;
     lock.value = null;
+    restoredMediaOnly.value = false;
     busy.value = false;
     error.value = '';
   }
@@ -33,6 +35,7 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
     if (new Set(extra).size !== extra.length || extra.some(id => !ids.includes(id))) return false;
     const ticket = ++epoch;
     result.value = lock.value = null;
+    restoredMediaOnly.value = false;
     busy.value = true;
     error.value = '';
     try {
@@ -58,7 +61,8 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
   }
 
   function restore(savedLock: ProductionLock, sample: SampleRenderResult): boolean {
-    if (!eligible.value || busy.value || editor.hasUnsavedChanges ||
+    if (session.demoMode || editor.readOnly || session.sourceMissing || editor.unreviewedCount > 0 ||
+        !editor.units.length || busy.value || editor.hasUnsavedChanges ||
         savedLock.project_id !== editor.projectId || savedLock.base_revision !== editor.activeRevision ||
         savedLock.draft_seq !== editor.draftSeq || !sample?.job_id ||
         !Number.isSafeInteger(sample.duration_ms) || sample.duration_ms <= 0 ||
@@ -66,6 +70,9 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
         new Set(sample.scene_ids).size !== sample.scene_ids.length ||
         sample.scene_ids.some(id => !editor.units.some(unit => unit.id === id))) return false;
     invalidate();
+    // This is only the server-verified existing media receipt from project_resume_media.
+    // It never establishes a synthesis grant or permits generation of a new sample.
+    restoredMediaOnly.value = true;
     lock.value = { ...savedLock };
     result.value = sample;
     return playable.value;

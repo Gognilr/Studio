@@ -33,7 +33,7 @@ const duration = computed(() => Math.round((sample.result?.duration_ms ?? 0)/100
       <button class="btn-secondary" type="button" :disabled="!sample.playable || sample.busy" @click="sample.replay()">在系统播放器打开代表片</button>
     </div>
     <p v-if="extras.length">额外选段：{{ extras.join('、') }}</p>
-    <p v-if="!sample.eligible">请先恢复课件来源、授权讲师并核对全部讲稿，再制作代表片。</p>
+    <p v-if="!sample.eligible">{{ sample.playable ? '已核验的原有代表片仍可播放；制作新样片须另行导入并授权讲师录音。' : '请先恢复课件来源、授权讲师并核对全部讲稿，再制作代表片。' }}</p>
     <p v-if="sample.playable && sample.result" role="status">已确认本机样片 · 约 {{ duration }} 秒 · {{ sample.result.scene_ids.length }} 段（{{ sample.result.scene_ids.join('、') }}）。内嵌播放器使用实际字幕及波形；系统播放器是较大文件或解码失败时的备用方式。</p>
     <p v-if="sample.error" class="sample-error" role="alert">{{ sample.error }}</p>
     <NativeSampleVideo v-if="sample.playable" />

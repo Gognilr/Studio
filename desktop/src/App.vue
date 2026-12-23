@@ -160,10 +160,10 @@ async function handleResumeProject(project: ProjectSummary) {
   // Old list labels do not establish a playable sample or finished candidate.
   const initial = loaded.data.workspace?.last_step === 'intake' && !session.sourceMissing ? 'intake' : 'script';
   enterStep(initial);
-  if (!session.canSynthesizeVoice || session.sourceMissing || editor.readOnly || editor.unreviewedCount > 0) return;
+  if (session.sourceMissing || editor.readOnly || editor.unreviewedCount > 0) return;
   const lock = { project_id: editor.projectId, base_revision: editor.activeRevision, draft_seq: editor.draftSeq };
   const current = () => editor.projectId === lock.project_id && editor.activeRevision === lock.base_revision &&
-    editor.draftSeq === lock.draft_seq && !editor.hasUnsavedChanges && session.canSynthesizeVoice &&
+    editor.draftSeq === lock.draft_seq && !editor.hasUnsavedChanges && !session.sourceMissing && !editor.readOnly &&
     activeSurface.value === 'workspace';
   if (!current()) return;
   try {
@@ -316,7 +316,7 @@ const footerConfig = computed(() => {
     }
     case 'sample':
       return {
-        statusText: session.canSynthesizeVoice ? (session.demoMode ? '示例课可进入制作演示' : '可继续本机制作') : '未选择已授权讲师，不能制作全课',
+        statusText: session.canSynthesizeVoice ? (session.demoMode ? '示例课可进入制作演示' : '可继续本机制作') : nativeSample.playable ? '已核验旧代表片可播放；制作新媒体需重新授权讲师' : '未选择已授权讲师，不能制作全课',
         statusTone: session.canSynthesizeVoice ? ('ok' as const) : ('warn' as const),
         backLabel: '上一步：编排讲稿',
         primaryLabel: session.canSynthesizeVoice ? '进入全课制作' : '先授权讲师声音',

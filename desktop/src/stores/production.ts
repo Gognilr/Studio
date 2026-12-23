@@ -101,7 +101,8 @@ export const useProductionStore = defineStore('production', () => {
     exportCompleted.value = false;
     lastExportTargetDir.value = null;
   }
-  const canStartNative = computed(() => !isDemo.value && !isActiveJob.value && (!activeJobId.value || nativeTerminal.value));
+  const canAdoptNative = computed(() => !isDemo.value && !isActiveJob.value && (!activeJobId.value || nativeTerminal.value));
+  const canStartNative = computed(() => canAdoptNative.value && session.canSynthesizeVoice);
   function stopPolling() { if (timer !== undefined) clearTimeout(timer); timer = undefined; }
   watch(currentLock, (valid) => {
     if (!valid && nativeLock.value) {
@@ -264,7 +265,7 @@ export const useProductionStore = defineStore('production', () => {
   }
 
   async function restoreBackendJob(lock: ProductionLock, job: JobSnapshotResult): Promise<boolean> {
-    if (session.demoMode || demoProject.value || !session.canSynthesizeVoice || !canStartNative.value ||
+    if (session.demoMode || demoProject.value || !canAdoptNative.value ||
         editor.hasUnsavedChanges || editor.readOnly || session.sourceMissing || editor.unreviewedCount > 0 ||
         lock.project_id !== editor.projectId || lock.base_revision !== editor.activeRevision || lock.draft_seq !== editor.draftSeq ||
         job.project_id !== lock.project_id || job.revision !== lock.base_revision || job.kind !== 'full_render' ||

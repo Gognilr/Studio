@@ -25,6 +25,10 @@ const ack = (data: unknown) => ({ ok: true, data, revision: 3, draft_seq: 9 });
 function realProject() {
   const editor = useEditorStore();
   editor.loadStressFixture(3);
+  const session=useImportSessionStore();
+  session.speakers=[{id:'fixture-speaker',name:'虚构讲师',role:'虚构',authorized:true,referenceText:'虚构参考句',noiseWarning:false,sampleDurationMs:4000,speakerRev:1}];
+  session.selectedSpeakerId='fixture-speaker';
+  editor.saveState='saved';
   for (const unit of editor.units) unit.reviewed = true;
   editor.projectId = lock.project_id;
   editor.activeRevision = lock.base_revision;
