@@ -2,9 +2,9 @@
 //! optimistic locking (`base_revision` + `draft_seq`), schema version guards, and crash recovery.
 
 mod backup;
+pub mod delivery_history;
 pub mod legacy;
 pub mod migration;
-pub mod delivery_history;
 mod snapshot;
 pub mod voice_draft;
 use chrono::Utc;
@@ -572,21 +572,40 @@ impl StudioStore {
 
     /// Copy only a verified revision; project.json mirrors the SQLite pointer.
     pub async fn fork_revision(&self, project_id: &str, from_rev: u32) -> Result<u32, StoreError> {
-        self.fork_at(project_id,from_rev,None).await
+        self.fork_at(project_id, from_rev, None).await
     }
     /// User-visible copy requires this exact, saved, currently active revision.
-    pub async fn fork_current_revision(&self,project_id:&str,from_rev:u32,seq:u32)->Result<u32,StoreError>{
-        self.fork_at(project_id,from_rev,Some(seq)).await
+    pub async fn fork_current_revision(
+        &self,
+        project_id: &str,
+        from_rev: u32,
+        seq: u32,
+    ) -> Result<u32, StoreError> {
+        self.fork_at(project_id, from_rev, Some(seq)).await
     }
-    async fn fork_at(&self,project_id:&str,from_rev:u32,expected_seq:Option<u32>)->Result<u32,StoreError>{
+    async fn fork_at(
+        &self,
+        project_id: &str,
+        from_rev: u32,
+        expected_seq: Option<u32>,
+    ) -> Result<u32, StoreError> {
         self.ensure_writable()?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         Self::require_active(&mut tx, project_id).await?;
-        if let Some(seq)=expected_seq{
-            let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE project_id=? AND ended_at IS NULL)").bind(project_id).fetch_one(&mut *tx).await?;
-            if busy {return Err(StoreError::ProjectBusy)}
+        if let Some(seq) = expected_seq {
+            let busy: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE project_id=? AND ended_at IS NULL)",
+            )
+            .bind(project_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if busy {
+                return Err(StoreError::ProjectBusy);
+            }
             let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects p JOIN revisions r ON p.id=r.project_id AND p.active_rev=r.rev WHERE p.id=? AND r.rev=? AND r.draft_seq=? AND p.archived_at IS NULL)").bind(project_id).bind(from_rev).bind(seq).fetch_one(&mut *tx).await?;
-            if !valid{return Err(StoreError::LibraryConflict)}
+            if !valid {
+                return Err(StoreError::LibraryConflict);
+            }
         }
         let source = self
             .verified_snapshot(&mut tx, project_id, from_rev, Access::Recover)

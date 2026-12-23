@@ -556,15 +556,29 @@ pub fn render_course(
 /// Only the native worker supplies the per-project private cache directory. Outputs,
 /// signed plans and human review remain revision/sequence specific, never cached together.
 pub fn render_course_with_project_cache(
-    work_dir: &Path, project_cache: &Path, ffmpeg: &Path, ffprobe: &Path, scenes: &[RenderScene],
+    work_dir: &Path,
+    project_cache: &Path,
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    scenes: &[RenderScene],
     on_boundary: impl FnMut(usize) -> Result<(), String>,
-) -> Result<RenderedCourse, String>{
-    let work=makedir(work_dir)?;let shared=makedir(project_cache)?;
-    if work.parent()!=shared.parent()||work==shared||shared.file_name()!=Some(std::ffi::OsStr::new("shared-unit-assets")) {return Err("invalid project cache scope".into())}
+) -> Result<RenderedCourse, String> {
+    let work = makedir(work_dir)?;
+    let shared = makedir(project_cache)?;
+    if work.parent() != shared.parent()
+        || work == shared
+        || shared.file_name() != Some(std::ffi::OsStr::new("shared-unit-assets"))
+    {
+        return Err("invalid project cache scope".into());
+    }
     render_cached(&work, Some(&shared), ffmpeg, ffprobe, scenes, on_boundary)
 }
 fn render_cached(
-    work_dir: &Path, shared:Option<&Path>, ffmpeg: &Path, ffprobe: &Path, scenes: &[RenderScene],
+    work_dir: &Path,
+    shared: Option<&Path>,
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    scenes: &[RenderScene],
     mut on_boundary: impl FnMut(usize) -> Result<(), String>,
 ) -> Result<RenderedCourse, String> {
     if scenes.is_empty() {
@@ -664,7 +678,11 @@ fn render_cached(
             serde_json::to_vec(&json!([
                 CACHE_VERSION,
                 // A sealed cache entry cannot be transplanted into another project.
-                cache.parent().and_then(|p|p.parent()).and_then(|p|p.file_name()).and_then(|s|s.to_str()),
+                cache
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str()),
                 identity,
                 s.id,
                 s.chapter,
@@ -1029,16 +1047,53 @@ mod tests {
         }
     }
     #[test]
-    #[ignore="requires actual FFmpeg and FFprobe"]
-    fn forked_revision_reuses_only_unchanged_scene_and_keeps_previous_export(){
-        let root=fresh_dir(&std::env::temp_dir()).unwrap();let f=PathBuf::from(std::env::var_os("STUDIO_TEST_FFMPEG").unwrap_or_else(||"/usr/bin/ffmpeg".into()));let p=PathBuf::from(std::env::var_os("STUDIO_TEST_FFPROBE").unwrap_or_else(||"/usr/bin/ffprobe".into()));
-        let a=fixture(&f,&root,"first","red",440);let mut b=fixture(&f,&root,"second","blue",880);b.chapter=2;
-        let cache=root.join("shared-unit-assets");let first=render_course_with_project_cache(&root.join("render-v0001"),&cache,&f,&p,&[a.clone(),b.clone()],|_|Ok(())).unwrap();
-        let original=&first.files.iter().find(|x|x.0=="course.mp4").unwrap().1;let old=sha(original).unwrap();
-        let n=||fs::read_dir(cache.join("native-unit-cache")).unwrap().flatten().filter(|e|e.path().extension().is_some_and(|x|x=="mkv")).count();
-        assert_eq!(n(),2); b.narration="修改第二段".into();b.cues[0].text=b.narration.clone();
-        let second=render_course_with_project_cache(&root.join("render-v0002"),&cache,&f,&p,&[a,b],|_|Ok(())).unwrap();
-        assert!(second.srt_content.contains("修改第二段"));assert!(!first.srt_content.contains("修改第二段"));assert_eq!(n(),3);assert_eq!(sha(original).unwrap(),old);
+    #[ignore = "requires actual FFmpeg and FFprobe"]
+    fn forked_revision_reuses_only_unchanged_scene_and_keeps_previous_export() {
+        let root = fresh_dir(&std::env::temp_dir()).unwrap();
+        let f = PathBuf::from(
+            std::env::var_os("STUDIO_TEST_FFMPEG").unwrap_or_else(|| "/usr/bin/ffmpeg".into()),
+        );
+        let p = PathBuf::from(
+            std::env::var_os("STUDIO_TEST_FFPROBE").unwrap_or_else(|| "/usr/bin/ffprobe".into()),
+        );
+        let a = fixture(&f, &root, "first", "red", 440);
+        let mut b = fixture(&f, &root, "second", "blue", 880);
+        b.chapter = 2;
+        let cache = root.join("shared-unit-assets");
+        let first = render_course_with_project_cache(
+            &root.join("render-v0001"),
+            &cache,
+            &f,
+            &p,
+            &[a.clone(), b.clone()],
+            |_| Ok(()),
+        )
+        .unwrap();
+        let original = &first.files.iter().find(|x| x.0 == "course.mp4").unwrap().1;
+        let old = sha(original).unwrap();
+        let n = || {
+            fs::read_dir(cache.join("native-unit-cache"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "mkv"))
+                .count()
+        };
+        assert_eq!(n(), 2);
+        b.narration = "修改第二段".into();
+        b.cues[0].text = b.narration.clone();
+        let second = render_course_with_project_cache(
+            &root.join("render-v0002"),
+            &cache,
+            &f,
+            &p,
+            &[a, b],
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(second.srt_content.contains("修改第二段"));
+        assert!(!first.srt_content.contains("修改第二段"));
+        assert_eq!(n(), 3);
+        assert_eq!(sha(original).unwrap(), old);
         fs::remove_dir_all(root).unwrap();
     }
     // Run with installed native binaries (no mock). Linux default is used by cloud CI;

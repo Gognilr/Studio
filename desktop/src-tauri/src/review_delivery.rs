@@ -107,18 +107,18 @@ pub(crate) fn show_movie(path: &Path) -> Result<(), String> {
         })
         .map_err(|_| "无法打开系统播放器，请检查默认视频播放程序".into())
 }
-pub(crate) fn pick_directory(legacy:bool) -> Result<Option<PathBuf>, String> {
-    let label=if legacy{"选择旧课目录（只读）"}else{"选择课程交付目录"};
+pub(crate) fn pick_directory(legacy: bool) -> Result<Option<PathBuf>, String> {
+    let label = if legacy {
+        "选择旧课目录（只读）"
+    } else {
+        "选择课程交付目录"
+    };
     #[cfg(target_os="windows")]
     let output=Command::new(system_exe("System32/WindowsPowerShell/v1.0/powershell.exe")?)
         .env("STUDIO_PICK_LABEL",label).args(["-NoProfile","-NonInteractive","-STA","-Command",r#"[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);Add-Type -AssemblyName System.Windows.Forms;$d=New-Object Windows.Forms.FolderBrowserDialog;$d.Description=$env:STUDIO_PICK_LABEL;try {if($d.ShowDialog() -eq 'OK'){[Console]::Write($d.SelectedPath)}}finally{$d.Dispose()}"#]).output();
     #[cfg(target_os = "linux")]
     let output = Command::new("/usr/bin/zenity")
-        .args([
-            "--file-selection",
-            "--directory",
-            "--title", label,
-        ])
+        .args(["--file-selection", "--directory", "--title", label])
         .output();
     #[cfg(target_os = "macos")]
     let output = Command::new("/usr/bin/osascript")
@@ -126,7 +126,8 @@ pub(crate) fn pick_directory(legacy:bool) -> Result<Option<PathBuf>, String> {
             "-e",
             r#"on run argv
 return POSIX path of (choose folder with prompt (item 1 of argv))
-end run"#,label,
+end run"#,
+            label,
         ])
         .output();
     let o = output.map_err(|_| "系统目录选择框不可用")?;
@@ -293,7 +294,7 @@ pub(crate) async fn export_pick_dir(
             None,
         ));
     }
-    let selected = tokio::task::spawn_blocking(||pick_directory(false))
+    let selected = tokio::task::spawn_blocking(|| pick_directory(false))
         .await
         .map_err(|_| "目录选择中断")??;
     let Some(p) = selected else {

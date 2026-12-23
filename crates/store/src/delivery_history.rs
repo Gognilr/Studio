@@ -1,37 +1,166 @@
 //! Local publication receipts only; this ledger never proves that a file still
 //! exists or that a different draft has been reviewed. No absolute private paths.
 use super::StudioStore;
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
-#[derive(Clone,Debug,Serialize,Deserialize)]
-pub struct DeliveryRecord {pub delivered_at:String,pub version:u32,pub seq:u32,pub delivery_name:String,pub files:Vec<String>}
-fn name_ok(s:&str)->bool{!s.is_empty()&& s.len()<=256&&s.trim()==s && !s.starts_with('.')&&!s.contains(['/', '\\', ':'])&&!s.chars().any(char::is_control)}
-fn validate(r:&DeliveryRecord)->bool{
-    chrono::DateTime::parse_from_rfc3339(&r.delivered_at).is_ok()&&r.version>0&&r.seq>0&&name_ok(&r.delivery_name)
-    &&!r.files.is_empty()&&r.files.len()<=8192&&r.files.iter().all(|f|f.len()<=512&&f.split('/').all(name_ok))
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeliveryRecord {
+    pub delivered_at: String,
+    pub version: u32,
+    pub seq: u32,
+    pub delivery_name: String,
+    pub files: Vec<String>,
+}
+fn name_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.trim() == s
+        && !s.starts_with('.')
+        && !s.contains(['/', '\\', ':'])
+        && !s.chars().any(char::is_control)
+}
+fn validate(r: &DeliveryRecord) -> bool {
+    chrono::DateTime::parse_from_rfc3339(&r.delivered_at).is_ok()
+        && r.version > 0
+        && r.seq > 0
+        && name_ok(&r.delivery_name)
+        && !r.files.is_empty()
+        && r.files.len() <= 8192
+        && r.files
+            .iter()
+            .all(|f| f.len() <= 512 && f.split('/').all(name_ok))
 }
 const CREATE:&str="CREATE TABLE IF NOT EXISTS delivered_bundles(id INTEGER PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),rev INTEGER NOT NULL,seq INTEGER NOT NULL,bundle_hash TEXT NOT NULL,delivered_at TEXT NOT NULL,payload TEXT NOT NULL)";
-fn bad()->String{"交付历史不可用，已交付的文件不会因此被删除。".into()}
+fn bad() -> String {
+    "交付历史不可用，已交付的文件不会因此被删除。".into()
+}
 impl StudioStore {
- /// Only called after the native exporter successfully commits and returns its concrete index.
- /// It is not exposed to IPC as a write command.
- pub async fn record_native_delivery(&self,id:&str,hash:&str,entry:DeliveryRecord)->Result<(),String>{
-    if self.is_read_only()||uuid::Uuid::parse_str(id).is_err()||hash.len()!=64||!hash.bytes().all(|c|c.is_ascii_hexdigit())||!validate(&entry){return Err(bad())}
-    let payload=serde_json::to_string(&entry).map_err(|_|bad())?;let mut tx=self.pool().begin_with("BEGIN IMMEDIATE").await.map_err(|_|bad())?;
-    sqlx::query(CREATE).execute(&mut *tx).await.map_err(|_|bad())?;
-    let res=sqlx::query("INSERT INTO delivered_bundles(project_id,rev,seq,bundle_hash,delivered_at,payload) SELECT project_id,?,?,?, ?,? FROM revisions WHERE project_id=? AND rev=? AND draft_seq>=?")
+    /// Only called after the native exporter successfully commits and returns its concrete index.
+    /// It is not exposed to IPC as a write command.
+    pub async fn record_native_delivery(
+        &self,
+        id: &str,
+        hash: &str,
+        entry: DeliveryRecord,
+    ) -> Result<(), String> {
+        if self.is_read_only()
+            || uuid::Uuid::parse_str(id).is_err()
+            || hash.len() != 64
+            || !hash.bytes().all(|c| c.is_ascii_hexdigit())
+            || !validate(&entry)
+        {
+            return Err(bad());
+        }
+        let payload = serde_json::to_string(&entry).map_err(|_| bad())?;
+        let mut tx = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|_| bad())?;
+        sqlx::query(CREATE)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| bad())?;
+        let res=sqlx::query("INSERT INTO delivered_bundles(project_id,rev,seq,bundle_hash,delivered_at,payload) SELECT project_id,?,?,?, ?,? FROM revisions WHERE project_id=? AND rev=? AND draft_seq>=?")
        .bind(entry.version).bind(entry.seq).bind(hash).bind(entry.delivered_at).bind(payload).bind(id).bind(entry.version).bind(entry.seq).execute(&mut *tx).await.map_err(|_|bad())?;
-    if res.rows_affected()!=1{return Err(bad())}tx.commit().await.map_err(|_|bad())
- }
- pub async fn project_delivery_records(&self,id:&str,rev:u32,seq:u32)->Result<Vec<DeliveryRecord>,String>{
-   let mut tx=self.pool().begin().await.map_err(|_|bad())?;
-   let scope:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects p JOIN revisions r ON p.id=r.project_id AND p.active_rev=r.rev WHERE p.id=? AND r.rev=? AND r.draft_seq=? AND p.archived_at IS NULL)")
-      .bind(id).bind(rev).bind(seq).fetch_one(&mut *tx).await.map_err(|_|bad())?;if !scope{return Err("当前工程或版本已切换，请重新打开。".into())}
-   let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivered_bundles')").fetch_one(&mut *tx).await.map_err(|_|bad())?;
-   if !exists{return Ok(vec![])}
-   let rows=sqlx::query("SELECT rev,seq,delivered_at,payload FROM delivered_bundles WHERE project_id=? ORDER BY id DESC LIMIT 500").bind(id).fetch_all(&mut *tx).await.map_err(|_|bad())?;
-   rows.into_iter().map(|r|{let v:DeliveryRecord=serde_json::from_str(r.try_get::<&str,_>(3).map_err(|_|bad())?).map_err(|_|bad())?;
-     if !validate(&v)||v.version!=r.try_get::<u32,_>(0).map_err(|_|bad())?||v.seq!=r.try_get::<u32,_>(1).map_err(|_|bad())?||v.delivered_at!=r.try_get::<String,_>(2).map_err(|_|bad())?{return Err(bad())}Ok(v)}).collect()
- }
+        if res.rows_affected() != 1 {
+            return Err(bad());
+        }
+        tx.commit().await.map_err(|_| bad())
+    }
+    pub async fn project_delivery_records(
+        &self,
+        id: &str,
+        rev: u32,
+        seq: u32,
+    ) -> Result<Vec<DeliveryRecord>, String> {
+        let mut tx = self.pool().begin().await.map_err(|_| bad())?;
+        let scope:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects p JOIN revisions r ON p.id=r.project_id AND p.active_rev=r.rev WHERE p.id=? AND r.rev=? AND r.draft_seq=? AND p.archived_at IS NULL)")
+      .bind(id).bind(rev).bind(seq).fetch_one(&mut *tx).await.map_err(|_|bad())?;
+        if !scope {
+            return Err("当前工程或版本已切换，请重新打开。".into());
+        }
+        let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivered_bundles')").fetch_one(&mut *tx).await.map_err(|_|bad())?;
+        if !exists {
+            return Ok(vec![]);
+        }
+        let rows=sqlx::query("SELECT rev,seq,delivered_at,payload FROM delivered_bundles WHERE project_id=? ORDER BY id DESC LIMIT 500").bind(id).fetch_all(&mut *tx).await.map_err(|_|bad())?;
+        rows.into_iter()
+            .map(|r| {
+                let v: DeliveryRecord =
+                    serde_json::from_str(r.try_get::<&str, _>(3).map_err(|_| bad())?)
+                        .map_err(|_| bad())?;
+                if !validate(&v)
+                    || v.version != r.try_get::<u32, _>(0).map_err(|_| bad())?
+                    || v.seq != r.try_get::<u32, _>(1).map_err(|_| bad())?
+                    || v.delivered_at != r.try_get::<String, _>(2).map_err(|_| bad())?
+                {
+                    return Err(bad());
+                }
+                Ok(v)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use studio_domain::DraftCourse;
+    #[tokio::test]
+    async fn scoped_completed_delivery_survives_new_version_without_granting_new_approval() {
+        let root = tempfile::tempdir().unwrap();
+        let store = StudioStore::open(root.path()).await.unwrap().store;
+        let draft:DraftCourse=serde_json::from_value(json!({"schema_version":1,"title":"合成","audience":"测试","source_sha256":"a".repeat(64),"page_count":1,"chapters":[{"id":1,"title":"章"}],"core_items":[{"id":"k","page":1,"text":"点"}],"units":[{"id":"u","page":1,"chapter":1,"kind":"lecture","narration":"句","core_ids":["k"]}]})).unwrap();
+        let id = store
+            .create_project("历史", &draft.source_sha256, &draft)
+            .await
+            .unwrap()
+            .id;
+        let other = store
+            .create_project("另一个工程", &draft.source_sha256, &draft)
+            .await
+            .unwrap()
+            .id;
+        assert!(store
+            .project_delivery_records(&id, 1, 1)
+            .await
+            .unwrap()
+            .is_empty());
+        let mut record = DeliveryRecord {
+            delivered_at: chrono::Utc::now().to_rfc3339(),
+            version: 1,
+            seq: 1,
+            delivery_name: "合成课程".into(),
+            files: vec!["course.mp4".into(), "chapter-01.mp4".into()],
+        };
+        let hash = "d".repeat(64);
+        store
+            .record_native_delivery(&id, &hash, record.clone())
+            .await
+            .unwrap();
+        record.files = vec!["../private".into()];
+        assert!(store
+            .record_native_delivery(&id, &hash, record)
+            .await
+            .is_err());
+        assert!(store
+            .project_delivery_records(&other, 1, 1)
+            .await
+            .unwrap()
+            .is_empty());
+        let rev = store.fork_current_revision(&id, 1, 1).await.unwrap();
+        assert_eq!(rev, 2);
+        assert!(store.project_delivery_records(&id, 1, 1).await.is_err());
+        store.pool().close().await;
+        drop(store);
+        let store = StudioStore::open(root.path()).await.unwrap().store;
+        let rows = store.project_delivery_records(&id, 2, 1).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].version, 1);
+        assert_eq!(rows[0].files, ["course.mp4", "chapter-01.mp4"]);
+        store.pool().close().await;
+    }
 }
