@@ -98,6 +98,41 @@ static TRUSTED_CACHE: OnceLock<Mutex<CacheIndex>> = OnceLock::new();
 fn cache_index() -> &'static Mutex<CacheIndex> {
     TRUSTED_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
+const CLIP_SEAL_DOMAIN: &[u8] = b"Studio-native-clip-v1";
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProtectedClip {
+    key: String,
+    filename: String,
+    digest: String,
+}
+fn restored_clip(cache: &Path, key: &str) -> Option<(PathBuf, String)> {
+    for entry in fs::read_dir(cache).ok()?.flatten().take(10_000) {
+        let path = entry.path();
+        let name = path.file_name()?.to_str()?;
+        if !name.starts_with(key) || !name.ends_with(".protected") {
+            continue;
+        }
+        let Some(data) = crate::protected_cache::read_bounded(&path, 1024 * 1024)
+            .and_then(|b| crate::protected_cache::open(CLIP_SEAL_DOMAIN, &b))
+        else {
+            continue;
+        };
+        let Ok(r) = serde_json::from_slice::<ProtectedClip>(&data) else {
+            continue;
+        };
+        if r.key != key
+            || r.filename != name.trim_end_matches(".protected").to_owned() + ".mkv"
+            || r.digest.len() != 64
+        {
+            continue;
+        }
+        let p = cache.join(&r.filename);
+        if p.canonicalize().ok().as_ref() == Some(&p) && sha(&p).ok().as_ref() == Some(&r.digest) {
+            return Some((p, r.digest));
+        }
+    }
+    None
+}
 struct RunDir {
     path: PathBuf,
     committed: bool,
@@ -629,7 +664,12 @@ pub fn render_course(
         ));
         let clip = dir.join(format!("unit-{i:06}.mkv"));
         let cache_id = (cache.clone(), key.clone());
-        let remembered = cache_index().lock().map_err(err)?.get(&cache_id).cloned();
+        let remembered = cache_index()
+            .lock()
+            .map_err(err)?
+            .get(&cache_id)
+            .cloned()
+            .or_else(|| restored_clip(&cache, &key));
         let reuse = if let Some((entry, digest)) = remembered {
             if sha(&entry).ok().as_ref() == Some(&digest) {
                 fs::copy(&entry, &clip).map_err(err)?;
@@ -727,6 +767,18 @@ pub fn render_course(
                 return Err("cache write verification failed".into());
             }
             write_new(&receipt, digest.as_bytes())?;
+            // Legacy SHA sidecar remains diagnostic only, never grants authority.
+            let record = ProtectedClip {
+                key: key.clone(),
+                filename: format!("{cache_name}.mkv"),
+                digest: digest.clone(),
+            };
+            if let Some(sealed) = crate::protected_cache::seal(
+                CLIP_SEAL_DOMAIN,
+                &serde_json::to_vec(&record).map_err(err)?,
+            ) {
+                let _ = write_new(&cache.join(format!("{cache_name}.protected")), &sealed);
+            }
             cache_index()
                 .lock()
                 .map_err(err)?

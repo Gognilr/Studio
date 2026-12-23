@@ -26,3 +26,4 @@ pub use speech::{
 };
 
 pub mod motion;
+pub mod protected_cache;
