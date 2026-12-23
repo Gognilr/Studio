@@ -6,12 +6,13 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use studio_domain::{sha256_hex, DraftCourse, VoiceTone};
+use studio_domain::{sha256_hex, DraftCourse, UnitKind, VoiceTone};
 use studio_engine::voice::{
-    production_media_tools, synthesize_course_unit, CourseVoiceControls, VoiceMode, VoiceOutput,
-    VoiceRequest,
+    production_media_tools, production_quiz_tools, synthesize_course_unit, CourseVoiceControls,
+    VoiceMode, VoiceOutput, VoiceRequest,
 };
 use studio_media::native_render::{RelativeCue, RenderScene};
+use studio_media::quiz_card::{render_quiz_card, QuizCard, QuizStage};
 
 pub(crate) struct PreparedCourse {
     pub draft: DraftCourse,
@@ -19,8 +20,6 @@ pub(crate) struct PreparedCourse {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
     pub plan_sha: String,
-    pub speaker_id: String,
-    pub speaker_rev: u32,
 }
 
 struct Inputs {
@@ -33,9 +32,14 @@ struct Inputs {
 }
 
 fn support(draft: &DraftCourse) -> Result<(), String> {
-    let pages: BTreeSet<_> = draft.units.iter().map(|u| u.page).collect();
+    let pages: BTreeSet<_> = draft
+        .units
+        .iter()
+        .filter(|u| !matches!(u.kind, UnitKind::Question | UnitKind::Answer))
+        .map(|u| u.page)
+        .collect();
     if pages != (1..=draft.page_count).collect() {
-        return Err("存在没有讲稿语段的课件页，不能省略页面；请补齐讲稿".into());
+        return Err("存在没有普通讲稿语段的课件页，问答卡不能取代整页原始内容；请补齐讲稿".into());
     }
     let gaps = studio_director::outline::verify_outline_coverage(draft);
     if !gaps.is_empty() {
@@ -45,12 +49,21 @@ fn support(draft: &DraftCourse) -> Result<(), String> {
         ));
     }
     for u in &draft.units {
-        if u.card.is_some()
-            || u.visual
-                .as_ref()
-                .is_some_and(|v| v.image.is_some() || !v.marks.is_empty() || v.board.is_some())
+        let quiz = matches!(u.kind, UnitKind::Question | UnitKind::Answer);
+        if quiz != u.card.is_some() {
+            return Err(format!(
+                "第 {} 页语段 {} 问答卡与段类型不一致",
+                u.page, u.id
+            ));
+        }
+        if u.visual
+            .as_ref()
+            .is_some_and(|v| v.image.is_some() || !v.marks.is_empty() || v.board.is_some())
         {
-            return Err(format!("第 {} 页语段 {} 含测验卡、替换图、板书或动态标注；当前生产器不支持这些视觉内容，未渲染",u.page,u.id));
+            return Err(format!(
+                "第 {} 页语段 {} 含替换图、板书或动态标注；当前生产器不支持这些视觉内容，未渲染",
+                u.page, u.id
+            ));
         }
         if u.reference != VoiceTone::Neutral {
             return Err(format!(
@@ -155,10 +168,10 @@ pub(crate) async fn prepare(
     prepare_selected(state, resources, id, rev, seq, job_dir, None, on_boundary).await
 }
 
-fn chosen_units<'a>(
-    draft: &'a DraftCourse,
+fn chosen_units(
+    draft: &DraftCourse,
     selected: Option<&BTreeSet<String>>,
-) -> Result<Vec<&'a studio_domain::DraftUnit>, String> {
+) -> Result<Vec<studio_domain::DraftUnit>, String> {
     if let Some(ids) = selected {
         if ids.is_empty() || ids.iter().any(|id| id.trim().is_empty()) {
             return Err("代表片语段不能为空".into());
@@ -167,9 +180,25 @@ fn chosen_units<'a>(
         if result.len() != ids.len() {
             return Err("代表片包含当前已保存讲稿不存在的语段".into());
         }
+        // A representative sample must never show an answer without its
+        // matching question, or leave a selected question without an answer.
+        for u in &result {
+            if matches!(u.kind, UnitKind::Question | UnitKind::Answer) {
+                let pair_count = result
+                    .iter()
+                    .filter(|v| {
+                        matches!(v.kind, UnitKind::Question | UnitKind::Answer)
+                            && v.question_id == u.question_id
+                    })
+                    .count();
+                if pair_count != 2 {
+                    return Err("代表片问答语段必须成对选择".into());
+                }
+            }
+        }
         Ok(result)
     } else {
-        Ok(draft.units.iter().collect())
+        Ok(draft.units.clone())
     }
 }
 
@@ -202,6 +231,16 @@ pub(crate) async fn prepare_selected(
         tokio::task::spawn_blocking(move || production_media_tools(&resources_owned))
             .await
             .map_err(|_| "无法检查离线媒体组件")??;
+    let quiz_tools = if chosen.iter().any(|u| u.card.is_some()) {
+        let owned = resources.to_path_buf();
+        Some(
+            tokio::task::spawn_blocking(move || production_quiz_tools(&owned))
+                .await
+                .map_err(|_| "无法检查问答卡本机组件")??,
+        )
+    } else {
+        None
+    };
     let root = job_dir.canonicalize().map_err(|e| e.to_string())?;
     let work = root.join("native-inputs");
     fs::create_dir(&work).map_err(|e| e.to_string())?; // cannot reuse stale artifacts
@@ -221,6 +260,32 @@ pub(crate) async fn prepare_selected(
                 return Err("制作中的项目编排或审稿已变化".into());
             }
             voice_hash(state, &speaker_id, speaker_rev)?;
+            let image = if let Some(card) = u.card.as_ref() {
+                let (python, font, bold) = quiz_tools.as_ref().ok_or("问答卡组件不可用")?.clone();
+                let input = QuizCard {
+                    stage: if u.kind == UnitKind::Question {
+                        QuizStage::Question
+                    } else {
+                        QuizStage::Answer
+                    },
+                    question_id: u.question_id.clone().ok_or("问答卡缺少配对身份")?,
+                    question: card.question.clone(),
+                    options: card.options.clone(),
+                    answer: card.answer.clone(),
+                    takeaway: card.takeaway.clone(),
+                };
+                let image = work.join(format!("quiz-{i:04}.png"));
+                let dst = image.clone();
+                tokio::task::spawn_blocking(move || {
+                    render_quiz_card(&python, &font, &bold, &dst, &input)
+                })
+                .await
+                .map_err(|_| "问答卡生成任务异常退出")?
+                .map_err(|e| format!("第 {} 页语段 {} 问答卡：{e}", u.page, u.id))?;
+                image
+            } else {
+                work.join(format!("page-{:04}.png", u.page))
+            };
             let rendered = synthesize_course_unit(
                 resources,
                 &state.data_dir,
@@ -265,7 +330,7 @@ pub(crate) async fn prepare_selected(
             scenes.push(RenderScene {
                 id: u.id.clone(),
                 chapter: u.chapter,
-                image: work.join(format!("page-{:04}.png", u.page)),
+                image,
                 wav: path,
                 narration: u.narration.clone(),
                 pause_ms: u.pause_after_ms,
@@ -288,8 +353,6 @@ pub(crate) async fn prepare_selected(
             ffmpeg,
             ffprobe,
             plan_sha,
-            speaker_id,
-            speaker_rev,
         })
     }
     .await;

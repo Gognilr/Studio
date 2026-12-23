@@ -92,6 +92,36 @@ pub fn production_media_tools(resources: &Path) -> Result<(PathBuf, PathBuf), St
     ))
 }
 
+/// Quiz pictures require the same pinned local Python and fixed Windows system
+/// fonts; neither the course JSON nor renderer can name executables/fonts.
+pub fn production_quiz_tools(resources: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = resources;
+        Err("问答卡生产需要 Windows 本机微软雅黑字体".into())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let root = runtime_root(resources)?;
+        let system =
+            PathBuf::from(std::env::var_os("SystemRoot").ok_or("无法定位 Windows 系统字体")?)
+                .canonicalize()
+                .map_err(|_| "无法定位 Windows 系统字体")?;
+        let fonts = system.join("Fonts");
+        if fonts.canonicalize().map_err(|_| "系统字体目录缺失")? != fonts {
+            return Err("系统字体目录重定向，未生成问答卡".into());
+        }
+        let file = |name: &str| -> Result<PathBuf, String> {
+            let p = fonts.join(name);
+            if !p.is_file() || p.canonicalize().map_err(|_| "微软雅黑字体缺失")? != p {
+                return Err("缺少真实 Windows 微软雅黑字体或字体路径被重定向".into());
+            }
+            Ok(p)
+        };
+        Ok((root.join(PYTHON), file("msyh.ttc")?, file("msyhbd.ttc")?))
+    }
+}
+
 pub enum VoiceMode {
     Preview,
     Standalone,
