@@ -143,6 +143,7 @@ export const useEditorStore = defineStore('editor', () => {
       unit.duration_ms = Math.max(2400, Array.from(unit.tts_input || unit.narration).length * 190);
     }
     impactNotice.value = null;
+    if (!session.demoMode && projectId.value && units.value.length) markDirty();
   }, { flush: 'sync' });
 
   // Real unit-duration timeline (never fixed 8s per unit)
@@ -230,6 +231,7 @@ export const useEditorStore = defineStore('editor', () => {
   function workspaceSnapshot(): ProjectWorkspace {
     return {
       source_slug: session.sourceSlug,
+      ...(session.canSynthesizeVoice && session.selectedSpeaker ? { speaker_id: session.selectedSpeaker.id, speaker_rev: session.selectedSpeaker.speakerRev } : {}),
       ...(Object.keys(session.slideImages).length ? { slide_images: { ...session.slideImages } } : {}),
       last_unit: selectedUnitId.value || null,
       last_step: studio.activeStep === 'intake' ? 'intake' : 'script',

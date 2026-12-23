@@ -291,6 +291,11 @@ export const useImportSessionStore = defineStore('importSession', () => {
     teachingStyle.value = workspace?.teaching_style ?? 'practical';
     readOnly.value = data.read_only;
     workspaceMissing.value = !workspace;
+    // A saved binding is not itself a voice authorization. Restore only a
+    // matching locally verified profile; otherwise require explicit selection.
+    const verified = speakers.value.find(s => s.id === workspace?.speaker_id &&
+      s.speakerRev === workspace?.speaker_rev && s.authorized);
+    selectedSpeakerId.value = verified?.id ?? null;
   }
 
   function arrayBufferToBase64(buffer: ArrayBuffer): string {

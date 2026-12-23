@@ -18,6 +18,7 @@ const session = useImportSessionStore();
 const dialogRef = ref<HTMLElement | null>(null);
 const folderNotice = ref(false);
 const confirmedOverwrite = ref(false);
+const bundleName = ref('课程交付');
 watch(() => [prod.collisionStrategy, prod.canPreviewDemo], () => { confirmedOverwrite.value = false; });
 
 function closeAndRestoreFocus() {
@@ -40,7 +41,28 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="prod.canPreviewDemo" class="modal-backdrop" @click.self="closeAndRestoreFocus">
+  <div v-if="prod.canExportNative" class="modal-backdrop" @click.self="closeAndRestoreFocus">
+    <div ref="dialogRef" class="modal-card" role="dialog" aria-modal="true" aria-labelledby="native-export-title" tabindex="-1" @keydown.stop>
+      <header class="modal-header"><h2 id="native-export-title" class="modal-title">导出真实交付包</h2></header>
+      <div class="modal-body export-stack">
+        <template v-if="!prod.nativeExport">
+          <p>本机已确认当前机检与主审回执。选择系统目录后导出；同名默认另存新版本，不会覆盖原件。</p>
+          <label>交付包名称 <input v-model="bundleName" :disabled="prod.nativeBusy" /></label>
+        </template>
+        <div v-else class="done-box">
+          <strong>本机交付清单已返回</strong>
+          <p class="done-file">{{ prod.nativeExport.target_dir }}</p>
+          <ul class="manifest-list"><li v-for="file in prod.nativeExport.index.files" :key="file.relative_path">{{ file.relative_path }} · {{ file.bytes }} 字节</li></ul>
+        </div>
+        <p v-if="prod.lastBackendError" role="alert">{{ prod.lastBackendError }}</p>
+      </div>
+      <footer class="modal-footer">
+        <button type="button" class="btn-secondary" @click="closeAndRestoreFocus">关闭</button>
+        <button v-if="!prod.nativeExport" class="btn-primary" type="button" :disabled="prod.nativeBusy || !bundleName.trim()" @click="prod.exportNative(bundleName)">{{ prod.nativeBusy ? '等待本机回执…' : '选择目录并导出' }}</button>
+      </footer>
+    </div>
+  </div>
+  <div v-else-if="prod.canPreviewDemo" class="modal-backdrop" @click.self="closeAndRestoreFocus">
     <div
       ref="dialogRef"
       class="modal-card"

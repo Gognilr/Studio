@@ -17,18 +17,37 @@ const progressPercent = computed(() => {
       <div class="prod-head">
         <div>
           <h1 id="prod-title" class="step-title">{{ prod.currentStage }}</h1>
-          <p class="prod-sub">本机可检查已保存的讲稿版本。全课渲染尚未接入，不能生成成片。</p>
+          <p class="prod-sub">真实制作 · 仅显示本机当前讲稿版本的任务事件与机检回执。</p>
         </div>
-        <span class="status-pill warn">未就绪</span>
+        <span class="status-pill" :class="prod.canReview ? 'ok' : 'warn'">{{ prod.state }}</span>
       </div>
-      <div v-if="prod.lastPreservedNote" class="preserved-box" role="status">
-        {{ prod.lastPreservedNote }}
+      <div v-if="prod.activeJobId && prod.state !== 'blocked'" class="progress-block">
+        <div class="progress-meta tabular-nums">
+          <span v-if="progressPercent !== null">已完成 {{ prod.doneCount }} / {{ prod.totalCount }}（{{ progressPercent }}%）</span>
+          <span v-else>已完成 {{ prod.doneCount }}，总量尚未确定</span>
+          <span>事件 #{{ prod.lastSeq }} · {{ prod.currentUnitLabel }}</span>
+        </div>
+        <div class="progress-track" role="progressbar" :aria-valuenow="progressPercent ?? undefined" aria-valuemin="0" aria-valuemax="100">
+          <div v-if="progressPercent !== null" class="progress-fill" :style="{ width: `${progressPercent}%` }" />
+          <div v-else class="progress-indeterminate" />
+        </div>
       </div>
+      <p v-if="prod.nativeBusy" role="status">正在等待本机核验回执…</p>
       <p v-if="prod.lastBackendError" class="backend-alert" role="alert">{{ prod.lastBackendError }}</p>
       <div class="control-row">
-        <button type="button" class="btn-secondary" :disabled="prod.state === 'checking'" @click="prod.startBackendJob()">
-          {{ prod.state === 'checking' ? '正在检查…' : '检查制作条件' }}
+        <button v-if="['idle','blocked','cancelled'].includes(prod.state) && prod.canStartNative" type="button" class="btn-primary" :disabled="prod.isActiveJob" @click="prod.startBackendJob()">
+          {{ prod.state === 'idle' ? '开始全课制作' : '重新制作' }}
         </button>
+        <button v-if="prod.state === 'running'" type="button" class="btn-secondary" :disabled="prod.nativeControlPending" @click="prod.requestNativeControl('pause')">暂停</button>
+        <button v-if="['paused','interrupted','low_disk'].includes(prod.state)" type="button" class="btn-primary" :disabled="prod.nativeControlPending" @click="prod.requestNativeControl('resume')">恢复任务</button>
+        <button v-if="['running','pausing','paused','interrupted','low_disk'].includes(prod.state)" type="button" class="btn-ghost" :disabled="prod.nativeControlPending" @click="prod.requestNativeControl('cancel')">取消后续制作</button>
+        <button v-if="prod.activeJobId && prod.state === 'blocked' && !prod.nativeSucceeded" type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.refreshNativeJob()">重新核取任务事件</button>
+        <button v-if="prod.nativeSucceeded && !prod.canReview" type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.verifyNativeCandidate()">重新机检</button>
+      </div>
+      <p v-if="prod.canReview" class="muted">机检通过仅表示候选符合机器检查条件，须进行完整人工复核才可导出。</p>
+      <div v-if="prod.showCloseGuard" role="alert" class="backend-alert">
+        当前本机任务仍在进行，请等待完成或使用取消操作后返回。
+        <button type="button" class="btn-secondary" @click="prod.showCloseGuard = false">知道了</button>
       </div>
     </div>
     <template v-else>

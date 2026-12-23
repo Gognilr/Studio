@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useEditorStore } from './editor';
 import { useImportSessionStore } from './session';
 import {
@@ -9,7 +9,8 @@ import {
   type DemoReviewScene,
 } from '../fixtures/demoCourse';
 import {
-  fetchJobEvents,
+  fetchJobEvents, controlJob, runMachineQc, fetchMediaReview, openMediaCandidate, submitMediaReview, pickExportDir, deliverExportBundle,
+  type MediaReviewInfo, type ExportDeliverResult,
   startJob,
   type ProductionLock,
 } from '../ipc/client';
@@ -70,8 +71,53 @@ export const useProductionStore = defineStore('production', () => {
   const exportedFileName = ref('');
   const lastExportTargetDir = ref<string | null>(null);
 
+  const nativeLock = ref<ProductionLock | null>(null);
+  const nativeReceipt = ref<MediaReviewInfo | null>(null);
+  const nativeSceneChecks = ref<string[]>([]);
+  const candidateOpened = ref(false);
+  const nativeBusy = ref(false);
+  const nativeSucceeded = ref(false);
+  const nativeTerminal = ref(false);
+  let lastNativeStatus = 'queued';
+  const nativeControlPending = ref(false);
+  const nativeExport = ref<ExportDeliverResult | null>(null);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pollingEpoch: number | null = null;
+  const currentLock = computed(() => !!nativeLock.value && !session.demoMode &&
+    !demoProject.value && !editor.hasUnsavedChanges && !editor.readOnly && !session.sourceMissing &&
+    nativeLock.value.project_id === editor.projectId &&
+    nativeLock.value.base_revision === editor.activeRevision && nativeLock.value.draft_seq === editor.draftSeq);
+  function current(epoch: number, jobId?: string) {
+    return epoch === projectEpoch && currentLock.value && (!jobId || activeJobId.value === jobId);
+  }
+  function validAck(reply: {revision?: number | null; draft_seq?: number | null}, lock: ProductionLock) {
+    return reply.revision === lock.base_revision && reply.draft_seq === lock.draft_seq;
+  }
+  function invalidateNativeReview() {
+    nativeReceipt.value = null;
+    nativeSceneChecks.value = [];
+    candidateOpened.value = false;
+    nativeExport.value = null;
+    exportCompleted.value = false;
+    lastExportTargetDir.value = null;
+  }
+  const canStartNative = computed(() => !isDemo.value && !isActiveJob.value && (!activeJobId.value || nativeTerminal.value));
+  function stopPolling() { if (timer !== undefined) clearTimeout(timer); timer = undefined; }
+  watch(currentLock, (valid) => {
+    if (!valid && nativeLock.value) {
+      projectEpoch++;
+      stopPolling();
+      invalidateNativeReview();
+      nativeSucceeded.value = nativeBusy.value = nativeControlPending.value = false;
+      nativeLock.value = null;
+      activeJobId.value = null;
+      state.value = 'blocked';
+      lastBackendError.value = '当前讲稿版本已改变，请重新制作。';
+    }
+  }, { flush: 'sync' });
+
   const isActiveJob = computed(
-    () => state.value === 'running' || state.value === 'pausing'
+    () => state.value === 'running' || state.value === 'pausing' || (!isDemo.value && (['checking','paused','interrupted','low_disk'].includes(state.value) || nativeBusy.value || nativeControlPending.value))
   );
 
   const sortedIssues = computed(() => {
@@ -89,17 +135,92 @@ export const useProductionStore = defineStore('production', () => {
 
   // Simulation unlocks only a preview. The native renderer must issue an actual
   // scene manifest before any real project can enter review or claim a delivery.
-  const canReview = computed(() => isDemo.value && state.value === 'completed');
+  const canReview = computed(() => state.value === 'completed' && (isDemo.value || (currentLock.value && nativeSucceeded.value && !!nativeReceipt.value)));
+  const canExportNative = computed(() => !isDemo.value && canReview.value && nativeReceipt.value?.reviewed === true);
+  const canSubmitNative = computed(() => !isDemo.value && canReview.value && candidateOpened.value &&
+    !!nativeReceipt.value && nativeSceneChecks.value.length === nativeReceipt.value.scene_ids.length &&
+    nativeReceipt.value.scene_ids.every(id => nativeSceneChecks.value.includes(id)));
   const canPreviewDemo = computed(
-    () => canReview.value && demoRechecked.value && !staleReportInvalidated.value &&
+    () => isDemo.value && canReview.value && demoRechecked.value && !staleReportInvalidated.value &&
       unresolvedBlockingCount.value === 0 && scenes.value.length > 0 &&
       new Set(scenes.value.map((s) => s.id)).size === scenes.value.length &&
       reviewedSceneCount.value === scenes.value.length
   );
 
+  function schedulePoll(epoch: number, jobId: string) {
+    stopPolling();
+    timer = setTimeout(() => void pollJob(epoch, jobId), 1000);
+  }
+
+  async function pollJob(epoch: number, jobId: string, snapshot?: { last_seq: number; state: string; error_code: string | null }): Promise<boolean> {
+    if (!current(epoch, jobId) || pollingEpoch === epoch) return false;
+    pollingEpoch = epoch;
+    const lock = nativeLock.value!;
+    try {
+      const events = await fetchJobEvents(lock, jobId, lastSeq.value);
+      if (!current(epoch, jobId)) return false;
+      if (!events.ok) throw new Error(events.error.message);
+      const batch = events.data;
+      // The worker may append events between the start response and first poll.
+      if (!validAck(events, lock) || !Array.isArray(batch) ||
+          batch.some((ev, i) => ev.v !== 1 || ev.job_id !== jobId ||
+            ev.project_id !== lock.project_id || ev.revision !== lock.base_revision || ev.seq !== lastSeq.value + i + 1 ||
+            !Number.isSafeInteger(ev.done) || ev.done < 0 ||
+            (ev.total !== null && (!Number.isSafeInteger(ev.total) || ev.total < ev.done))) ||
+          (snapshot && (batch.length < snapshot.last_seq || batch[snapshot.last_seq - 1]?.status !== snapshot.state))) {
+        throw new Error('制作事件缺失或不属于当前项目。');
+      }
+      const last = batch.at(-1);
+      if (last) {
+        lastSeq.value = last.seq;
+        doneCount.value = last.done;
+        totalCount.value = last.total;
+        currentUnitLabel.value = last.unit_id ?? '—';
+        currentStage.value = last.stage;
+        lastBackendError.value = null;
+        lastNativeStatus = last.status;
+        switch (last.status) {
+          case 'queued': case 'running': state.value = 'running'; break;
+          case 'paused': case 'pausing': case 'interrupted': case 'low_disk':
+            state.value = last.status; break;
+          case 'cancelled': nativeTerminal.value = true; state.value = 'cancelled'; break;
+          case 'failed': case 'blocked':
+            nativeTerminal.value = true;
+            state.value = 'blocked';
+            lastBackendError.value = last.event === 'FULL_RENDER_UNAVAILABLE'
+              ? '全课渲染尚未接入，未生成视频、字幕或复核回执。'
+              : `本机制作失败：${last.event}`;
+            return false;
+          case 'succeeded':
+            nativeTerminal.value = nativeSucceeded.value = true;
+            state.value = 'blocked';
+            return await verifyNativeCandidate(epoch, jobId);
+          default: throw new Error(`未知任务状态：${last.status}`);
+        }
+      }
+      if (!last && !nativeTerminal.value && state.value === 'blocked') {
+        state.value = lastNativeStatus === 'queued' ? 'running' : lastNativeStatus as ProductionRunState;
+        lastBackendError.value = null;
+      }
+      if (['running','pausing','paused','interrupted','low_disk'].includes(state.value)) schedulePoll(epoch, jobId);
+      return true;
+    } catch (e) {
+      if (current(epoch, jobId)) {
+        state.value = 'blocked';
+        lastBackendError.value = e instanceof Error ? e.message : '本机制作服务未响应，未确认任何成片。';
+      }
+      return false;
+    } finally { if (pollingEpoch === epoch) pollingEpoch = null; }
+  }
+
   async function startBackendJob(): Promise<boolean> {
-    if (session.demoMode || demoProject.value || state.value === 'checking') return false;
-    const epoch = projectEpoch;
+    if (session.demoMode || demoProject.value || !canStartNative.value) return false;
+    const epoch = ++projectEpoch;
+    stopPolling();
+    nativeLock.value = null;
+    invalidateNativeReview();
+    nativeTerminal.value = nativeSucceeded.value = false;
+    lastNativeStatus = 'queued';
     lastBackendError.value = lastPreservedNote.value = activeJobId.value = null;
     doneCount.value = lastSeq.value = 0;
     totalCount.value = null;
@@ -121,51 +242,153 @@ export const useProductionStore = defineStore('production', () => {
         return block('当前讲稿尚未保存，未启动制作。');
       }
       if (epoch !== projectEpoch) return false;
-      const lock: ProductionLock = {
-        project_id: editor.projectId, base_revision: editor.activeRevision, draft_seq: editor.draftSeq,
-      };
+      const lock: ProductionLock = { project_id: editor.projectId, base_revision: editor.activeRevision, draft_seq: editor.draftSeq };
       if (!lock.project_id || !lock.base_revision || !lock.draft_seq || editor.hasUnsavedChanges) {
         return block('尚无已保存的项目版本，未启动制作。');
       }
-      const current = () => epoch === projectEpoch && !session.demoMode &&
-        lock.project_id === editor.projectId && lock.base_revision === editor.activeRevision &&
-        lock.draft_seq === editor.draftSeq && !editor.hasUnsavedChanges;
+      nativeLock.value = lock;
       const started = await startJob(lock, 'full_render');
-      if (!current()) return block('讲稿版本已变化，请重新检查。');
+      if (!current(epoch)) return false;
       if (!started.ok) return block(started.error.message);
       const job = started.data;
-      if (started.revision !== lock.base_revision || started.draft_seq !== lock.draft_seq ||
-          job.project_id !== lock.project_id || job.revision !== lock.base_revision ||
+      if (!validAck(started, lock) || job.project_id !== lock.project_id || job.revision !== lock.base_revision ||
           job.kind !== 'full_render' || !job.job_id || !Number.isSafeInteger(job.last_seq) || job.last_seq < 1) {
         return block('未收到当前项目的任务回执。');
       }
       activeJobId.value = job.job_id;
-      const events = await fetchJobEvents(lock, job.job_id, 0);
-      if (!current()) return block('讲稿版本已变化，请重新检查。');
-      if (!events.ok) return block(events.error.message);
-      const last = events.data[events.data.length - 1];
-      if (!last || events.revision !== lock.base_revision || events.draft_seq !== lock.draft_seq ||
-          events.data.length !== job.last_seq || last.status !== job.state ||
-          events.data.some((ev, i) => ev.v !== 1 || ev.job_id !== job.job_id ||
-            ev.project_id !== lock.project_id || ev.revision !== lock.base_revision || ev.seq !== i + 1 ||
-            !Number.isSafeInteger(ev.done) || ev.done < 0 ||
-            (ev.total !== null && (!Number.isSafeInteger(ev.total) || ev.total < ev.done)))) {
-        return block('制作事件缺失或不属于当前项目。');
-      }
-      lastSeq.value = last.seq;
-      doneCount.value = last.done;
-      totalCount.value = last.total;
-      // Neither an old "succeeded" row nor a queued snapshot is a verified MP4.
-      if (job.state === 'blocked' && job.error_code === 'FULL_RENDER_UNAVAILABLE' &&
-          last.event === job.error_code && last.stage === 'preflight' && last.done === 0 &&
-          last.total === editor.units.length) {
-        lastPreservedNote.value = `已核验本机讲稿版本 ${job.revision}（草稿 #${lock.draft_seq}），共 ${last.total} 段。任务记录 #${last.seq}。`;
-        return block('全课渲染尚未接入，未生成视频、字幕或复核回执。可以返回继续编辑讲稿。');
-      }
-      return block('未收到可核验的全课成片、字幕和场景回执，不能进入复核。');
+      return await pollJob(epoch, job.job_id, job);
     } catch {
       return block('本机制作服务未响应，未确认任何成片。');
     }
+  }
+
+  async function verifyNativeCandidate(epoch = projectEpoch, jobId = activeJobId.value ?? ''): Promise<boolean> {
+    if (!jobId || !current(epoch, jobId) || !nativeSucceeded.value || nativeBusy.value) return false;
+    const lock = nativeLock.value!;
+    nativeBusy.value = true;
+    invalidateNativeReview();
+    try {
+      const qc = await runMachineQc(lock, jobId);
+      if (!current(epoch, jobId)) return false;
+      if (!qc.ok) throw new Error(qc.error.message);
+      if (!validAck(qc, lock) || qc.data.passed !== true || qc.data.checked_units !== editor.units.length) {
+        throw new Error('机检未通过或未覆盖完整课程，不可进行人工复核。');
+      }
+      const info = await fetchMediaReview(lock, jobId);
+      if (!current(epoch, jobId)) return false;
+      if (!info.ok) throw new Error(info.error.message);
+      const r = info.data;
+      if (!validAck(info, lock) || r.job_id !== jobId || !r.qc_receipt_id ||
+          typeof r.reviewed !== 'boolean' || !Array.isArray(r.scene_ids) || !r.scene_ids.length ||
+          r.scene_ids.some(id => typeof id !== 'string' || !id) || new Set(r.scene_ids).size !== r.scene_ids.length) {
+        throw new Error('未取得当前成片的机检与场景回执。');
+      }
+      nativeReceipt.value = r;
+      state.value = 'completed';
+      currentStage.value = '候选成片机检通过';
+      lastBackendError.value = null;
+      return true;
+    } catch (e) {
+      if (current(epoch, jobId)) {
+        state.value = 'blocked';
+        lastBackendError.value = e instanceof Error ? e.message : '无法验证机检回执。';
+      }
+      return false;
+    } finally { if (epoch === projectEpoch) nativeBusy.value = false; }
+  }
+  async function refreshNativeJob() {
+    if (!activeJobId.value || !currentLock.value || nativeBusy.value || nativeControlPending.value) return;
+    stopPolling();
+    await pollJob(projectEpoch, activeJobId.value);
+  }
+  async function requestNativeControl(action: 'pause' | 'resume' | 'cancel') {
+    if (!activeJobId.value || !currentLock.value || nativeControlPending.value) return;
+    const epoch = projectEpoch, jobId = activeJobId.value, lock = nativeLock.value!;
+    nativeControlPending.value = true;
+    try {
+      const res = await controlJob(lock, jobId, action);
+      if (!current(epoch, jobId)) return;
+      if (!res.ok) throw new Error(res.error.message);
+      if (!validAck(res, lock) || res.data !== true) throw new Error('操作未获本机任务确认。');
+      schedulePoll(epoch, jobId);
+    } catch (e) {
+      if (current(epoch, jobId)) lastBackendError.value = e instanceof Error ? e.message : '任务操作失败。';
+    } finally { if (epoch === projectEpoch) nativeControlPending.value = false; }
+  }
+  async function playNativeCandidate() {
+    if (!canReview.value || isDemo.value || nativeBusy.value || !activeJobId.value) return;
+    const epoch = projectEpoch, jobId = activeJobId.value, lock = nativeLock.value!;
+    nativeBusy.value = true;
+    try {
+      const res = await openMediaCandidate(lock, jobId);
+      if (!current(epoch, jobId)) return;
+      if (!res.ok) throw new Error(res.error.message);
+      if (!validAck(res, lock) || res.data !== true) throw new Error('系统播放器未确认打开候选。');
+      candidateOpened.value = true;
+      lastBackendError.value = null;
+    } catch (e) {
+      if (current(epoch, jobId)) lastBackendError.value = e instanceof Error ? e.message : '无法播放成片。';
+    } finally { if (epoch === projectEpoch) nativeBusy.value = false; }
+  }
+  function toggleNativeScene(id: string) {
+    if (!canReview.value || isDemo.value || !candidateOpened.value || nativeBusy.value ||
+        nativeReceipt.value?.reviewed || !nativeReceipt.value?.scene_ids.includes(id)) return;
+    nativeSceneChecks.value = nativeSceneChecks.value.includes(id) ? nativeSceneChecks.value.filter(x => x !== id) : [...nativeSceneChecks.value, id];
+  }
+  async function confirmNativeReview(reviewer: string, listened: boolean, watched: boolean) {
+    if (!canSubmitNative.value || nativeBusy.value || !reviewer.trim() || !listened || !watched || !activeJobId.value) return false;
+    const epoch = projectEpoch, jobId = activeJobId.value, lock = nativeLock.value!, receipt = nativeReceipt.value!;
+    nativeBusy.value = true;
+    try {
+      const res = await submitMediaReview(lock, { job_id: jobId, qc_receipt_id: receipt.qc_receipt_id,
+        reviewed_scene_ids: [...nativeSceneChecks.value], reviewer: reviewer.trim(),
+        continuous_listening: listened, continuous_watching: watched });
+      if (!current(epoch, jobId)) return false;
+      if (!res.ok) throw new Error(res.error.message);
+      if (!validAck(res, lock) || res.data !== true) throw new Error('本机未确认主审回执。');
+      const info = await fetchMediaReview(lock, jobId);
+      if (!current(epoch, jobId)) return false;
+      if (!info.ok) throw new Error(info.error.message);
+      if (!validAck(info, lock) || info.data.job_id !== jobId || info.data.qc_receipt_id !== receipt.qc_receipt_id ||
+          info.data.reviewed !== true || JSON.stringify(info.data.scene_ids) !== JSON.stringify(receipt.scene_ids)) throw new Error('未取得当前候选的主审回执。');
+      nativeReceipt.value = info.data;
+      lastBackendError.value = null;
+      return true;
+    } catch (e) {
+      if (current(epoch, jobId)) lastBackendError.value = e instanceof Error ? e.message : '主审未获确认。';
+      return false;
+    } finally { if (epoch === projectEpoch) nativeBusy.value = false; }
+  }
+  async function exportNative(bundleName: string) {
+    if (!canExportNative.value || nativeBusy.value || !activeJobId.value || !bundleName.trim()) return false;
+    const epoch = projectEpoch, jobId = activeJobId.value, lock = nativeLock.value!, receipt = nativeReceipt.value!;
+    nativeBusy.value = true;
+    nativeExport.value = null;
+    exportCompleted.value = false;
+    lastExportTargetDir.value = null;
+    try {
+      const dir = await pickExportDir(lock, jobId);
+      if (!current(epoch, jobId)) return false;
+      if (!dir.ok) throw new Error(dir.error.message);
+      if (!validAck(dir, lock) || typeof dir.data !== 'string' || !dir.data) throw new Error('未选择输出目录。');
+      const res = await deliverExportBundle(lock, { job_id: jobId, bundle_name: bundleName.trim(), output_dir_token: dir.data,
+        collision_policy: 'new_version', confirmed_index_sha256: null, qc_receipt_id: receipt.qc_receipt_id });
+      if (!current(epoch, jobId)) return false;
+      if (!res.ok) throw new Error(res.error.message);
+      const index = res.data.index;
+      if (!validAck(res, lock) || !res.data.target_dir || !index?.bundle_name || !index.reviewer ||
+          !/^[a-f0-9]{64}$/i.test(index.media_bundle_sha256) || !index.files?.length ||
+          index.files.some(f => !f.relative_path || !/^[a-f0-9]{64}$/i.test(f.sha256) || !Number.isSafeInteger(f.bytes) || f.bytes <= 0))
+        throw new Error('未取得有效的交付清单。');
+      nativeExport.value = res.data;
+      exportCompleted.value = true;
+      lastExportTargetDir.value = res.data.target_dir;
+      lastBackendError.value = null;
+      return true;
+    } catch (e) {
+      if (current(epoch, jobId)) lastBackendError.value = e instanceof Error ? e.message : '导出未获确认。';
+      return false;
+    } finally { if (epoch === projectEpoch) nativeBusy.value = false; }
   }
 
   function startSimulation(options?: { unknownTotal?: boolean }) {
@@ -264,7 +487,7 @@ export const useProductionStore = defineStore('production', () => {
   }
 
   function selectIssueForReview(issue: DemoReviewIssue) {
-    if (canReview.value) activeReviewSeekMs.value = Math.max(0, issue.timestampMs - 2000);
+    if (isDemo.value && canReview.value) activeReviewSeekMs.value = Math.max(0, issue.timestampMs - 2000);
   }
 
   function invalidateDemoReview() {
@@ -278,7 +501,7 @@ export const useProductionStore = defineStore('production', () => {
   }
 
   function requestRepair(issueId: string, action: 'redub' | 'edit_script') {
-    if (!canReview.value) return;
+    if (!isDemo.value || !canReview.value) return;
     const item = issues.value.find((i) => i.id === issueId);
     if (!item) return;
     item.resolved = false;
@@ -287,7 +510,7 @@ export const useProductionStore = defineStore('production', () => {
   }
 
   function confirmOriginal(issueId: string) {
-    if (!canReview.value) return;
+    if (!isDemo.value || !canReview.value) return;
     const item = issues.value.find((i) => i.id === issueId);
     if (!item || item.hardFailure || item.resolution === 'redub' || item.resolution === 'edit_script') return;
     item.resolved = true;
@@ -297,7 +520,7 @@ export const useProductionStore = defineStore('production', () => {
   // Explicitly a demo-only replacement render. Never sets native QC, approval,
   // export or file state, and never carries scene checks to a new candidate.
   function simulateRepairAndRecheck() {
-    if (!canReview.value) return;
+    if (!isDemo.value || !canReview.value) return;
     invalidateDemoReview();
     for (const issue of issues.value) {
       if (issue.hardFailure || issue.resolution) issue.resolved = true;
@@ -308,7 +531,7 @@ export const useProductionStore = defineStore('production', () => {
   }
 
   function toggleSceneReviewed(sceneId: string) {
-    if (!canReview.value || staleReportInvalidated.value || !demoRechecked.value) return;
+    if (!isDemo.value || !canReview.value || staleReportInvalidated.value || !demoRechecked.value) return;
     const sc = scenes.value.find((s) => s.id === sceneId);
     if (!sc || sc.stale) return;
     sc.reviewed = !sc.reviewed;
@@ -316,7 +539,7 @@ export const useProductionStore = defineStore('production', () => {
   }
 
   function simulateStaleReportInvalidation() {
-    if (canReview.value) invalidateDemoReview();
+    if (isDemo.value && canReview.value) invalidateDemoReview();
   }
 
   function runSimulatedExport(confirmedOverwrite: boolean) {
@@ -332,6 +555,10 @@ export const useProductionStore = defineStore('production', () => {
 
   function resetForProject(demo: boolean) {
     projectEpoch++;
+    stopPolling();
+    nativeLock.value = null;
+    nativeBusy.value = nativeControlPending.value = nativeSucceeded.value = nativeTerminal.value = false;
+    invalidateNativeReview();
     demoProject.value = demo;
     activeJobId.value = null;
     state.value = 'idle';
@@ -390,6 +617,10 @@ export const useProductionStore = defineStore('production', () => {
     unresolvedBlockingCount,
     reviewedSceneCount,
     canReview,
+    canStartNative, canExportNative, canSubmitNative, nativeReceipt, nativeSceneChecks, candidateOpened,
+    nativeBusy, nativeSucceeded, nativeControlPending, nativeExport,
+    refreshNativeJob, requestNativeControl, verifyNativeCandidate, playNativeCandidate,
+    toggleNativeScene, confirmNativeReview, exportNative,
     canPreviewDemo,
     duplicateFileDetected,
     collisionStrategy,

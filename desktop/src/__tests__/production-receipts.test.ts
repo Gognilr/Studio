@@ -78,12 +78,14 @@ describe('production and review entry points', () => {
     const prod = realProject();
     for (const reply of [ack([]), ack([{ ...event, job_id: 'j-2' }]),
       { ...ack([event]), draft_seq: 8 }, ack([{ ...event, seq: 2 }])]) {
+      prod.resetForProject(false);
       invoke.mockResolvedValueOnce(ack(job)).mockResolvedValueOnce(reply);
       await prod.startBackendJob();
       expect(prod.state).toBe('blocked');
       expect(prod.lastSeq).toBe(0);
       expect(prod.canReview).toBe(false);
     }
+    prod.resetForProject(false);
     invoke.mockResolvedValueOnce(ack({ ...job, state: 'succeeded', error_code: null }))
       .mockResolvedValueOnce(ack([{ ...event, status: 'succeeded', done: 3 }]));
     expect(await prod.startBackendJob()).toBe(false);
@@ -103,6 +105,82 @@ describe('production and review entry points', () => {
     expect(prod.activeJobId).toBeNull();
     expect(prod.lastBackendError).toBeNull();
     expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts appended job events, requires current native QC, scene checks and explicit main review before export', async () => {
+    const prod = realProject();
+    const receipt = { job_id: 'j-1', qc_receipt_id: 'qc-1', scene_ids: ['sc-1', 'sc-2'], reviewed: false };
+    const hash = 'a'.repeat(64);
+    invoke.mockResolvedValueOnce(ack({ ...job, state: 'running', error_code: null }))
+      .mockResolvedValueOnce(ack([{ ...event, status: 'running' }, { ...event, seq: 2, status: 'succeeded', done: 3 }]))
+      .mockResolvedValueOnce(ack({ passed: true, checked_units: 3, next_state: 'review' }))
+      .mockResolvedValueOnce(ack(receipt));
+    expect(await prod.startBackendJob()).toBe(true);
+    expect(prod.lastSeq).toBe(2);
+    expect(prod.canReview).toBe(true);
+    expect(prod.canExportNative).toBe(false);
+    await prod.exportNative('课程');
+    expect(invoke).toHaveBeenCalledTimes(4);
+    prod.toggleNativeScene('sc-1'); // not yet opened
+    expect(prod.nativeSceneChecks).toEqual([]);
+    invoke.mockResolvedValueOnce(ack(true));
+    await prod.playNativeCandidate();
+    prod.toggleNativeScene('sc-1');
+    expect(await prod.confirmNativeReview('审核人', true, true)).toBe(false);
+    prod.toggleNativeScene('sc-2');
+    expect(await prod.confirmNativeReview('审核人', false, true)).toBe(false);
+    expect(prod.canExportNative).toBe(false);
+    invoke.mockResolvedValueOnce(ack(true)).mockResolvedValueOnce(ack({ ...receipt, reviewed: true }));
+    expect(await prod.confirmNativeReview('审核人', true, true)).toBe(true);
+    expect(invoke).toHaveBeenCalledWith('media_primary_review', { req: expect.objectContaining({
+      ...lock, body: { job_id: 'j-1', qc_receipt_id: 'qc-1', reviewed_scene_ids: ['sc-1','sc-2'],
+        reviewer: '审核人', continuous_listening: true, continuous_watching: true }
+    }) });
+    expect(prod.canExportNative).toBe(true);
+    invoke.mockResolvedValueOnce(ack('native-dir-token')).mockResolvedValueOnce(ack({
+      target_dir: 'C:/mock-delivery', index: { bundle_name: '课程', reviewer: '审核人', media_bundle_sha256: hash,
+      files: [{ relative_path: 'lesson.mp4', sha256: hash, bytes: 123 }] } }));
+    expect(await prod.exportNative('课程')).toBe(true);
+    expect(invoke).toHaveBeenCalledWith('export_deliver_bundle', { req: expect.objectContaining({
+      ...lock, body: expect.objectContaining({ output_dir_token: 'native-dir-token', collision_policy: 'new_version', qc_receipt_id: 'qc-1' })
+    }) });
+    expect(prod.exportCompleted).toBe(true);
+    useEditorStore().draftSeq = 10;
+    expect(prod.canExportNative).toBe(false);
+    expect(prod.exportCompleted).toBe(false);
+  });
+
+  it('does not release review with foreign QC metadata or a failed check', async () => {
+    const prod = realProject();
+    const succeeded = { ...event, status: 'succeeded', done: 3 };
+    for (const qc of [ack({ passed: false, checked_units: 3 }), { ...ack({ passed: true, checked_units: 3 }), draft_seq: 8 }]) {
+      prod.resetForProject(false);
+      invoke.mockResolvedValueOnce(ack({ ...job, state: 'succeeded' })).mockResolvedValueOnce(ack([succeeded]))
+        .mockResolvedValueOnce(qc);
+      expect(await prod.startBackendJob()).toBe(false);
+      expect(prod.canReview).toBe(false);
+      expect(prod.canExportNative).toBe(false);
+    }
+  });
+
+  it('polls running work; native control acknowledgement alone never fabricates paused state', async () => {
+    vi.useFakeTimers();
+    const prod = realProject();
+    try {
+      invoke.mockResolvedValueOnce(ack({ ...job, state: 'running' })).mockResolvedValueOnce(ack([{ ...event, status: 'running' }]));
+      expect(await prod.startBackendJob()).toBe(true);
+      invoke.mockResolvedValueOnce(ack(true));
+      await prod.requestNativeControl('pause');
+      expect(prod.state).toBe('running');
+      invoke.mockResolvedValueOnce(ack([{ ...event, seq: 2, status: 'paused' }]));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(prod.state).toBe('paused');
+      expect(prod.lastSeq).toBe(2);
+      expect(prod.canReview).toBe(false);
+    } finally {
+      prod.resetForProject(false);
+      vi.useRealTimers();
+    }
   });
 
   it('keeps demo preview distinct, requires overwrite confirmation and invalidates on repair', async () => {

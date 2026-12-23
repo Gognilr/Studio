@@ -604,6 +604,36 @@ export async function runMachineQc(
   });
 }
 
+export interface MediaReviewInfo {
+  job_id: string;
+  qc_receipt_id: string;
+  scene_ids: string[];
+  reviewed: boolean;
+}
+
+async function mediaCommand<T>(command: string, lock: ProductionLock, body: object): Promise<IpcResponse<T>> {
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke<IpcResponse<T>>(command, { req: makeRequest(body, lock) });
+}
+export function controlJob(lock: ProductionLock, job_id: string, action: 'pause' | 'resume' | 'cancel') {
+  return mediaCommand<boolean>('job_control', lock, { job_id, action });
+}
+export function fetchMediaReview(lock: ProductionLock, job_id: string) {
+  return mediaCommand<MediaReviewInfo>('media_review_info', lock, { job_id });
+}
+export function openMediaCandidate(lock: ProductionLock, job_id: string) {
+  return mediaCommand<boolean>('media_open_candidate', lock, { job_id });
+}
+export function submitMediaReview(lock: ProductionLock, body: {
+  job_id: string; qc_receipt_id: string; reviewed_scene_ids: string[]; reviewer: string;
+  continuous_listening: boolean; continuous_watching: boolean;
+}) {
+  return mediaCommand<boolean>('media_primary_review', lock, body);
+}
+export function pickExportDir(lock: ProductionLock, job_id: string) {
+  return mediaCommand<string>('export_pick_dir', lock, { job_id });
+}
+
 export async function deliverExportBundle(lock: ProductionLock, payload: {
   job_id: string;
   bundle_name: string;
