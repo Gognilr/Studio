@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia';
+import { makeTeachingActions } from './teachingActions';
 import { computed, onScopeDispose, ref, watch } from 'vue';
 import {
   createDemoAnnotations,
@@ -419,6 +420,7 @@ export const useEditorStore = defineStore('editor', () => {
   }
 
   function clearProject() {
+    teachingActions.clearTeachingReceipts();
     generation++;
     clearTimeout(autoSave);
     changeSeq = 0;
@@ -799,7 +801,23 @@ export const useEditorStore = defineStore('editor', () => {
     pendingRedub.value = null;
   }
 
+  const teachingActions = makeTeachingActions({
+    context: () => ({project: projectId.value, revision: activeRevision.value, source: session.deckSha256,
+      readonly: readOnly.value || saveState.value === 'conflict'}),
+    units: () => units.value,
+    draft: () => buildDraftCoursePayload(session.deckTitle, session.audience, session.deckSha256),
+    setTemplate: next => { draftTemplate = next; }, image: page => session.slideImages[page],
+    hasAnnotations: id => annotations.value.some(a => a.unitId === id),
+    invalidate: pages => {
+      isPlaying.value = false; pendingRedub.value = null; contentVersion.value++;
+      for (const slide of session.slides) if (pages.includes(slide.page)) slide.sampleGenerated = false;
+      markDirty();
+    },
+    selected: () => selectedUnitId.value, select: selectUnit,
+  });
   return {
+    adoptTeachingGroup: teachingActions.adoptTeachingGroup, canUndoTeachingGroup: teachingActions.canUndoTeachingGroup,
+    undoTeachingGroup: teachingActions.undoTeachingGroup,
     projectId,
     activeRevision,
     draftSeq,
