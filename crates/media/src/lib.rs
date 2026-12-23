@@ -4,6 +4,7 @@
 
 pub mod audio_export;
 pub mod layout;
+pub mod native_render;
 pub mod qc;
 pub mod sample;
 pub mod speech;
@@ -15,6 +16,7 @@ pub use layout::{
     validate_board_phrases, validate_quiz_pair, validate_strokes, BoardPhraseCheck, LayoutError,
     QuizPairCheck, StrokeAction,
 };
+pub use native_render::{render_course, RenderScene, RenderedCourse};
 pub use qc::{build_srt, run_machine_qc, QcCheckInput, QcError, QcReport, SrtCue};
 pub use sample::{select_representative_units, SampleManifest};
 pub use speech::{
