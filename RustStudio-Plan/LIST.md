@@ -41,6 +41,8 @@
 
 **ZK-14/21/22/23 云端追加：** [真实整课生产候选及测量边界](../docs/progress/2026-12-23-native-course-candidate.md)。状态仍为 REVIEW，未签发 Windows 现场通过。
 
+**V1 各线统一候选：** [开发功能、实际验收与 Windows 待验边界](../docs/progress/STUDIO-V1-CLOUD-INTEGRATION.md)。包含模型/富教案、真实整课、旧课迁移和局部修订，不改变表中独立验收状态。
+
 ## 分段演示与停止点
 
 | 到卡 | 面向使用者的演示 | 不能宣称 |
