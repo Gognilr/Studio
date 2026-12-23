@@ -39,6 +39,8 @@
 | [ZK-29](tasks/ZK-29.md) | M5　原生 UI、长课与新手走查 | ZK-08、ZK-25、ZK-26、ZK-28 | Claude Opus · 高 | GPT-6（Codex）· 高 | V04,V05,V16,V19,V21,V22 | REVIEW (`docs/progress/ZK-29.md`) |
 | [ZK-30](tasks/ZK-30.md) | M5　形成可审阅候选并停止 | ZK-26、ZK-27、ZK-28、ZK-29 | GPT-6（Codex）· 极高 | Claude Opus · 高 | V20,V21,V22,V23 | REVIEW (`docs/progress/ZK-30.md`) |
 
+**ZK-14/21/22/23 云端追加：** [真实整课生产候选及测量边界](../docs/progress/2026-12-23-native-course-candidate.md)。状态仍为 REVIEW，未签发 Windows 现场通过。
+
 ## 分段演示与停止点
 
 | 到卡 | 面向使用者的演示 | 不能宣称 |
