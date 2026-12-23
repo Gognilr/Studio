@@ -1,5 +1,6 @@
 //! Publish only the exact local files covered by a native machine receipt and
 //! a subsequent scene-by-scene human review. IPC never deserializes this request.
+pub mod diagnostics;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

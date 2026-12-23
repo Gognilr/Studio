@@ -146,6 +146,28 @@ mod tests {
             .await
             .unwrap();
     }
+    #[tokio::test]
+    async fn optional_fixed_probe_sends_only_the_constant_and_checks_the_marker() {
+        use crate::dispatch::probe::{Probe, TEXT, verify};
+        let lock=super::super::tests::fixture();
+        let p=Probe{project:lock.project,revision:1,seq:1,source_sha:lock.scope.source_sha256,provider:lock.scope.provider,base_url:lock.scope.base_url,
+            model:"fake".into(),budget_usd_cents:200,max_calls:2,price:lock.price}.prepare("e2f4f852-7e5b-4dbb-9f8a-56b17aca7d1e").unwrap();
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();let addr=listener.local_addr().unwrap();
+        let server=thread::spawn(move || {
+            use std::io::{BufRead,BufReader};
+            let (mut c,_)=listener.accept().unwrap(); let mut r=BufReader::new(&c);let mut len=None;
+            loop {let mut l=String::new();assert!(r.read_line(&mut l).unwrap()>0);if l=="\r\n"{break}
+                if let Some(n)=l.to_ascii_lowercase().strip_prefix("content-length:"){len=Some(n.trim().parse::<usize>().unwrap());}}
+            let mut body=vec![0;len.unwrap()];r.read_exact(&mut body).unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                json!({"model":"fake","max_tokens":16,"stream":false,"messages":[{"role":"user","content":TEXT}]}));
+            let out=json!({"choices":[{"message":{"content":"STUDIO_OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":4}}).to_string();
+            write!(c,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",out.len(),out).unwrap();
+        });
+        let client=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let res=exchange(&client,&format!("http://{addr}/v1/chat/completions"),&p.body,"fictional").await.unwrap();
+        server.join().unwrap();verify(&res.content.unwrap()).unwrap();assert_eq!(res.usage.unwrap().completion_tokens,4);
+    }
     // Wire-level test, an isolated loopback fixture. Public send() remains HTTPS-only.
     #[tokio::test]
     async fn locally_delivers_one_chat_request_and_normalizes_reply() {

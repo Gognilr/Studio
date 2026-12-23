@@ -249,17 +249,21 @@ async fn runtime_probe(
         ));
     }
 
+    Ok(IpcResponse::success(probe_snapshot(&state, &req.body), None, None))
+}
+
+fn probe_snapshot(state: &AppState, options: &ProbeRequestBody) -> RuntimeProbeResult {
     let engine_root = state.app_root.join("engines/TrainingVoiceOffline");
-    let py_exists = !req.body.simulate_missing_runtime
+    let py_exists = !options.simulate_missing_runtime
         && engine_root.join("runtime/python/python.exe").is_file();
-    let ffmpeg_exists = !req.body.simulate_missing_runtime
+    let ffmpeg_exists = !options.simulate_missing_runtime
         && engine_root.join("runtime/ffmpeg/bin/ffmpeg.exe").is_file();
     let manifest_exists = state
         .app_root
         .join("resources/runtime-manifest/windows-cpu.json")
         .is_file();
 
-    let office_status = if req.body.simulate_missing_office {
+    let office_status = if options.simulate_missing_office {
         (
             "degraded",
             "已通过隔离配置模拟缺少 Office PowerPoint，可继续文本解析或手动导入 PNG。",
@@ -335,17 +339,28 @@ async fn runtime_probe(
         },
     ];
 
-    Ok(IpcResponse::success(
-        RuntimeProbeResult {
+    RuntimeProbeResult {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             read_only_store: state.store.is_read_only(),
             capabilities,
-        },
-        None,
-        None,
-    ))
+        }
+}
+
+#[tauri::command]
+async fn diagnostics_export(state: State<'_, Arc<AppState>>, req: IpcRequest<()>) -> Result<IpcResponse<Option<String>>, String> {
+    if req.v != IPC_PROTOCOL_VERSION || req.project_id.is_some() || req.base_revision.is_some() || req.draft_seq.is_some() {
+        return Err("诊断导出请求无效。".into());
+    }
+    let snapshot = probe_snapshot(&state, &ProbeRequestBody { simulate_missing_office:false, simulate_missing_runtime:false });
+    let file = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let Some(dir) = review_delivery::select_directory("选择脱敏诊断包保存目录")? else { return Ok(None) };
+        let states = snapshot.capabilities.iter().map(|c|(c.id.as_str(),c.status.as_str())).collect::<Vec<_>>();
+        studio_export::diagnostics::write_snapshot(&dir, snapshot.read_only_store, &states)
+            .map(Some).map_err(|_|"诊断包未保存，请选择有写入权限的目录。".to_string())
+    }).await.map_err(|_|"无法完成本地诊断导出。")??;
+    Ok(IpcResponse::success(file,None,None))
 }
 
 #[tauri::command]
@@ -1151,6 +1166,7 @@ pub fn run() {
             voice_draft::voice_draft_load,
             voice_draft::voice_draft_save,
             runtime_probe,
+            diagnostics_export,
             project_list,
             project_set_archived,
             project_open,
@@ -1177,6 +1193,7 @@ pub fn run() {
             model_flow::model_saved_key,
             model_flow::model_receipts,
             model_flow::model_prepare_send,
+            model_flow::model_prepare_probe,
             model_flow::model_drop_ticket,
             model_flow::model_dispatch,
             director_import_markdown,

@@ -72,6 +72,17 @@ pub async fn model_prepare_send(
         Ok(p) => p,
         Err(e) => return no(e),
     };
+    stage(&state, &runtime, p).await
+}
+
+#[tauri::command]
+pub async fn model_prepare_probe(state: State<'_,Arc<AppState>>, runtime:State<'_, Runtime>, req:IpcRequest<studio_models::dispatch::probe::Probe>) -> Api<Quote> {
+    if req.v != IPC_PROTOCOL_VERSION { return no("请求版本不匹配。"); }
+    let p = match req.body.prepare(&req.request_id) { Ok(p) => p, Err(e) => return no(e) };
+    stage(&state, &runtime, p).await
+}
+
+async fn stage(state:&AppState, runtime:&Runtime, p:Prepared) -> Api<Quote> {
     let (spent, calls, prior) = match inspect(
         state.store.pool(),
         state.store.is_read_only(),
@@ -234,7 +245,7 @@ pub async fn model_dispatch(
         .and_then(|v| i64::try_from(v).ok());
     let result = reply.and_then(|r| r.content).and_then(|content| {
         let answer = validated(&p, &content, actual, p.worst, id.clone())?;
-        Ok((answer, content))
+        Ok((answer, if p.input.scope.task == studio_models::dispatch::probe::TASK {"STUDIO_OK".to_owned()} else {content}))
     });
     let status = match &result {
         Ok(_) if actual.is_none() => "usage_unknown",
@@ -268,7 +279,10 @@ fn validated(
     held: u64,
     id: String,
 ) -> Result<Answer, &'static str> {
-    let (pages, review, teaching) = if p.input.scope.task.starts_with("course_review:") {
+    let (pages, review, teaching) = if p.input.scope.task == studio_models::dispatch::probe::TASK {
+        studio_models::dispatch::probe::verify(content)?;
+        (vec![], None, None)
+    } else if p.input.scope.task.starts_with("course_review:") {
         (vec![], Some(review::verify(&p.input, content)?), None)
     } else if p.input.scope.task == "teaching_plan" {
         let teach = studio_models::dispatch::teaching::verify(p, content)?;

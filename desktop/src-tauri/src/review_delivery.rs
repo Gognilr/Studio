@@ -107,23 +107,24 @@ pub(crate) fn show_movie(path: &Path) -> Result<(), String> {
         })
         .map_err(|_| "无法打开系统播放器，请检查默认视频播放程序".into())
 }
-fn pick_folder() -> Result<Option<PathBuf>, String> {
+fn pick_folder() -> Result<Option<PathBuf>, String> { select_directory("选择课程交付目录") }
+pub(crate) fn select_directory(title: &'static str) -> Result<Option<PathBuf>, String> {
     #[cfg(target_os="windows")]
-    let output=Command::new(system_exe("System32/WindowsPowerShell/v1.0/powershell.exe")?)
-        .args(["-NoProfile","-NonInteractive","-STA","-Command",r#"[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);Add-Type -AssemblyName System.Windows.Forms;$d=New-Object Windows.Forms.FolderBrowserDialog;$d.Description='选择课程交付目录';try {if($d.ShowDialog() -eq 'OK'){[Console]::Write($d.SelectedPath)}}finally{$d.Dispose()}"#]).output();
+    let output=Command::new(system_exe("System32/WindowsPowerShell/v1.0/powershell.exe")?).env("STUDIO_PICK_TITLE",title)
+        .args(["-NoProfile","-NonInteractive","-STA","-Command",r#"[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);Add-Type -AssemblyName System.Windows.Forms;$d=New-Object Windows.Forms.FolderBrowserDialog;$d.Description=$env:STUDIO_PICK_TITLE;try {if($d.ShowDialog() -eq 'OK'){[Console]::Write($d.SelectedPath)}}finally{$d.Dispose()}"#]).output();
     #[cfg(target_os = "linux")]
     let output = Command::new("/usr/bin/zenity")
         .args([
             "--file-selection",
             "--directory",
-            "--title=选择课程交付目录",
+            "--title", title,
         ])
         .output();
     #[cfg(target_os = "macos")]
     let output = Command::new("/usr/bin/osascript")
         .args([
             "-e",
-            r#"POSIX path of (choose folder with prompt "选择课程交付目录")"#,
+            "on run argv\nreturn POSIX path of (choose folder with prompt (item 1 of argv))\nend run", title,
         ])
         .output();
     let o = output.map_err(|_| "系统目录选择框不可用")?;

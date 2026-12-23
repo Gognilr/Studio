@@ -2,6 +2,7 @@
 pub mod checkpoint;
 pub mod http;
 pub mod ledger;
+pub mod probe;
 pub mod review;
 pub mod teaching;
 use crate::OutboundScopeRequest;
@@ -37,6 +38,18 @@ pub struct Price {
     pub image_cents_each: Option<u64>,
 }
 impl Price {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let date = NaiveDate::parse_from_str(&self.effective_date, "%Y-%m-%d")
+            .map_err(|_| "请填写服务费率日期。")?;
+        if date > Utc::now().date_naive()
+            || !(2048..=4_000_000).contains(&self.max_context)
+            || !(1..=1_000_000).contains(&self.input_cents_per_million)
+            || !(1..=1_000_000).contains(&self.output_cents_per_million)
+        {
+            return Err("请以服务商公布的费率和最大上下文填写预算，未知价格不可发送。");
+        }
+        Ok(())
+    }
     pub fn cost(&self, input: u64, output: u64, images: u64) -> Option<u64> {
         let tokens = input
             .checked_mul(self.input_cents_per_million)?
@@ -118,15 +131,7 @@ impl Prepare {
             return Err("外发范围或版本已变化，请重新预览。");
         }
         review::check_request(&self)?;
-        let date = NaiveDate::parse_from_str(&p.effective_date, "%Y-%m-%d")
-            .map_err(|_| "请填写服务费率日期。")?;
-        if date > Utc::now().date_naive()
-            || !(2048..=4_000_000).contains(&p.max_context)
-            || !(1..=1_000_000).contains(&p.input_cents_per_million)
-            || !(1..=1_000_000).contains(&p.output_cents_per_million)
-        {
-            return Err("请以服务商公布的费率和最大上下文填写预算，未知价格不可发送。");
-        }
+        p.validate()?;
         let policies: Vec<_> = s
             .pages
             .iter()
@@ -232,7 +237,9 @@ fn text_bytes(content: &[Value], prompt: usize) -> u64 {
 impl Prepared {
     pub fn version(&self) -> &'static str {
         let s = self.input.scope.task.as_str();
-        if s == "teaching_plan" {
+        if s == probe::TASK {
+            probe::TASK
+        } else if s == "teaching_plan" {
             "studio.teaching.v1"
         } else if s.starts_with("course_review:") {
             "studio.critic.v1"

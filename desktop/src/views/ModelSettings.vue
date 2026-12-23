@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { handleModalKeydown } from '../components/shell/modalKeyboard';
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
+import { isTauriRuntime } from '../ipc/client';
+import type { IpcResponse } from '../ipc/types';
+import ConnectionProbe from '../components/ConnectionProbe.vue';
 import { useEditorStore } from '../stores/editor';
 import { useImportSessionStore } from '../stores/session';
 
@@ -16,7 +20,17 @@ const session = useImportSessionStore();
 const editor=useEditorStore();
 const dialogRef = ref<HTMLElement | null>(null);
 const newKeyInput = ref('');
-const diagnosticExported = ref(false);
+const diagnosticBusy = ref(false), diagnosticNotice = ref('');
+async function exportDiagnostics() {
+  if (diagnosticBusy.value || !isTauriRuntime()) return;
+  diagnosticBusy.value = true;
+  diagnosticNotice.value = '';
+  try {
+    const r = await invoke<IpcResponse<string | null>>('diagnostics_export', {req:{v:1,request_id:crypto.randomUUID(),body:null}});
+    diagnosticNotice.value = !r.ok ? '未保存诊断包。' : r.data ? '已保存：'+r.data : '已取消，未保存。';
+  } catch { diagnosticNotice.value = '未保存诊断包，请检查所选目录后重试。'; }
+  finally { diagnosticBusy.value = false; }
+}
 
 // A draft secret must not follow a switch to a different endpoint or profile.
 watch(() => [session.offlineMode, session.scriptSource, session.modelBaseUrl], () => {
@@ -63,7 +77,7 @@ onBeforeUnmount(() => {
       <header class="modal-header">
         <div>
           <h2 id="model-settings-title" class="modal-title">模型与系统设置</h2>
-          <p class="modal-sub">设置不会连接模型服务。更换地址、模型或预算后需重新确认范围。</p>
+          <p class="modal-sub">打开设置不会连接模型服务。更换地址、模型或预算后需重新确认范围。</p>
         </div>
         <button type="button" class="btn-ghost" aria-label="关闭设置" @click="closeAndRestoreFocus">
           关闭
@@ -133,6 +147,8 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
+          <ConnectionProbe />
+
           <div class="field-grid">
             <div class="field-group">
               <label class="field-label" for="ms-budget">单课预算上限（USD）</label>
@@ -164,10 +180,10 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="diag-row">
-          <button type="button" class="btn-secondary" @click="diagnosticExported = true">
+          <button type="button" class="btn-secondary" :disabled="diagnosticBusy || !isTauriRuntime()" @click="exportDiagnostics">
             导出脱敏诊断包
           </button>
-          <span v-if="diagnosticExported" class="status-pill ok">已生成脱敏诊断回执（演示）</span>
+          <span role="status" class="muted">{{ diagnosticNotice || (isTauriRuntime() ? "只包含运行环境状态，不含课件、密钥、路径或日志。" : "请在桌面端导出。") }}</span>
         </div>
       </div>
 

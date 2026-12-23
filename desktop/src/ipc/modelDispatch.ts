@@ -13,7 +13,7 @@ export interface Suggestion {page:number;source:'title'|'body'|'notes'|'image'; 
 export interface ReviewUnit{id:string;page:number;narration:string}
 export interface ReviewIssue{page:number;unit_key:string;source_id:string;quote:string;issue:string;suggestion:string}
 export interface Answer {teaching?:TeachingProposal|null;review?:ReviewIssue[]|null;pages:Suggestion[];actual_cents:number|null;held_cents:number;request_id:string}
-export async function local<T>(name:'model_saved_key'|'model_receipts'|'model_prepare_send'|'model_drop_ticket'|'model_dispatch',body:unknown):Promise<T>{
+export async function local<T>(name:'model_prepare_probe'|'model_saved_key'|'model_receipts'|'model_prepare_send'|'model_drop_ticket'|'model_dispatch',body:unknown):Promise<T>{
   if (!isTauriRuntime()) throw new Error('请使用本机桌面端，网页演示不会发送。');
   let response:IpcResponse<T>;
   try {response=await invoke(name,{req:{v:IPC_PROTOCOL_VERSION,request_id:crypto.randomUUID(),body}});}
