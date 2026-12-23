@@ -37,6 +37,10 @@ const canImport = computed(() => !props.readOnly && !legacyBusy.value && !inspec
   checkedDir.value === legacyDirPath.value.trim());
 onBeforeUnmount(() => { disposed = true; ++generation; ++listTicket; });
 
+function priorState(state: string) {
+  return ({unverified:'未核实',unbound:'未绑定审阅',invalid:'旧回执失效',machine_pass_claim_waiting_review:'旧机检通过，待主审',historical_delivery:'历史已交付'} as Record<string,string>)[state] ?? '未识别的历史声明';
+}
+function formatName(value:string){return value==='legacy_v3'?'专用 V3':value==='legacy_course'?'通用旧课':'旧课';}
 function validCopy(copy: LegacyCopySummary) {
   return copy?.status === 'imported_read_only_copy' && !!copy.project_id && !!copy.title &&
     /^[a-f0-9]{64}$/i.test(copy.source_sha256) && typeof copy.can_fork === 'boolean' &&
@@ -89,7 +93,7 @@ async function viewLegacyCopy(copy: LegacyCopySummary) {
     if (!res.ok) throw Error(res.error.message);
     const c = res.data;
     if (!validCopy(c) || c.project_id !== copy.project_id || c.source_sha256 !== copy.source_sha256 ||
-        !Array.isArray(c.units) || c.units.length !== c.unit_count || !Array.isArray(c.warnings) ||
+        !Array.isArray(c.units) || c.units.length > c.unit_count || (c.can_fork && c.units.length !== c.unit_count) || !Array.isArray(c.warnings) ||
         c.units.some(u => typeof u.id !== 'string' || !u.id || typeof u.narration !== 'string' ||
           !Number.isSafeInteger(u.page) || u.page < 1 || u.page > c.page_count) ||
         new Set(c.units.map(u=>u.id)).size !== c.units.length) throw Error('只读副本内容不属于当前选择。');
@@ -195,10 +199,10 @@ async function handleInspectLegacy() {
         </div>
       </div>
       <div v-if="legacyResult" class="legacy-result">
-        <span class="status-pill demo">{{ legacyResult.format }} · {{ legacyResult.status === 'unrecognized' ? '未识别' : legacyResult.status === 'read_only_lossy_warning' ? '可保存有缺口的只读副本' : '可保存只读副本' }}</span>
+        <span class="status-pill demo">{{ formatName(legacyResult.format) }} · {{ legacyResult.status === 'unrecognized' ? '未识别' : legacyResult.status === 'read_only_lossy_warning' ? '可保存有缺口的只读副本' : '可保存只读副本' }}</span>
         <span class="meta">{{ legacyResult.title }}：{{ legacyResult.explanation }} · {{ legacyResult.page_count }} 页 / {{ legacyResult.unit_count }} 段</span>
         <p class="meta">仅检查目录，尚未创建任何项目或副本。保存后独立保留可识别内容，不迁移审核、音色或成片授权。</p>
-        <span v-if="legacyResult.receipt_state" class="meta">旧回执状态：{{ legacyResult.receipt_state }}（历史声明，不代表当前审核）</span>
+        <span v-if="legacyResult.receipt_state" class="meta">旧回执状态：{{ priorState(legacyResult.receipt_state) }}（历史声明，不代表当前审核）</span>
         <span v-if="legacyResult.pptx_sha256" class="meta">已识别原课件指纹（独立于旧目录指纹）：{{ legacyResult.pptx_sha256 }}</span>
         <button v-if="canImport" type="button" class="btn-primary" @click="saveLegacyCopy()">确认保存只读副本</button>
       </div>
@@ -215,14 +219,14 @@ async function handleInspectLegacy() {
       <p v-if="!legacyCopies.length" class="meta">暂无已保存的只读副本。</p>
       <ul v-else class="list">
         <li v-for="copy in legacyCopies" :key="copy.project_id" class="row">
-          <div class="info"><strong>{{ copy.title }}</strong><span class="meta">{{ copy.format }} · {{ copy.page_count }} 页 / {{ copy.unit_count }} 段 · 只读</span></div>
+          <div class="info"><strong>{{ copy.title }}</strong><span class="meta">{{ formatName(copy.format) }} · {{ copy.page_count }} 页 / {{ copy.unit_count }} 段 · 只读</span></div>
           <button class="btn-secondary" type="button" :disabled="legacyBusy" @click="viewLegacyCopy(copy)">查看只读副本</button>
         </li>
       </ul>
       <div v-if="openCopy" class="legacy-copy-reader">
         <header class="row"><div><strong>{{ openCopy.title }}</strong><p class="meta">只读讲稿 · 未继承历史审核或配音授权</p></div>
           <button type="button" class="btn-secondary" :disabled="legacyBusy" @click="openCopy = null">关闭副本</button></header>
-        <p v-if="openCopy.receipt_state" class="meta">旧回执：{{ openCopy.receipt_state }}（仅历史声明）</p>
+        <p v-if="openCopy.receipt_state" class="meta">旧回执：{{ priorState(openCopy.receipt_state) }}（仅历史声明）</p>
         <p v-for="warning in openCopy.warnings" :key="warning" class="meta">{{ warning }}</p>
         <p v-if="!openCopy.units.length" class="meta">未提取到可显示的讲稿，不能创建完整编辑项目。</p>
         <ol v-else class="copy-units">

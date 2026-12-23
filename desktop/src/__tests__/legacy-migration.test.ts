@@ -51,4 +51,13 @@ describe('native legacy migration library',()=>{
    expect(view.text()).toContain('保持只读');
    view.unmount();
  });
+ it('keeps the readable inventory when unsupported unit data cannot be displayed or forked',async()=>{
+   const meta={...copy,can_fork:false,unit_count:11,receipt_state:'unbound'};
+   invoke.mockResolvedValueOnce(ack([meta]));
+   const view=mount(LibraryView,{props:{projects:[]}});await flushPromises();
+   invoke.mockResolvedValueOnce(ack({...meta,warnings:['专有字段未转换'],units:[]}));
+   await button(view,'查看只读副本').trigger('click');await flushPromises();
+   expect(view.text()).toContain('未提取到可显示的讲稿');expect(view.text()).toContain('未绑定审阅');
+   expect(button(view,'创建独立编辑副本')).toBeUndefined();view.unmount();
+ });
 });
