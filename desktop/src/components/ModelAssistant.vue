@@ -11,7 +11,10 @@ const quote=ref<Quote|null>(null),snapshot=ref<ScopeDraft|null>(null),answer=ref
 const target=ref<Record<number,string>>({});const applied=ref<Record<number,string>>({});
 const money=(n:number)=>(n/100).toFixed(2);
 const selected=computed(()=>session.scopeDraft?.pages.filter(p=>p.image!==null||p.text!==null)??[]);
-const pictureCount=computed(()=>selected.value.filter(p=>p.image!==null).length);
+const fromPage=ref(1), toPage=ref(Math.min(24,session.parsedPages||24));
+const includeFields=ref([true,true,true]);
+const inWindow=(n:number)=>n>=fromPage.value&&n<=toPage.value;
+const pictureCount=computed(()=>selected.value.filter(p=>inWindow(p.page)&&p.image!==null).length);
 const titles:Record<string,string>={title:'标题',body:'正文',notes:'备注',image:'裁切图片，需人工核实'};
 let epoch=0,dead=false; let baseUnits=new Map<string,string>();
 function discard(){
@@ -20,7 +23,7 @@ function discard(){
   quote.value=null;snapshot.value=null;answer.value=null;applied.value={};target.value={};busy.value=false;
 }
 watch(()=>[session.scopeDraft,session.lastScopeSha,session.hasApiKey,editor.projectId,editor.activeRevision,
-  session.requiresCloudAuth,editor.readOnly,JSON.stringify(rates.value),JSON.stringify(crop.value)],()=>{discard();notice.value='';},{flush:'sync'});
+  session.requiresCloudAuth,editor.readOnly,JSON.stringify(rates.value),JSON.stringify(crop.value),fromPage.value,toPage.value,includeFields.value.join()],()=>{discard();notice.value='';},{flush:'sync'});
 watch(()=>[editor.contentVersion,editor.draftSeq],()=>{
   if (!answer.value) {discard();notice.value='';}
 },{flush:'sync'});
@@ -32,11 +35,18 @@ async function preview(){
     if(!await editor.saveCurrentDraft()){notice.value='请先成功保存本机讲稿。';return;}
   }
   const raw=session.scopeDraft;if(!raw||raw.demo||editor.readOnly||session.offlineMode)return;
+  if(!Number.isInteger(fromPage.value)||!Number.isInteger(toPage.value)||fromPage.value<1||toPage.value>raw.pages.length||fromPage.value>toPage.value||toPage.value-fromPage.value>=24) {
+    notice.value='请选择当前课件内连续的 1 至 24 页；长课可逐窗处理。';return;
+  }
   discard();const ticket=epoch;busy.value=true;notice.value='';
   const current=()=>!dead&&ticket===epoch;
   try{
     const pages:ScopeDraft['pages']=[];
-    for(const p of raw.pages){ pages.push({...p,image:p.image?await cropForPreview(p.image,crop.value):null});if(!current())return; }
+    for(const p of raw.pages){
+      if(!inWindow(p.page)){pages.push({page:p.page,text:null,image:null});continue;}
+      const text=p.text&&includeFields.value.some(Boolean)?p.text.map((t,i)=>includeFields.value[i]?t:''):null;
+      pages.push({page:p.page,text,image:p.image?await cropForPreview(p.image,crop.value):null});if(!current())return;
+    }
     const draft={...raw,pages};const q=await prepare(draft,{project:editor.projectId,revision:editor.activeRevision,seq:editor.draftSeq},rates.value,current);
     if(!current()){void local('model_drop_ticket',{ticket:q.ticket}).catch(()=>{});return;}
     snapshot.value=draft;quote.value=q;
@@ -67,7 +77,12 @@ function stage(s:Suggestion){
 <template>
  <details class="assist"><summary>模型备课与逐页稿</summary>
   <p>先核对范围和费用，再单独确认发送。没有 Key 可照常用本机稿。</p>
-  <fieldset :disabled="busy"><legend>本次模型费率上限（按服务商公布值）</legend>
+  <fieldset :disabled="busy"><legend>从已经确认的材料中再缩小范围</legend>
+   <label>起始页<input v-model.number="fromPage" type="number" min="1" :max="session.parsedPages"></label>
+   <label>结束页<input v-model.number="toPage" type="number" min="1" :max="session.parsedPages"></label>
+   <label v-for="(field,i) in ['标题','正文','备注']" :key="field"><span><input v-model="includeFields[i]" type="checkbox"> {{field}}</span></label>
+  </fieldset>
+  <fieldset class="model-rates" :disabled="busy"><legend>本次模型费率上限（按服务商公布值）</legend>
    <label>费率日期<input v-model="rates.effective_date" type="date"></label>
    <label>模型最大上下文（token）<input v-model.number="rates.max_context" type="number" min="2048"></label>
    <label>输入（美分/百万 token）<input v-model.number="rates.input_cents_per_million" type="number" min="1"></label>

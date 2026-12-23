@@ -35,7 +35,7 @@ describe('Paid assistance is a separate, user-confirmed action',()=>{
   editor.loadFromSlides(session.slides);editor.projectId='fictional-course';editor.activeRevision=1;editor.draftSeq=3;editor.saveState='saved';
   session.hasApiKey=true;expect(await session.authorizeCurrentScope()).toBe(true);
   view=mount(ModelAssistant,{global:{plugins:[pinia]}});
-  const inputs=view.findAll('input');for(const [i,value] of ['2025-01-01','16000','250','1000'].entries())await inputs[i]!.setValue(value);
+  const inputs=view.findAll('.model-rates input');for(const [i,value] of ['2025-01-01','16000','250','1000'].entries())await inputs[i]!.setValue(value);
  });
  afterEach(()=>{view?.unmount();disposePinia(pinia);delete (window as unknown as Record<string,unknown>).__TAURI_INTERNALS__;expect(fetch).not.toHaveBeenCalled();vi.unstubAllGlobals();});
  async function click(label:string){const btn=view.findAll('button').find(b=>b.text().includes(label));expect(btn).toBeDefined();await btn!.trigger('click');await flushPromises();}
