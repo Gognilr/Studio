@@ -20,12 +20,18 @@ enum Mode {
 struct Gate {
     mode: Mutex<Mode>,
     wake: Condvar,
+    project_id: String,
+    revision: u32,
+    draft_seq: u32,
 }
 impl Gate {
-    fn new() -> Self {
+    fn new(project_id: &str, revision: u32, draft_seq: u32) -> Self {
         Self {
             mode: Mutex::new(Mode::Running),
             wake: Condvar::new(),
+            project_id: project_id.to_owned(),
+            revision,
+            draft_seq,
         }
     }
     fn update(&self, action: &str) -> bool {
@@ -174,7 +180,7 @@ pub(crate) async fn start(
         }
     };
     if let Some(first) = first {
-        let gate = Arc::new(Gate::new());
+        let gate = Arc::new(Gate::new(id, rev, seq));
         if let Ok(mut m) = owner.workers.lock() {
             m.insert(snap.job_id.clone(), gate.clone());
         }
@@ -186,8 +192,35 @@ pub(crate) async fn start(
         tauri::async_runtime::spawn(async move {
             let (send, mut progress) = tokio::sync::mpsc::unbounded_channel::<Signal>();
             let (a, s, j) = (app.clone(), state.clone(), job.clone());
+            let monitor = gate.clone();
             let writer = tokio::spawn(async move {
-                while let Some((stage, status, done, ev)) = progress.recv().await {
+                loop {
+                    let event = match tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        progress.recv(),
+                    )
+                    .await
+                    {
+                        Ok(Some(signal)) => signal,
+                        Ok(None) => break,
+                        Err(_) => {
+                            // A paused worker must not hold an obsolete draft forever.
+                            if s.jobs
+                                .current_production_job(
+                                    &j,
+                                    &monitor.project_id,
+                                    monitor.revision,
+                                    monitor.draft_seq,
+                                )
+                                .await
+                                .is_err()
+                            {
+                                monitor.update("cancel");
+                            }
+                            continue;
+                        }
+                    };
+                    let (stage, status, done, ev) = event;
                     let entry = s
                         .jobs
                         .record_event(
@@ -359,11 +392,23 @@ pub(crate) async fn job_control(
     let Some((id, rev, seq)) = delivery::scope(&req) else {
         return Ok(delivery::stale());
     };
-    if state
-        .jobs
-        .current_production_job(&req.body.job_id, id, rev, seq)
-        .await
-        .is_err()
+    // Only the original scoped owner can stop a superseded worker. It can
+    // never use this exception to resume it or attest to new draft bytes.
+    let original = worker
+        .workers
+        .lock()
+        .ok()
+        .and_then(|w| w.get(&req.body.job_id).cloned());
+    let cancel_original = req.body.action == "cancel"
+        && original
+            .as_ref()
+            .is_some_and(|g| g.project_id == id && g.revision == rev && g.draft_seq == seq);
+    if !cancel_original
+        && state
+            .jobs
+            .current_production_job(&req.body.job_id, id, rev, seq)
+            .await
+            .is_err()
     {
         return Ok(delivery::stale());
     }
