@@ -629,6 +629,18 @@ export function openNativeSample(lock: ProductionLock, job_id: string) {
 export function controlJob(lock: ProductionLock, job_id: string, action: 'pause' | 'resume' | 'cancel') {
   return mediaCommand<boolean>('job_control', lock, { job_id, action });
 }
+export interface ReviewSceneFrame {
+  label: string;
+  time_ms: number;
+  jpeg_base64: string;
+}
+export interface ReviewSceneResult {
+  scene_id: string;
+  frames: ReviewSceneFrame[];
+}
+export function fetchReviewScene(lock: ProductionLock, job_id: string, scene_id: string) {
+  return mediaCommand<ReviewSceneResult>('media_review_scene', lock, { job_id, scene_id });
+}
 export function fetchMediaReview(lock: ProductionLock, job_id: string) {
   return mediaCommand<MediaReviewInfo>('media_review_info', lock, { job_id });
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { fetchReviewScene, type ReviewSceneFrame } from '../ipc/client';
 import { useEditorStore } from '../stores/editor';
 import { useProductionStore } from '../stores/production';
 
@@ -8,6 +9,57 @@ const editor = useEditorStore();
 function sceneLabel(id: string) {
   const unit = editor.units.find(u => u.id === id);
   return unit ? `第 ${unit.page} 页 · ${id} · ${unit.narration}` : id;
+}
+// Only one scene's verified stills are retained; opening another scene, closing
+// the row, changing the project or receiving a new QC receipt revokes the old UI response.
+const expandedScene = ref<string | null>(null);
+const frames = ref<ReviewSceneFrame[]>([]);
+const frameBusy = ref(false);
+const frameError = ref('');
+let frameTicket = 0;
+const frameScope = computed(() => {
+  if (!prod.canReview || prod.isDemo || !prod.nativeReceipt || !prod.activeJobId ||
+      editor.hasUnsavedChanges || !editor.projectId) return '';
+  return JSON.stringify([editor.projectId, editor.activeRevision, editor.draftSeq,
+    prod.activeJobId, prod.nativeReceipt.qc_receipt_id]);
+});
+function clearSceneFrames() {
+  ++frameTicket;
+  expandedScene.value = null;
+  frames.value = [];
+  frameBusy.value = false;
+  frameError.value = '';
+}
+watch(frameScope, clearSceneFrames, { flush: 'sync' });
+onBeforeUnmount(clearSceneFrames);
+
+async function toggleSceneFrames(sceneId: string) {
+  if (expandedScene.value === sceneId) { clearSceneFrames(); return; }
+  clearSceneFrames();
+  if (!frameScope.value || !prod.activeJobId || !prod.nativeReceipt?.scene_ids.includes(sceneId)) return;
+  const ticket = frameTicket, scope = frameScope.value, jobId = prod.activeJobId;
+  const lock = { project_id: editor.projectId, base_revision: editor.activeRevision, draft_seq: editor.draftSeq };
+  const current = () => frameTicket === ticket && frameScope.value === scope &&
+    expandedScene.value === sceneId && prod.nativeReceipt?.scene_ids.includes(sceneId);
+  expandedScene.value = sceneId;
+  frameBusy.value = true;
+  try {
+    const reply = await fetchReviewScene(lock, jobId, sceneId);
+    if (!current()) return;
+    if (!reply.ok) throw Error(reply.error.message);
+    if (reply.revision !== lock.base_revision || reply.draft_seq !== lock.draft_seq ||
+        reply.data.scene_id !== sceneId || !Array.isArray(reply.data.frames) ||
+        reply.data.frames.length < 2 || reply.data.frames.length > 4 ||
+        reply.data.frames.some(frame => typeof frame.label !== 'string' || !frame.label.trim() ||
+          !Number.isSafeInteger(frame.time_ms) || frame.time_ms < 0 ||
+          typeof frame.jpeg_base64 !== 'string' || frame.jpeg_base64.length > 2_000_000 ||
+          !/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(frame.jpeg_base64) || frame.jpeg_base64.length % 4 !== 0)) {
+      throw Error('未取得当前语段有效的实帧回执。');
+    }
+    frames.value = reply.data.frames;
+  } catch (e) {
+    if (current()) frameError.value = e instanceof Error ? e.message : '本机实帧提取未获得确认。';
+  } finally { if (current()) frameBusy.value = false; }
 }
 const reviewer = ref('');
 const listened = ref(false);
@@ -75,9 +127,22 @@ function sceneKindLabel(kind: string): string {
           <ul class="scene-list">
             <li v-for="id in prod.nativeReceipt?.scene_ids ?? []" :key="id" class="scene-row">
               <span class="scene-info">{{ sceneLabel(id) }}</span>
+              <button type="button" class="btn-secondary" :aria-expanded="expandedScene === id"
+                @click="toggleSceneFrames(id)">{{ expandedScene === id ? '收起语段实帧' : '查看此语段实帧' }}</button>
               <button type="button" class="btn-secondary" :aria-pressed="prod.canExportNative || prod.nativeSceneChecks.includes(id)"
                 :disabled="!prod.candidateOpened || prod.canExportNative || prod.nativeBusy"
                 @click="prod.toggleNativeScene(id)">{{ prod.canExportNative || prod.nativeSceneChecks.includes(id) ? '已复看' : '标记已复看' }}</button>
+              <div v-if="expandedScene === id" class="scene-frames">
+                <p class="muted">语段 {{ id }} · 实帧仅供辅助核对，不能替代完整播放及人工签署。</p>
+                <p v-if="frameBusy" class="muted" role="status">正在读取候选成片实帧…</p>
+                <p v-if="frameError" class="alert-block" role="alert">{{ frameError }}</p>
+                <div v-if="frames.length" class="frame-grid">
+                  <figure v-for="(frame, i) in frames" :key="i">
+                    <img :src="'data:image/jpeg;base64,' + frame.jpeg_base64" :alt="id + ' · ' + frame.label" />
+                    <figcaption>{{ frame.label }} · {{ (frame.time_ms / 1000).toFixed(2) }} 秒</figcaption>
+                  </figure>
+                </div>
+              </div>
             </li>
           </ul>
         </div>
@@ -240,6 +305,12 @@ function sceneKindLabel(kind: string): string {
 .issue-title, .scene-label { font-weight: 600; font-size: 14px; }
 .issue-detail { margin: 0; font-size: var(--text-aux); color: var(--text-secondary); overflow-wrap: anywhere; }
 .scene-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 10px 0; border-bottom: 1px solid var(--border-subtle); }
+.scene-frames { flex: 1 1 100%; min-width: 0; display: grid; gap: 8px; }
+.scene-frames > p { margin: 0; }
+.frame-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.frame-grid figure { margin: 0; min-width: 0; }
+.frame-grid img { display: block; width: 100%; height: auto; aspect-ratio: 16/9; object-fit: contain; border-radius: var(--radius-input); background: var(--surface-track); border: 1px solid var(--border-subtle); }
+.frame-grid figcaption { font-size: var(--text-aux); color: var(--text-secondary); margin-top: 4px; overflow-wrap: anywhere; }
 .scene-row:last-child { border-bottom: 0; }
 .scene-info { flex: 1 1 150px; min-width: 0; overflow-wrap: anywhere; }
 .scene-label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
