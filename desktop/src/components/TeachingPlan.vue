@@ -45,7 +45,7 @@ function undo(g:Group){if(!stamp.value||editor.readOnly)return;try{editor.undoTe
     <p v-for="(n,j) in notes(g)" :key="j" class="warning">{{n.message}}</p>
     <fieldset :disabled="!!blocked||accepted(g)"><legend>校订候选</legend>
      <template v-for="i in g.indices" :key="i">
-      <label class="field">{{names[teaching.units[i]!.kind]}}旁白<textarea v-model="edits[i]!.narration" maxlength="2000" rows="3"/></label>
+      <label class="field">{{names[teaching.units[i]!.kind]}}旁白<textarea v-model="edits[i]!.narration" rows="3"/></label>
       <template v-if="teaching.units[i]!.kind==='question'">
        <label class="field">建议题题干<input v-model="edits[i]!.question" maxlength="2000"></label>
        <label v-for="(_,k) in edits[i]!.options" :key="k" class="field">选项 {{k+1}}<input v-model="edits[i]!.options[k]" maxlength="2000"></label>

@@ -64,7 +64,8 @@ export function validateEdition(plan:TeachingProposal,group:Group,edits:Edition[
        /(?:正确答案|答案(?:是|为|[：:])|正确选项(?:是|为|[：:]))\s*[^？?\s]/u.test(lead.narration+' '+lead.question))return '问题画面或问题旁白可能提前揭示答案，请分到讲评段。';
   }
   for(const i of group.indices){
-    const u=plan.units[i], e=edits[i]; if(!u||!e||!e.narration.trim()||[...e.narration].length>2000)return '讲稿应为 1 到 2000 字。';
+    const u=plan.units[i], e=edits[i]; if(!u||!e||!e.narration.trim())return '请填写旁白。';
+    if([...e.narration].length>1800)return '单段旁白最多 1800 字，请先缩短或拆分，再加入讲稿。';
     if(!u.core_keys.length||!u.core_keys.every(k=>plan.core_items.some(c=>c.key===k && c.page===u.page && c.quote.trim())))return '有要点缺少本页出处，不可写入。';
     if(e.useMark&&e.useBoard) return '本段请选择一种画面动作，以免两个笔迹重叠。';
     if((u.kind==='answer'||u.kind==='question')&&(e.useBoard||e.useMark))return '互动题使用自己的画面，不能叠加圈画或板书。';

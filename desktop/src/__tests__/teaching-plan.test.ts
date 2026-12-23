@@ -36,6 +36,16 @@ afterEach(()=>{view.unmount();disposePinia(pinia);vi.unstubAllGlobals();vi.resto
 function group(i:number){return view.findAll('.group')[i]!;}
 const btn=(i:number)=>group(i).get('.btn-secondary');
 async function check(i:number){await group(i).findAll('input[type=checkbox]').at(-1)!.setValue(true);}
+it('does not invent a separate closing reference for the last imported slide',()=>{
+ expect(editor.units.at(-1)?.kind).toBe('summary');
+ expect(editor.units.every(u=>u.reference==='neutral')).toBe(true);
+});
+it('retains a long proposed narration intact, but requires editing to fit the native 1800-codepoint bound',async()=>{
+ const long='𠀀'.repeat(1801), candidate=plan();candidate.units[0]!.narration=long;await view.setProps({teaching:candidate});
+ const text=group(0).get('textarea');expect((text.element as HTMLTextAreaElement).value).toBe(long);
+ await check(0);expect(btn(0).attributes('disabled')).toBeDefined();expect(group(0).text()).toContain('最多 1800 字');
+ await text.setValue('𠀀'.repeat(1800));await check(0);expect(btn(0).attributes('disabled')).toBeUndefined();
+});
 it('shows sourced chapters, critiques and gaps without reviewing or modifying the source script',()=>{
  const before=original();expect(view.text()).toContain('登记课程');expect(view.text()).toContain('第 1 页 · 正文');
  expect(view.text()).toContain('记录负责人');expect(view.text()).toContain('请确认目标位置');expect(view.text()).toContain('只有图片，请核对');
@@ -75,6 +85,7 @@ it('writes corrected paired cards and chosen board to the actual DraftCourse; mo
  await group(1).get('select').setValue('B. 登记负责人');await check(1);await btn(1).trigger('click');
  const u=editor.units;expect(u[0]!.narration).toBe(before[0]);expect(u[4]!.narration).toBe(before[1]);
  expect(u[1]?.visual?.board).toEqual({title:'行动',flow:false,items:[{text:'负责人',anchor:'记录负责人'}]});
+ expect([u[2]!.reference,u[3]!.reference]).toEqual(['question','explanation']);
  expect(u[2]!.question_id).toBe(u[3]!.question_id);expect(u[2]?.card).not.toHaveProperty('answer');expect(u[2]?.card).not.toHaveProperty('takeaway');
  expect(u[3]?.card?.answer).toBe('B. 登记负责人');expect(u[2]?.card?.options).toEqual(u[3]?.card?.options);
  invoke.mockReset().mockImplementation(async (cmd,args)=>{

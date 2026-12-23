@@ -496,7 +496,8 @@ export const useEditorStore = defineStore('editor', () => {
     if (all.length) {
       const last = all[all.length - 1]!;
       last.kind = 'summary';
-      last.reference = 'closing';
+      // Neutral is the one consented import default; an inferred summary is not a different voice grant.
+      if (session.demoMode) last.reference = 'closing';
       units.value = all;
       selectUnit(all[0]!.id);
       const template = buildDraftCoursePayload(session.deckTitle, session.audience, session.deckSha256);
