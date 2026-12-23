@@ -781,3 +781,14 @@ export function rebindProjectSource(lock: ProductionLock, body: {file_name:strin
 export function forkProjectRevision(lock: ProductionLock) {
   return mediaCommand<OpenProjectResult>('project_fork_revision',lock,{});
 }
+
+export interface ProjectDeliveryHistoryEntry {
+  delivered_at: string;
+  version: number;
+  seq: number;
+  files: string[];
+  delivery_name: string;
+}
+export function fetchProjectDeliveryHistory(lock: ProductionLock) {
+  return mediaCommand<ProjectDeliveryHistoryEntry[]>('project_delivery_history',lock,{});
+}

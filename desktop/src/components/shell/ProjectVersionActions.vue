@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue';
-import { forkProjectRevision, rebindProjectSource, type OpenProjectResult, type ProductionLock } from '../../ipc/client';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { forkProjectRevision, rebindProjectSource, fetchProjectDeliveryHistory, type OpenProjectResult, type ProductionLock, type ProjectDeliveryHistoryEntry } from '../../ipc/client';
 import { useEditorStore } from '../../stores/editor';
 import { useImportSessionStore } from '../../stores/session';
 import { useProductionStore } from '../../stores/production';
@@ -10,7 +10,41 @@ const emit = defineEmits<{ restore: [data:OpenProjectResult,seq:number]; busy:[v
 const busy = ref(false), error = ref(''), confirmFork = ref(false);
 const input = ref<HTMLInputElement|null>(null);
 let generation = 0;
-onBeforeUnmount(()=>{ ++generation; emit('busy',false); });
+const historyOpen = ref(false), historyBusy = ref(false), historyError = ref('');
+const historyRows = ref<ProjectDeliveryHistoryEntry[]>([]);
+let historyTicket = 0;
+const historyScope = computed(()=>!editor.hasUnsavedChanges && !session.demoMode && editor.projectId && editor.activeRevision>0 && editor.draftSeq>0
+  ? JSON.stringify([editor.projectId,editor.activeRevision,editor.draftSeq]) : '');
+function clearHistory() {++historyTicket;historyOpen.value=false;historyBusy.value=false;historyError.value='';historyRows.value=[];}
+watch(historyScope,clearHistory,{flush:'sync'});
+onBeforeUnmount(()=>{ ++generation; clearHistory(); emit('busy',false); });
+
+function validRelativePath(path:string) {
+  return typeof path==='string' && path.length>0 && !/^[\\/]|^[A-Za-z][A-Za-z0-9+.-]*:/.test(path) &&
+    !path.split(/[\\/]/).some(part=>part==='..'||part==='.') && !/[\u0000-\u001f]/.test(path);
+}
+async function toggleHistory() {
+  if(historyOpen.value){clearHistory();return;}
+  if(!historyScope.value)return;
+  const ticket=++historyTicket,scope=historyScope.value;
+  historyOpen.value=historyBusy.value=true;
+  historyError.value='';
+  historyRows.value=[];
+  const lock={project_id:editor.projectId,base_revision:editor.activeRevision,draft_seq:editor.draftSeq};
+  const current=()=>ticket===historyTicket&&scope===historyScope.value&&historyOpen.value;
+  try{
+    const res=await fetchProjectDeliveryHistory(lock);
+    if(!current())return;
+    if(!res.ok)throw Error(res.error.message);
+    if(res.revision!==lock.base_revision||res.draft_seq!==lock.draft_seq||!Array.isArray(res.data)||
+       res.data.some(row=>typeof row.delivered_at!=='string'||!Number.isFinite(Date.parse(row.delivered_at))||
+       !Number.isSafeInteger(row.version)||row.version<1||!Number.isSafeInteger(row.seq)||row.seq<1||
+       !validRelativePath(row.delivery_name)||!Array.isArray(row.files)||!row.files.length||row.files.some(path=>!validRelativePath(path))))
+      throw Error('未取得当前项目有效的本机导出历史。');
+    historyRows.value=res.data;
+  }catch(e){if(current())historyError.value=e instanceof Error?e.message:'无法读取本机导出历史。';}
+  finally{if(current())historyBusy.value=false;}
+}
 const allowed = computed(()=>!props.storeReadOnly && !busy.value && !session.demoMode && !!editor.projectId &&
   editor.activeRevision > 0 && editor.draftSeq > 0 && !editor.hasUnsavedChanges && !prod.isActiveJob);
 const mayRebind = computed(()=>allowed.value && session.sourceMissing && !editor.readOnly);
@@ -80,12 +114,27 @@ function onFile(e:Event) {
       <input ref="input" type="file" accept=".pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation" hidden aria-label="选择原课件PPTX" @change="onFile" />
       <button v-if="session.sourceMissing" class="btn-secondary" type="button" :disabled="!mayRebind" @click="input?.click()">重绑原课件</button>
       <button class="btn-secondary" type="button" :disabled="!allowed" @click="confirmFork = !confirmFork">创建新版本</button>
+      <button class="btn-secondary" type="button" :disabled="!historyScope" :aria-expanded="historyOpen" @click="toggleHistory()">{{ historyOpen ? '收起导出历史' : '查看导出历史' }}</button>
     </div>
     <div v-if="confirmFork" class="confirm-row">
       <span>复制当前已保存讲稿至新版本，保留旧版本和旧产物，不迁移审核与音色授权。</span>
       <button class="btn-ghost" type="button" @click="confirmFork=false">取消</button>
       <button class="btn-primary" type="button" :disabled="!allowed" @click="operate('fork')">确认复制到新版本</button>
     </div>
+    <section v-if="historyOpen" class="delivery-history" aria-label="本机导出历史">
+      <strong>本机导出历史 · 只读</strong>
+      <p class="history-note">历史交付不代表当前版本已经审核，也不会迁移授权。</p>
+      <p v-if="historyBusy" role="status">正在读取本机导出记录…</p>
+      <p v-else-if="historyError" role="alert">{{ historyError }}</p>
+      <p v-else-if="!historyRows.length">暂无本机导出历史。以后成功导出的记录将在此显示。</p>
+      <ul v-else>
+        <li v-for="(row,i) in historyRows" :key="i">
+          <strong>{{ row.delivery_name }}</strong>
+          <span class="history-note">{{ row.delivered_at }} · R{{ row.version }} / 草稿 #{{ row.seq }}</span>
+          <span>{{ row.files.join('、') }}</span>
+        </li>
+      </ul>
+    </section>
     <p v-if="busy" role="status">正在等待本机版本操作回执…</p>
     <p v-if="error" role="alert">{{ error }}</p>
   </div>
@@ -95,6 +144,10 @@ function onFile(e:Event) {
 .version-context,.actions,.confirm-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;min-width:0;}
 .version-context{color:var(--text-secondary);flex:1 1 240px;}
 .confirm-row{flex:1 1 100%;padding:5px 0;}
+.delivery-history{flex:1 1 100%;display:grid;gap:6px;padding:8px 0;border-top:1px solid var(--border-subtle);min-width:0;}
+.delivery-history ul{list-style:none;margin:0;padding:0;max-height:180px;overflow:auto;display:grid;gap:4px;}
+.delivery-history li{display:grid;gap:4px;overflow-wrap:anywhere;border-bottom:1px solid var(--border-subtle);padding:6px 0;}
+.history-note{color:var(--text-secondary);}
 .version-actions p{margin:0;flex:1 1 100%;overflow-wrap:anywhere;}
 .version-actions p[role=alert]{color:var(--status-block);}
 </style>

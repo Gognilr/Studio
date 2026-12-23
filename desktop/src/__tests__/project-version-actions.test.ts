@@ -49,6 +49,27 @@ describe('saved course revision controls',()=>{
   expect(view.emitted('restore')?.[0]?.[1]).toBe(10);
   view.unmount();
  });
+ it('reads only native delivery history and discards old scope or absolute file paths',async()=>{
+  const {view,editor}=fixture();
+  invoke.mockResolvedValueOnce({ok:true,revision:3,draft_seq:9,data:[]});
+  await view.findAll('button').find(b=>b.text()==='查看导出历史')!.trigger('click');await flushPromises();
+  expect(view.text()).toContain('暂无本机导出历史');
+  expect(invoke).toHaveBeenCalledWith('project_delivery_history',{req:expect.objectContaining({...lock,body:{}})});
+  await view.findAll('button').find(b=>b.text()==='收起导出历史')!.trigger('click');
+  const row={delivered_at:'2026-12-23T11:00:00Z',version:2,seq:3,files:['course.mp4','chapters/one.mp4'],delivery_name:'历史交付'};
+  invoke.mockResolvedValueOnce({ok:true,revision:3,draft_seq:9,data:[row]});
+  await view.findAll('button').find(b=>b.text()==='查看导出历史')!.trigger('click');await flushPromises();
+  expect(view.text()).toContain('历史交付');
+  expect(view.text()).toContain('R2 / 草稿 #3');
+  expect(view.text()).toContain('chapters/one.mp4');
+  editor.draftSeq=10;await flushPromises();
+  expect(view.text()).not.toContain('历史交付');
+  invoke.mockResolvedValueOnce({ok:true,revision:3,draft_seq:10,data:[{...row,files:['C:/secret.mp4']}]});
+  await view.findAll('button').find(b=>b.text()==='查看导出历史')!.trigger('click');await flushPromises();
+  expect(view.text()).not.toContain('secret.mp4');
+  expect(view.text()).toContain('未取得当前项目有效的本机导出历史');
+  view.unmount();
+ });
  it('rejects old reviews or changed draft in a native reply and blocks unsaved operations',async()=>{
   const {view,editor,receipt}=fixture();
   await view.findAll('button').find(b=>b.text()==='创建新版本')!.trigger('click');
