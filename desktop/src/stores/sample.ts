@@ -1,0 +1,77 @@
+import { defineStore } from 'pinia';
+import { computed, ref, watch } from 'vue';
+import { makeNativeSample, openNativeSample, type ProductionLock, type SampleRenderResult } from '../ipc/client';
+import { useEditorStore } from './editor';
+import { useImportSessionStore } from './session';
+
+export const useNativeSampleStore = defineStore('nativeSample', () => {
+  const editor = useEditorStore(), session = useImportSessionStore();
+  const busy = ref(false), error = ref(''), result = ref<SampleRenderResult | null>(null);
+  const lock = ref<ProductionLock | null>(null);
+  let epoch = 0;
+  const matching = computed(() => !!lock.value && !session.demoMode && !editor.hasUnsavedChanges &&
+    !session.sourceMissing && session.canSynthesizeVoice && !editor.readOnly &&
+    lock.value.project_id === editor.projectId && lock.value.base_revision === editor.activeRevision &&
+    lock.value.draft_seq === editor.draftSeq);
+  const eligible = computed(() => !session.demoMode && session.canSynthesizeVoice &&
+    !editor.readOnly && !session.sourceMissing && editor.units.length > 0 && editor.unreviewedCount === 0);
+  const playable = computed(() => matching.value && !!result.value);
+  function invalidate() {
+    ++epoch;
+    result.value = null;
+    lock.value = null;
+    busy.value = false;
+    error.value = '';
+  }
+  watch(() => [editor.projectId, editor.activeRevision, editor.contentVersion], invalidate, { flush: 'sync' });
+  watch(matching, valid => { if (!valid && lock.value) invalidate(); }, { flush: 'sync' });
+
+  async function prepare(extra: string[]) {
+    if (!eligible.value || busy.value) return false;
+    const ids = editor.units.map(unit => unit.id);
+    if (new Set(extra).size !== extra.length || extra.some(id => !ids.includes(id))) return false;
+    const ticket = ++epoch;
+    result.value = lock.value = null;
+    busy.value = true;
+    error.value = '';
+    try {
+      if (editor.hasUnsavedChanges && !await editor.saveCurrentDraft()) throw Error('请先保存已核对的当前讲稿。');
+      if (ticket !== epoch) return false;
+      const requestLock = { project_id: editor.projectId, base_revision: editor.activeRevision, draft_seq: editor.draftSeq };
+      if (!requestLock.project_id || !requestLock.base_revision || !requestLock.draft_seq || editor.hasUnsavedChanges) throw Error('尚无有效的本机项目保存回执。');
+      lock.value = requestLock;
+      const res = await makeNativeSample(requestLock, extra);
+      if (ticket !== epoch || !matching.value) return false;
+      if (!res.ok) throw Error(res.error.message);
+      const sample = res.data;
+      if (res.revision !== requestLock.base_revision || res.draft_seq !== requestLock.draft_seq ||
+          !sample.job_id || !Number.isSafeInteger(sample.duration_ms) || sample.duration_ms <= 0 ||
+          !Array.isArray(sample.scene_ids) || !sample.scene_ids.length || new Set(sample.scene_ids).size !== sample.scene_ids.length ||
+          sample.scene_ids.some(id => !ids.includes(id)) || extra.some(id => !sample.scene_ids.includes(id))) throw Error('未收到当前版本有效的代表片回执。');
+      result.value = sample;
+      return true;
+    } catch (e) {
+      if (ticket === epoch) error.value = e instanceof Error ? e.message : '代表片制作未获得本机确认。';
+      return false;
+    } finally { if (ticket === epoch) busy.value = false; }
+  }
+
+  async function replay() {
+    if (!playable.value || busy.value) return false;
+    const ticket = epoch, requestLock = lock.value!, jobId = result.value!.job_id;
+    busy.value = true;
+    error.value = '';
+    try {
+      const res = await openNativeSample(requestLock, jobId);
+      if (ticket !== epoch || !matching.value) return false;
+      if (!res.ok) throw Error(res.error.message);
+      if (res.revision !== requestLock.base_revision || res.draft_seq !== requestLock.draft_seq || res.data !== true)
+        throw Error('本机播放器未确认重新打开代表片。');
+      return true;
+    } catch (e) {
+      if (ticket === epoch) error.value = e instanceof Error ? e.message : '无法打开当前代表片。';
+      return false;
+    } finally { if (ticket === epoch) busy.value = false; }
+  }
+  return { busy, error, result, eligible, playable, prepare, replay };
+});

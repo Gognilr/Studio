@@ -22,6 +22,7 @@ const bundleName = ref('课程交付');
 watch(() => [prod.collisionStrategy, prod.canPreviewDemo], () => { confirmedOverwrite.value = false; });
 
 function closeAndRestoreFocus() {
+  if (prod.canExportNative && prod.nativeBusy) return;
   emit('close');
   props.triggerEl?.focus();
 }
@@ -47,7 +48,7 @@ onBeforeUnmount(() => {
       <div class="modal-body export-stack">
         <template v-if="!prod.nativeExport">
           <p>本机已确认当前机检与主审回执。选择系统目录后导出；同名默认另存新版本，不会覆盖原件。</p>
-          <label>交付包名称 <input v-model="bundleName" :disabled="prod.nativeBusy" /></label>
+          <label>交付包名称 <input v-model="bundleName" class="native-text" :disabled="prod.nativeBusy" /></label>
         </template>
         <div v-else class="done-box">
           <strong>本机交付清单已返回</strong>
@@ -57,7 +58,7 @@ onBeforeUnmount(() => {
         <p v-if="prod.lastBackendError" role="alert">{{ prod.lastBackendError }}</p>
       </div>
       <footer class="modal-footer">
-        <button type="button" class="btn-secondary" @click="closeAndRestoreFocus">关闭</button>
+        <button type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="closeAndRestoreFocus">关闭</button>
         <button v-if="!prod.nativeExport" class="btn-primary" type="button" :disabled="prod.nativeBusy || !bundleName.trim()" @click="prod.exportNative(bundleName)">{{ prod.nativeBusy ? '等待本机回执…' : '选择目录并导出' }}</button>
       </footer>
     </div>
@@ -147,6 +148,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.native-text { min-width:0; border:1px solid var(--border-subtle); border-radius:var(--radius-input); padding:8px; background:var(--surface-panel);color:var(--text-primary); }
 .modal-title {
   margin: 0;
   font-size: 18px;

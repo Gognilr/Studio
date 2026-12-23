@@ -571,6 +571,15 @@ export const useEditorStore = defineStore('editor', () => {
     markDirty();
   }
 
+  function useAuthorizedNeutralReference(unitId: string) {
+    const unit = units.value.find(u => u.id === unitId);
+    if (session.demoMode || !session.canSynthesizeVoice || !unit || unit.locked || readOnly.value || unit.reference === 'neutral') return false;
+    unit.reference = 'neutral';
+    invalidateUnit(unit);
+    impactNotice.value = '已选用当前授权录音原声，仅修改本段。请重新核对并保存，再制作样片或全课。';
+    return true;
+  }
+
   function updateUnitNarration(unitId: string, narration: string) {
     const unit = units.value.find((u) => u.id === unitId);
     if (!unit || readOnly.value || unit.locked || unit.narration === narration) return;
@@ -839,6 +848,7 @@ export const useEditorStore = defineStore('editor', () => {
     stepSeek,
     togglePlay,
     updateUnitNarration,
+    useAuthorizedNeutralReference,
     updateUnitTtsInput,
     undoLastEdit,
     toggleUnitLock,

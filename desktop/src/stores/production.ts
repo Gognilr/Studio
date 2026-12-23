@@ -176,7 +176,8 @@ export const useProductionStore = defineStore('production', () => {
         doneCount.value = last.done;
         totalCount.value = last.total;
         currentUnitLabel.value = last.unit_id ?? '—';
-        currentStage.value = last.stage;
+        const stageLabels: Record<string,string> = { preflight: '准备制作条件', voice: '离线语音合成', render: '音画制作', qc: '机器检查', completion: '制作结果' };
+        currentStage.value = stageLabels[last.stage] ?? last.stage;
         lastBackendError.value = null;
         lastNativeStatus = last.status;
         switch (last.status) {
@@ -359,6 +360,13 @@ export const useProductionStore = defineStore('production', () => {
       return false;
     } finally { if (epoch === projectEpoch) nativeBusy.value = false; }
   }
+  function invalidateFailedReceipt(code: string) {
+    if (['QC_BLOCKED','FULL_RENDER_UNAVAILABLE','REVISION_CONFLICT','PRIMARY_REVIEW_REQUIRED'].includes(code)) {
+      invalidateNativeReview();
+      state.value = 'blocked';
+      currentStage.value = '成片回执待重新机检';
+    }
+  }
   async function exportNative(bundleName: string) {
     if (!canExportNative.value || nativeBusy.value || !activeJobId.value || !bundleName.trim()) return false;
     const epoch = projectEpoch, jobId = activeJobId.value, lock = nativeLock.value!, receipt = nativeReceipt.value!;
@@ -369,12 +377,12 @@ export const useProductionStore = defineStore('production', () => {
     try {
       const dir = await pickExportDir(lock, jobId);
       if (!current(epoch, jobId)) return false;
-      if (!dir.ok) throw new Error(dir.error.message);
+      if (!dir.ok) { invalidateFailedReceipt(dir.error.code); throw new Error(dir.error.message); }
       if (!validAck(dir, lock) || typeof dir.data !== 'string' || !dir.data) throw new Error('未选择输出目录。');
       const res = await deliverExportBundle(lock, { job_id: jobId, bundle_name: bundleName.trim(), output_dir_token: dir.data,
         collision_policy: 'new_version', confirmed_index_sha256: null, qc_receipt_id: receipt.qc_receipt_id });
       if (!current(epoch, jobId)) return false;
-      if (!res.ok) throw new Error(res.error.message);
+      if (!res.ok) { invalidateFailedReceipt(res.error.code); throw new Error(res.error.message); }
       const index = res.data.index;
       if (!validAck(res, lock) || !res.data.target_dir || !index?.bundle_name || !index.reviewer ||
           !/^[a-f0-9]{64}$/i.test(index.media_bundle_sha256) || !index.files?.length ||

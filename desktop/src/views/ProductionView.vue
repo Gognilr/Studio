@@ -4,6 +4,10 @@ import { useProductionStore } from '../stores/production';
 
 const prod = useProductionStore();
 const showDetails = ref(false);
+const nativeStateLabel = computed(() => ({
+  idle:'待制作', checking:'准备中', blocked:'待处理', running:'制作中', pausing:'暂停中',
+  paused:'已暂停', interrupted:'中断', low_disk:'磁盘空间不足', cancelled:'已取消', completed:'机检通过',
+})[prod.state]);
 
 const progressPercent = computed(() => {
   if (prod.totalCount === null || prod.totalCount <= 0) return null;
@@ -19,12 +23,12 @@ const progressPercent = computed(() => {
           <h1 id="prod-title" class="step-title">{{ prod.currentStage }}</h1>
           <p class="prod-sub">真实制作 · 仅显示本机当前讲稿版本的任务事件与机检回执。</p>
         </div>
-        <span class="status-pill" :class="prod.canReview ? 'ok' : 'warn'">{{ prod.state }}</span>
+        <span class="status-pill" :class="prod.canReview ? 'ok' : 'warn'">{{ nativeStateLabel }}</span>
       </div>
       <div v-if="prod.activeJobId && prod.state !== 'blocked'" class="progress-block">
         <div class="progress-meta tabular-nums">
-          <span v-if="progressPercent !== null">已完成 {{ prod.doneCount }} / {{ prod.totalCount }}（{{ progressPercent }}%）</span>
-          <span v-else>已完成 {{ prod.doneCount }}，总量尚未确定</span>
+          <span v-if="progressPercent !== null">本阶段已完成 {{ prod.doneCount }} / {{ prod.totalCount }} 段（{{ progressPercent }}%）</span>
+          <span v-else>本阶段已完成 {{ prod.doneCount }} 段，总量尚未确定</span>
           <span>事件 #{{ prod.lastSeq }} · {{ prod.currentUnitLabel }}</span>
         </div>
         <div class="progress-track" role="progressbar" :aria-valuenow="progressPercent ?? undefined" aria-valuemin="0" aria-valuemax="100">

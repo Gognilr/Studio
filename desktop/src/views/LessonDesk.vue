@@ -6,6 +6,7 @@ import { useEditorStore } from '../stores/editor';
 import { useImportSessionStore } from '../stores/session';
 import SlideRail from '../components/SlideRail/SlideRail.vue';
 import PreviewPlayer from '../components/PreviewPlayer/PreviewPlayer.vue';
+import NativeSamplePanel from '../components/PreviewPlayer/NativeSamplePanel.vue';
 import WaveRail from '../components/WaveRail/WaveRail.vue';
 import CueEditor from '../components/CueEditor/CueEditor.vue';
 
@@ -301,9 +302,9 @@ onBeforeUnmount(() => {
     <div class="center-stage">
       <div v-if="props.mode === 'sample'" class="sample-guide-bar" role="region" aria-label="样片生成与试听操作栏">
         <div class="sample-guide-info">
-          <strong>样片试听与确认（已生成 {{ generatedSampleCount }} / {{ session.slides.length }} 页）</strong>
+          <strong>分页语音试听（已合成 {{ generatedSampleCount }} / {{ session.slides.length }} 页）</strong>
           <span class="sample-guide-sub">
-            使用已授权的平稳参考句，抽查首、中、尾页或单页语音。试听不代表全课已通过核验。
+            使用已授权的平稳参考句，抽查首、中、尾页或单页语音。与下方本机音画代表片独立。
           </span>
           <span v-if="synthStatus" class="sample-status-live" role="status">{{ synthStatus }}</span>
           <span v-if="synthError" class="sample-status-err" role="alert">{{ synthError }}</span>
@@ -352,6 +353,7 @@ onBeforeUnmount(() => {
       </div>
 
       <span v-if="props.mode === 'script' && (synthError || synthStatus)" role="status">{{ synthError || synthStatus }}</span>
+      <NativeSamplePanel v-if="props.mode === 'sample' && !session.demoMode" />
       <PreviewPlayer
         :slide="currentSlide"
         :unit="editor.selectedUnit"

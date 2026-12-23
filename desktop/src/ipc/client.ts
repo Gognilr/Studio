@@ -615,6 +615,17 @@ async function mediaCommand<T>(command: string, lock: ProductionLock, body: obje
   if (!isTauriRuntime()) return noProjectStore();
   return invoke<IpcResponse<T>>(command, { req: makeRequest(body, lock) });
 }
+export interface SampleRenderResult {
+  job_id: string;
+  scene_ids: string[];
+  duration_ms: number;
+}
+export function makeNativeSample(lock: ProductionLock, extra_ids: string[]) {
+  return mediaCommand<SampleRenderResult>('media_make_sample', lock, { extra_ids });
+}
+export function openNativeSample(lock: ProductionLock, job_id: string) {
+  return mediaCommand<boolean>('media_open_sample', lock, { job_id });
+}
 export function controlJob(lock: ProductionLock, job_id: string, action: 'pause' | 'resume' | 'cancel') {
   return mediaCommand<boolean>('job_control', lock, { job_id, action });
 }

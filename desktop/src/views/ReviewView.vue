@@ -1,8 +1,14 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
+import { useEditorStore } from '../stores/editor';
 import { useProductionStore } from '../stores/production';
 
 const prod = useProductionStore();
+const editor = useEditorStore();
+function sceneLabel(id: string) {
+  const unit = editor.units.find(u => u.id === id);
+  return unit ? `第 ${unit.page} 页 · ${id} · ${unit.narration}` : id;
+}
 const reviewer = ref('');
 const listened = ref(false);
 const watched = ref(false);
@@ -37,13 +43,13 @@ function sceneKindLabel(kind: string): string {
   <section class="review-view studio-page" aria-labelledby="review-heading">
     <div v-if="!prod.canReview" class="alert-block" role="alert">
       <h1 id="review-heading" class="step-title">暂无可核验成片</h1>
-      <span>没有当前版本的制作和机器检查回执，不能复核或交付。</span>
+      <span>{{ prod.lastBackendError || '没有当前版本的制作和机器检查回执，不能复核或交付。' }}</span>
     </div>
     <template v-else-if="!prod.isDemo">
       <div class="review-header">
         <div>
           <h1 id="review-heading" class="step-title">检查与交付复核</h1>
-          <p class="review-sub">当前候选机检已通过。请在系统播放器连续观看、聆听完整成片，并按场景编号逐项复核。</p>
+          <p class="review-sub">当前候选机检已通过。请在系统播放器连续观看、聆听完整成片，并按场景逐项复核。提交后还需在本机弹出的独立确认框中签署。</p>
         </div>
         <div class="review-header-actions">
           <button type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.playNativeCandidate()">打开候选成片</button>
@@ -58,7 +64,7 @@ function sceneKindLabel(kind: string): string {
           <span v-if="prod.canExportNative" class="status-pill ok">本机已确认主审</span>
           <template v-else>
             <p v-if="!prod.candidateOpened" class="muted">先打开当前候选，再核对每个场景。</p>
-            <label>复核人员 <input v-model="reviewer" type="text" :disabled="prod.nativeBusy" /></label>
+            <label>复核人员 <input v-model="reviewer" class="native-text" type="text" maxlength="64" :disabled="prod.nativeBusy" /></label>
             <label><input v-model="listened" type="checkbox" :disabled="!prod.candidateOpened || prod.nativeBusy" /> 已完整连续聆听</label>
             <label><input v-model="watched" type="checkbox" :disabled="!prod.candidateOpened || prod.nativeBusy" /> 已完整连续观看</label>
             <button type="button" class="btn-primary" :disabled="!prod.canSubmitNative || !reviewer.trim() || !listened || !watched || prod.nativeBusy" @click="prod.confirmNativeReview(reviewer, listened, watched)">提交本次主审回执</button>
@@ -68,7 +74,7 @@ function sceneKindLabel(kind: string): string {
           <h2 class="box-title">逐场景核对</h2>
           <ul class="scene-list">
             <li v-for="id in prod.nativeReceipt?.scene_ids ?? []" :key="id" class="scene-row">
-              <span class="scene-info">{{ id }}</span>
+              <span class="scene-info">{{ sceneLabel(id) }}</span>
               <button type="button" class="btn-secondary" :aria-pressed="prod.canExportNative || prod.nativeSceneChecks.includes(id)"
                 :disabled="!prod.candidateOpened || prod.canExportNative || prod.nativeBusy"
                 @click="prod.toggleNativeScene(id)">{{ prod.canExportNative || prod.nativeSceneChecks.includes(id) ? '已复看' : '标记已复看' }}</button>
@@ -212,6 +218,7 @@ function sceneKindLabel(kind: string): string {
 </template>
 
 <style scoped>
+.native-text { min-width:0; border:1px solid var(--border-subtle); border-radius:var(--radius-input); padding:8px; background:var(--surface-panel);color:var(--text-primary); }
 .review-view { --studio-page-max: 1500px; display: grid; align-content: start; }
 .review-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 12px 16px; }
 .review-header > div:first-child { flex: 1 1 275px; }

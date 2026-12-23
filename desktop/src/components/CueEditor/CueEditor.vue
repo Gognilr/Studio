@@ -280,6 +280,12 @@ function triggerSegmentRedub() {
           </div>
         </div>
 
+        <div v-if="!session.demoMode && unit.id === editor.selectedUnitId && unit.reference !== 'neutral'" class="impact-banner">
+          <p>当前语段使用 {{ unit.reference }} 参考音色。仅有一份授权原声时，其他音色不能自动替换。</p>
+          <button type="button" class="btn-secondary" :disabled="!session.canSynthesizeVoice || editor.readOnly || unit.locked"
+            @click.stop="editor.useAuthorizedNeutralReference(unit.id)">用当前已授权录音（原声）并重新核对</button>
+        </div>
+
         <textarea
           :value="unit.narration"
           rows="5"

@@ -5,6 +5,7 @@ import { useVoiceDraftStore } from './stores/voiceDraft';
 import { useStudioStore } from './stores/studio';
 import { useImportSessionStore } from './stores/session';
 import { useEditorStore } from './stores/editor';
+import { useNativeSampleStore } from './stores/sample';
 import { useProductionStore } from './stores/production';
 
 import StepHeader from './components/shell/StepHeader.vue';
@@ -25,6 +26,7 @@ const studio = useStudioStore();
 const session = useImportSessionStore();
 const editor = useEditorStore();
 const prod = useProductionStore();
+const nativeSample = useNativeSampleStore();
 const voiceDraft = useVoiceDraftStore();
 
 const activeSurface = ref<'start' | 'workspace' | 'audio_only' | 'library'>('start');
@@ -61,6 +63,8 @@ function openModal(kind: 'speaker' | 'settings' | 'scope' | 'export', trigger: H
   );
   activeModal.value = kind;
 }
+
+watch(() => prod.canPreviewDemo || prod.canExportNative, allowed => { if (!allowed && activeModal.value === 'export') activeModal.value = null; });
 
 function closeModal() {
   activeModal.value = null;
@@ -127,6 +131,7 @@ async function goHome() {
 function enterStep(step: CourseStage) {
   const idx = stepToIndex(step);
   if (prod.isActiveJob && step !== 'produce') return;
+  if (nativeSample.busy && step === 'produce') return;
   if (idx === 5 && !prod.canReview) return;
   if (idx > 2 && (editor.readOnly || session.sourceMissing || editor.unreviewedCount > 0)) return;
   if (idx > maxUnlockedIndex.value) maxUnlockedIndex.value = idx;
@@ -294,7 +299,7 @@ const footerConfig = computed(() => {
         statusTone: session.canSynthesizeVoice ? ('ok' as const) : ('warn' as const),
         backLabel: '上一步：编排讲稿',
         primaryLabel: session.canSynthesizeVoice ? '进入全课制作' : '先授权讲师声音',
-        primaryDisabled: false,
+        primaryDisabled: nativeSample.busy,
         secondaryHint: null,
       };
     case 'produce':
@@ -396,7 +401,7 @@ function handleFooterPrimary() {
 }
 
 function beforeUnload(event: BeforeUnloadEvent) {
-  if (!editor.hasUnsavedChanges && !voiceDraft.dirty && !prod.isActiveJob) return;
+  if (!editor.hasUnsavedChanges && !voiceDraft.dirty && !prod.isActiveJob && !nativeSample.busy) return;
   event.preventDefault();
   event.returnValue = true;
 }
