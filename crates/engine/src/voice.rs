@@ -148,7 +148,7 @@ pub struct PublishedAudio {
 
 /// Timing supplied only by the checked offline ASR receipt, relative to the
 /// exact reassembled course WAV. Never accepted from an IPC caller.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AlignedCue {
     pub start_ms: u64,
     pub end_ms: u64,
@@ -581,6 +581,7 @@ pub async fn synthesize(
 }
 
 pub struct CourseVoiceControls<'a> {
+    pub cache_scope: &'a str,
     pub subtitle_text: &'a str,
     pub temperature: f64,
     pub seed: u32,
@@ -605,6 +606,165 @@ pub async fn synthesize_course_unit(
         return Err("课程语音参数无效".into());
     }
     synthesize_controlled(resources, data, registry, request, Some(controls)).await
+}
+
+const COURSE_SEAL_DOMAIN: &[u8] = b"Studio-current-course-voice-v1";
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VoiceReceipt {
+    key: String,
+    wav_sha256: String,
+    cues: Vec<AlignedCue>,
+    char_times_ms: Vec<u64>,
+    duration_ms: u64,
+}
+fn course_cache_key(
+    controls: &CourseVoiceControls<'_>,
+    request: &VoiceRequest<'_>,
+    voice: &ActiveVoice,
+) -> Result<String, String> {
+    if controls.cache_scope.len() != 64
+        || !controls.cache_scope.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("语音缓存范围不合法".into());
+    }
+    Ok(sha256_hex(
+        &serde_json::to_vec(&(
+            "studio-course-voice-v1",
+            PINNED,
+            controls.cache_scope,
+            controls.subtitle_text,
+            request.script,
+            request.glossary,
+            request.speed,
+            controls.temperature,
+            controls.seed,
+            controls.critical_phrases,
+            controls.protected_terms,
+            &voice.profile.reference_audio_sha256,
+            &voice.profile.reference_text,
+        ))
+        .map_err(|_| BAD_RECEIPT)?,
+    ))
+}
+fn voice_cache_root(data: &Path, create: bool) -> Option<PathBuf> {
+    let data = data.canonicalize().ok()?;
+    let root = data.join("protected-course-voice");
+    if create {
+        match fs::create_dir(&root) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(_) => return None,
+        }
+    }
+    (root.is_dir() && root.canonicalize().ok().as_ref() == Some(&root)).then_some(root)
+}
+fn parse_cached_voice(
+    r: VoiceReceipt,
+    wav: Vec<u8>,
+    key: &str,
+    narration: &str,
+) -> Option<VoiceOutput> {
+    let pcm = decode_pcm16(&wav).ok()?;
+    let duration = (pcm.frames * 1000).div_ceil(u64::from(pcm.rate));
+    if r.key != key
+        || sha256_hex(&wav) != r.wav_sha256
+        || pcm.channels != 1
+        || duration != r.duration_ms
+        || r.cues.is_empty()
+        || r.cues
+            .iter()
+            .map(|c| c.text.replace('\n', ""))
+            .collect::<String>()
+            != narration
+        || r.cues
+            .iter()
+            .any(|c| c.end_ms <= c.start_ms || c.end_ms > duration)
+        || r.cues.windows(2).any(|w| w[0].end_ms > w[1].start_ms)
+        || r.char_times_ms.len() != narration.chars().count() + 1
+        || r.char_times_ms.windows(2).any(|w| w[0] > w[1])
+        || r.char_times_ms.last().is_none_or(|&t| t > duration)
+    {
+        return None;
+    }
+    Some(VoiceOutput::Course {
+        wav,
+        wav_sha256: r.wav_sha256,
+        cues: r.cues,
+        char_times_ms: r.char_times_ms,
+        duration_ms: r.duration_ms,
+    })
+}
+fn load_course_voice(data: &Path, key: &str, narration: &str) -> Option<VoiceOutput> {
+    let root = voice_cache_root(data, false)?;
+    for entry in fs::read_dir(&root).ok()?.flatten().take(10000) {
+        let path = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with(key)
+            || !path.is_dir()
+            || path.canonicalize().ok().as_ref() != Some(&path)
+        {
+            continue;
+        }
+        let Some(b) = studio_media::protected_cache::read_bounded(
+            &path.join("voice.protected"),
+            8 * MIB as u64,
+        )
+        .and_then(|b| studio_media::protected_cache::open(COURSE_SEAL_DOMAIN, &b)) else {
+            continue;
+        };
+        let Ok(r) = serde_json::from_slice::<VoiceReceipt>(&b) else {
+            continue;
+        };
+        let Ok(wav) = read_output(&path, "voice.wav", 32 * MIB) else {
+            continue;
+        };
+        if let Some(v) = parse_cached_voice(r, wav, key, narration) {
+            return Some(v);
+        }
+    }
+    None
+}
+fn save_course_voice(data: &Path, key: &str, result: &VoiceOutput) {
+    let VoiceOutput::Course {
+        wav,
+        wav_sha256,
+        cues,
+        char_times_ms,
+        duration_ms,
+    } = result
+    else {
+        return;
+    };
+    let receipt = VoiceReceipt {
+        key: key.into(),
+        wav_sha256: wav_sha256.clone(),
+        cues: cues.clone(),
+        char_times_ms: char_times_ms.clone(),
+        duration_ms: *duration_ms,
+    };
+    let Ok(b) = serde_json::to_vec(&receipt) else {
+        return;
+    };
+    let Some(protected) = studio_media::protected_cache::seal(COURSE_SEAL_DOMAIN, &b) else {
+        return;
+    };
+    let Some(root) = voice_cache_root(data, true) else {
+        return;
+    };
+    let Ok(dir) = Builder::new().prefix(key).tempdir_in(root) else {
+        return;
+    };
+    let write = |name: &str, content: &[u8]| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join(name))?;
+        file.write_all(content)?;
+        file.sync_all()
+    };
+    if write("voice.wav", wav).is_ok() && write("voice.protected", &protected).is_ok() {
+        let _ = dir.keep();
+    }
 }
 
 async fn synthesize_controlled(
@@ -648,6 +808,20 @@ async fn synthesize_controlled(
     let root = tokio::task::spawn_blocking(move || runtime_root(&resources))
         .await
         .map_err(|_| IO)??;
+    let cache_key = controls
+        .as_ref()
+        .map(|c| course_cache_key(c, &request, &voice))
+        .transpose()?;
+    if let (Some(key), Some(c)) = (&cache_key, controls.as_ref()) {
+        if let Some(result) = load_course_voice(data, key, c.subtitle_text) {
+            registry
+                .lock()
+                .map_err(|_| REVOKED)?
+                .verify_active_for_job(request.speaker_id, request.speaker_rev)
+                .map_err(|_| REVOKED)?;
+            return Ok(result);
+        }
+    }
     fs::create_dir_all(data).map_err(|_| IO)?;
     let scratch = Builder::new()
         .prefix(".speech-")
@@ -740,6 +914,9 @@ async fn synthesize_controlled(
         .map_err(|_| REVOKED)?
         .verify_active_for_job(request.speaker_id, request.speaker_rev)
         .map_err(|_| REVOKED)?;
+    if let Some(key) = cache_key.as_ref() {
+        save_course_voice(data, key, &result);
+    }
     Ok(result)
 }
 

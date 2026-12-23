@@ -260,7 +260,7 @@ pub(crate) async fn start(
                         .collect::<Vec<_>>();
                     // Cache keys include bytes/settings/tool identity. Every completed attempt has
                     // a distinct output directory even for identical input or a retry after failure.
-                    let render_root = child(&project_root, &prepared.plan_sha)?;
+                    let render_root = child(&project_root, &format!("render-v{rev:04}"))?;
                     let product = render_course(
                         &render_root,
                         &prepared.ffmpeg,

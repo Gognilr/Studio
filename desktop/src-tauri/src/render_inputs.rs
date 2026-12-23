@@ -432,6 +432,10 @@ pub(crate) async fn prepare_selected(
             } else {
                 work.join(format!("page-{:04}.png", u.page))
             };
+            let voice_cache_scope = sha256_hex(
+                &serde_json::to_vec(&(id, rev, &draft.source_sha256, &u))
+                    .map_err(|e| e.to_string())?,
+            );
             let rendered = synthesize_course_unit(
                 resources,
                 &state.data_dir,
@@ -445,6 +449,7 @@ pub(crate) async fn prepare_selected(
                     mode: VoiceMode::Preview,
                 },
                 CourseVoiceControls {
+                    cache_scope: &voice_cache_scope,
                     subtitle_text: &u.narration,
                     temperature: u.temperature,
                     seed: u.seed,
