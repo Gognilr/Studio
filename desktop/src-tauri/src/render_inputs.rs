@@ -236,7 +236,7 @@ fn voice_hash(state: &AppState, id: &str, rev: u32, playback_only: bool) -> Resu
     }
     let profile =
         active.map_err(|_| "当前版本的讲师已撤销或没有授权，请重新导入并选择已授权的讲师")?;
-    Ok(profile.reference_audio_sha256.clone())
+    Ok(super::native_checkpoint::voice_fingerprint(profile))
 }
 
 async fn inputs(

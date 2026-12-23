@@ -83,6 +83,20 @@ pub(crate) struct PlaybackGrant {
     pub(crate) revision: u32,
     source_sha: String,
 }
+pub(crate) fn voice_fingerprint(p: &VerifiedSpeakerProfile) -> String {
+    // Reimporting the same recording with corrected reference text changes how it
+    // is synthesized even if the process-local id/revision is reused after a restart.
+    studio_domain::sha256_hex(
+        &serde_json::to_vec(&(
+            "voice-input/v1",
+            &p.id,
+            p.speaker_rev,
+            &p.reference_audio_sha256,
+            &p.reference_text,
+        ))
+        .expect("string tuple writes to memory"),
+    )
+}
 pub(crate) fn remember_speaker(s: &AppState, p: &VerifiedSpeakerProfile) {
     if !s.store.is_read_only() && !p.revoked {
         save(
@@ -92,7 +106,7 @@ pub(crate) fn remember_speaker(s: &AppState, p: &VerifiedSpeakerProfile) {
             &PlaybackGrant {
                 speaker_id: p.id.clone(),
                 revision: p.speaker_rev,
-                source_sha: p.reference_audio_sha256.clone(),
+                source_sha: voice_fingerprint(p),
             },
         );
     }
@@ -112,6 +126,9 @@ pub(crate) fn relative_output(
     p: &MediaPlan,
     files: &[(String, PathBuf)],
 ) -> Option<String> {
+    if !matches!(namespace, "samples" | "productions") || !project::valid_id(&p.project_id) {
+        return None;
+    }
     let base = root
         .canonicalize()
         .ok()?
@@ -144,7 +161,8 @@ pub(crate) fn restored_outputs(
     p: &MediaPlan,
     dirname: &str,
 ) -> Option<Vec<(String, PathBuf)>> {
-    if !project::valid_id(&p.project_id)
+    if !matches!(namespace, "samples" | "productions")
+        || !project::valid_id(&p.project_id)
         || !dirname.starts_with("render-")
         || !project::valid_id(dirname)
         || p.course_plan_sha256.len() != 64
