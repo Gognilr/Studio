@@ -76,6 +76,11 @@ fn root(dir: &Path) -> Result<PathBuf, String> {
     {
         return Err("旧课程目录必须是绝对安全路径".into());
     }
+    #[cfg(windows)]
+    if !matches!(dir.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)|std::path::Prefix::VerbatimDisk(_)))
+    {
+        return Err("旧课只允许本机普通磁盘目录".into());
+    }
     for p in dir.ancestors() {
         let m = fs::symlink_metadata(p).map_err(error)?;
         if redirected(&m) || !m.is_dir() {
@@ -546,7 +551,17 @@ pub fn scan_legacy_project(dir: &Path) -> Result<LegacySnapshot, String> {
     let index = stream_hash(&root, "output/交付索引.md", JSON_MAX)?;
     hashes.insert("output/交付索引.md", index.clone());
     let source_sha256 = sha256_hex(&serde_json::to_vec(&hashes).map_err(error)?);
-    let units = units(manifest)?;
+    let raw_count = manifest
+        .get("units")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if raw_count > MAX_UNITS {
+        return Err("旧课语段超过数量限制".into());
+    }
+    let (units, unit_error) = match units(manifest) {
+        Ok(v) => (v, None),
+        Err(e) => (vec![], Some(e)),
+    };
     let title = manifest
         .get("title")
         .and_then(Value::as_str)
@@ -563,7 +578,7 @@ pub fn scan_legacy_project(dir: &Path) -> Result<LegacySnapshot, String> {
     if pages > MAX_PAGES {
         return Err("旧课页码数量超过限制".into());
     }
-    let mut reason = None;
+    let mut reason = unit_error;
     if both {
         reason = Some("同时存在 V3 与通用清单，已优先展示 V3；结构歧义，不能无损转换".to_owned());
     } else if declared.is_none()
@@ -590,7 +605,10 @@ pub fn scan_legacy_project(dir: &Path) -> Result<LegacySnapshot, String> {
         warnings.push(e.clone());
     }
     let can_fork = draft.is_some();
-    let state = if warnings.iter().any(|w| w.contains("无法解析")) {
+    let state = if warnings.iter().any(|w| w.contains("无法解析"))
+        || original.is_some() && original != declared
+        || inv.is_some() && inv_sha != declared
+    {
         "invalid".into()
     } else {
         historical_state(
@@ -619,7 +637,7 @@ pub fn scan_legacy_project(dir: &Path) -> Result<LegacySnapshot, String> {
             explanation,
             source_sha256: Some(source_sha256),
             pptx_sha256: original.or(declared),
-            unit_count: units.len(),
+            unit_count: raw_count,
             page_count: pages,
             can_fork,
             receipt_state: state,
@@ -634,4 +652,176 @@ pub fn inspect_legacy_project(dir: &Path) -> LegacyProjectInspection {
     scan_legacy_project(dir)
         .unwrap_or_else(|e| unknown(e))
         .inspection
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn fixture(v3: bool) -> Value {
+        let mut v = json!({
+            "title":"合成旧课","audience":"测试","source_sha256":"a".repeat(64),"profile":"..\\私人路径\\profile.py",
+            "chapters":[{"id":1,"title":"入门"}],"core_items":[{"id":"k","page":1,"text":"原稿要点"}],
+            "units":[{"id":"u","page":1,"chapter":1,"narration":"原稿要点","tts_input":"原稿要点","core_ids":["k"],
+                "kind":"lecture","reference":"neutral","speed":0.98,"temperature":0.85,"seed":42,
+                "pause_after":0.35,"thinking_seconds":0,"visual":{"marks":[{"target":"要点","box":[10,10,100,50],"kind":"circle","anchor":"要点","start":0.125,"draw_seconds":1.2}]}}]
+        });
+        if v3 {
+            v["schema_version"] = json!(3);
+            v["page_count"] = json!(1);
+        }
+        v
+    }
+    fn put(root: &Path, name: &str, v: &Value) {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec(v).unwrap()).unwrap();
+    }
+    #[test]
+    fn common_and_v3_normalize_without_touching_old_source_or_profile() {
+        for v3 in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let manifest = fixture(v3);
+            let filename = if v3 {
+                "v3_course_plan.json"
+            } else {
+                "course.json"
+            };
+            put(&root, filename, &manifest);
+            put(
+                &root,
+                "inventory.json",
+                &json!({"page_count":1,"source_sha256":"a".repeat(64)}),
+            );
+            let old = fs::read(root.join(filename)).unwrap();
+            let scanned = scan_legacy_project(&root).unwrap();
+            assert_eq!(
+                scanned.inspection.status,
+                LegacyImportStatus::ReadyForReadOnlyCopy
+            );
+            assert!(!scanned.inspection.review_bound);
+            assert_eq!(
+                scanned.inspection.pptx_sha256.as_deref(),
+                Some("a".repeat(64).as_str())
+            );
+            assert_eq!(scanned.inspection.unit_count, 1);
+            let draft = scanned.draft.unwrap();
+            assert_eq!(draft.units[0].pause_after_ms, 350);
+            let marks = &draft.units[0].visual.as_ref().unwrap().marks;
+            assert_eq!((marks[0].start_ms, marks[0].draw_ms), (Some(125), 1200));
+            assert_eq!(fs::read(root.join(filename)).unwrap(), old);
+            let first_hash = scanned.inspection.source_sha256;
+            put(
+                &root,
+                "report/content_review.json",
+                &json!({"status":"PASSED","source_sha256":"a".repeat(64)}),
+            );
+            let unbound = scan_legacy_project(&root).unwrap();
+            assert_eq!(unbound.inspection.receipt_state, "unbound");
+            assert_ne!(unbound.inspection.source_sha256, first_hash);
+        }
+    }
+    #[test]
+    fn v3_priority_dual_layout_and_unknown_content_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut v = fixture(true);
+        v["title"] = json!("V3");
+        put(&root, "v3_course_plan.json", &v);
+        put(&root, "course.json", &fixture(false));
+        let s = scan_legacy_project(&root).unwrap();
+        assert_eq!(s.inspection.title, "V3");
+        assert!(!s.inspection.can_fork);
+        fs::remove_file(root.join("course.json")).unwrap();
+        v["units"][0]["presenter"] = json!({"file":"../outside.mp4"});
+        put(&root, "v3_course_plan.json", &v);
+        let s = scan_legacy_project(&root).unwrap();
+        assert_eq!(s.units.len(), 1);
+        assert_eq!(
+            s.inspection.status,
+            LegacyImportStatus::ReadOnlyLossyWarning
+        );
+        assert!(s.draft.is_none());
+        v["units"] = json!([{"id":"new","script":"未知变体"}]);
+        put(&root, "v3_course_plan.json", &v);
+        let s = scan_legacy_project(&root).unwrap();
+        assert_eq!(s.inspection.unit_count, 1);
+        assert!(!s.inspection.can_fork);
+    }
+    #[test]
+    fn duplicate_keys_and_symlink_are_rejected_and_actual_ppt_fingerprint_is_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("course.json"), br#"{"title":"a","title":"b"}"#).unwrap();
+        assert!(scan_legacy_project(&root).is_err());
+        put(&root, "course.json", &fixture(false));
+        fs::create_dir(root.join("source")).unwrap();
+        fs::write(root.join("source/training.pptx"), b"synthetic original").unwrap();
+        let s = scan_legacy_project(&root).unwrap();
+        assert_eq!(
+            s.inspection.pptx_sha256,
+            Some(sha256_hex(b"synthetic original"))
+        );
+        assert!(!s.inspection.can_fork);
+        #[cfg(unix)]
+        {
+            let other = tempfile::tempdir().unwrap();
+            fs::write(other.path().join("external"), b"private not read").unwrap();
+            fs::remove_file(root.join("source/training.pptx")).unwrap();
+            std::os::unix::fs::symlink(
+                other.path().join("external"),
+                root.join("source/training.pptx"),
+            )
+            .unwrap();
+            assert!(scan_legacy_project(&root).is_err());
+        }
+    }
+    #[test]
+    fn machine_pass_and_delivery_are_historical_claims_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let v = fixture(false);
+        put(&root, "course.json", &v);
+        let plan = sha256_hex(&fs::read(root.join("course.json")).unwrap());
+        let full = "b".repeat(64);
+        put(
+            &root,
+            "report/content_review.json",
+            &json!({"status":"PASSED","source_sha256":"a".repeat(64),"course_plan_sha256":plan,"reviewed_pages":[1],"core_ids_reviewed":["k"],"basis":"合成"}),
+        );
+        put(
+            &root,
+            "director.json",
+            &json!({"status":"DELIVERED_WITH_QC","course_plan_sha256":plan,"full_sha256":full}),
+        );
+        put(
+            &root,
+            "report/media_qc.json",
+            &json!({"status":"MACHINE_QC_PASSED_PENDING_PRIMARY_REVIEW","source_sha256":"a".repeat(64),"full_video_sha256":full,"errors":[]}),
+        );
+        assert_eq!(
+            scan_legacy_project(&root).unwrap().inspection.receipt_state,
+            "machine_pass_claim_waiting_review"
+        );
+        put(
+            &root,
+            "report/primary_review.json",
+            &json!({"status":"PASSED","full_video_sha256":full,"reviewed_scene_ids":["u"],"basis":"合成"}),
+        );
+        fs::create_dir(root.join("output")).unwrap();
+        fs::write(root.join("output/交付索引.md"), b"historic only").unwrap();
+        let s = scan_legacy_project(&root).unwrap();
+        assert_eq!(s.inspection.receipt_state, "historical_delivery");
+        assert!(!s.inspection.review_bound);
+        put(
+            &root,
+            "report/content_review.json",
+            &json!({"status":"PASSED","course_plan_sha256":"c".repeat(64)}),
+        );
+        assert_eq!(
+            scan_legacy_project(&root).unwrap().inspection.receipt_state,
+            "invalid"
+        );
+    }
 }
