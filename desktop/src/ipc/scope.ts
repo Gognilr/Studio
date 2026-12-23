@@ -86,7 +86,7 @@ function decodeImage(image: string): Uint8Array<ArrayBuffer> {
 
 export async function buildScope(
   draft: ScopeDraft,
-  isCurrent: () => boolean
+  isCurrent: () => boolean, task = 'course_draft'
 ): Promise<OutboundScopeRequest> {
   if (scopeProblem(draft)) throw new Error('Invalid local preview');
   const pages: OutboundScopeRequest['pages'] = [];
@@ -106,7 +106,7 @@ export async function buildScope(
     provider: draft.provider,
     base_url: draft.baseUrl,
     model: draft.model,
-    task: 'course_draft',
+    task,
     context_sha256: await digest(JSON.stringify([
       draft.audience, draft.teachingStyle, draft.requirements, draft.glossary,
     ])),

@@ -25,6 +25,15 @@ pub struct Reply {
     pub content: Result<String, &'static str>,
     pub usage: Option<Usage>,
 }
+pub async fn until_cancel<F, T>(
+    cancel: &mut tokio::sync::oneshot::Receiver<()>,
+    operation: F,
+) -> Result<T, &'static str>
+where
+    F: std::future::Future<Output = Result<T, &'static str>>,
+{
+    tokio::select! {biased; _=cancel=>Err("已中止本机网络任务，已送达服务商的内容不能撤回，费用未知。"),r=operation=>r}
+}
 pub async fn send(p: &Prepared, secret: &str) -> Result<Reply, &'static str> {
     let client = reqwest::Client::builder()
         .https_only(true)
@@ -94,6 +103,49 @@ mod tests {
         net::TcpListener,
         thread,
     };
+    #[tokio::test]
+    async fn cancellation_drops_a_real_stalled_loopback_response() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, received) = tokio::sync::oneshot::channel();
+        let server = thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut req = [0; 8192];
+            assert!(c.read(&mut req).unwrap() > 0);
+            write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: 9000\r\nConnection: close\r\n\r\n{{"
+            )
+            .unwrap();
+            let _ = seen.send(());
+            c.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            loop {
+                match c.read(&mut req) {
+                    Ok(0) => break,
+                    Ok(_) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                    Err(e) => panic!("HTTP request was not closed: {e}"),
+                }
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (stop, mut cancel) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            received.await.unwrap();
+            stop.send(()).unwrap();
+        });
+        let result = until_cancel(
+            &mut cancel,
+            exchange(&client, &format!("http://{addr}"), &json!({}), "fixture"),
+        )
+        .await;
+        assert!(matches!(result,Err(e) if e.contains("中止")));
+        drop(client);
+        tokio::task::spawn_blocking(move || server.join().unwrap())
+            .await
+            .unwrap();
+    }
     // Wire-level test, an isolated loopback fixture. Public send() remains HTTPS-only.
     #[tokio::test]
     async fn locally_delivers_one_chat_request_and_normalizes_reply() {

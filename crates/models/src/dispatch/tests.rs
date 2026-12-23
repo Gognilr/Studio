@@ -42,6 +42,8 @@ pub(super) fn fixture() -> Prepare {
         revision: 1,
         seq: 3,
         context: ctx,
+        review_units: vec![],
+        local_context_sha: "b".repeat(64),
         selected: vec![Page {
             page: 1,
             text: Some(t),
@@ -160,4 +162,149 @@ async fn reservation_is_atomic_across_restarts_and_revisions() {
         .await
         .unwrap_err()
         .contains("版本"));
+}
+
+#[tokio::test]
+async fn window_cache_survives_database_reopen_but_not_changed_material_or_permission() {
+    use sqlx::sqlite::SqliteConnectOptions;
+    let dir = std::env::temp_dir().join(format!(
+        "studio-window-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let options = SqliteConnectOptions::new()
+        .filename(&dir)
+        .create_if_missing(true);
+    let pool = sqlx::SqlitePool::connect_with(options.clone())
+        .await
+        .unwrap();
+    sqlx::raw_sql("CREATE TABLE projects(id TEXT,archived_at TEXT,active_rev INTEGER,source_sha TEXT);CREATE TABLE revisions(project_id TEXT,rev INTEGER,draft_seq INTEGER,state TEXT);").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO projects VALUES('fictional-course',NULL,1,?)")
+        .bind("a".repeat(64))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO revisions VALUES('fictional-course',1,3,'draft')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let p = fixture().build().unwrap();
+    ledger::inspect(&pool, false, &p, Some("accepted-receipt"), false)
+        .await
+        .unwrap();
+    checkpoint::finish(
+        &pool,
+        "accepted-receipt",
+        Some("{\"fictional\":true}"),
+        "completed",
+        Some(1),
+        Some(120),
+        Some(32),
+        60,
+    )
+    .await
+    .unwrap();
+    pool.close().await;
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    let (spent, calls, prior) = ledger::inspect(&pool, false, &p, None, false)
+        .await
+        .unwrap();
+    let prior = prior.unwrap();
+    assert_eq!(
+        (spent, calls, prior.id.as_str(), prior.held),
+        (1, 1, "accepted-receipt", 7)
+    );
+    assert!(prior.content.unwrap().contains("fictional"));
+    // No duplicate reservation on replay of a completed window.
+    assert!(
+        ledger::inspect(&pool, false, &p, Some("must-not-charge"), true)
+            .await
+            .unwrap()
+            .2
+            .is_some()
+    );
+    let mut f = fixture();
+    f.local_context_sha = "c".repeat(64);
+    let changed = f.build().unwrap();
+    assert!(ledger::inspect(&pool, false, &changed, None, false)
+        .await
+        .unwrap()
+        .2
+        .is_none());
+    let mut f = fixture();
+    f.scope.model = "different-deployment".into();
+    f.confirmed_scope_sha = f.scope.compute_scope_sha().unwrap();
+    assert_ne!(
+        checkpoint::key(&p).unwrap(),
+        checkpoint::key(&f.build().unwrap()).unwrap()
+    );
+    // No silent retry of an ambiguous interruption; explicitly approved retries still share cap/max calls.
+    ledger::inspect(&pool, false, &changed, Some("cancelled-receipt"), false)
+        .await
+        .unwrap();
+    checkpoint::finish(
+        &pool,
+        "cancelled-receipt",
+        None,
+        "cancelled_unknown",
+        None,
+        None,
+        None,
+        80,
+    )
+    .await
+    .unwrap();
+    assert!(
+        ledger::inspect(&pool, false, &changed, Some("unapproved"), false)
+            .await
+            .is_err()
+    );
+    assert!(
+        ledger::inspect(&pool, false, &changed, Some("above-project-cap"), true)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE projects SET archived_at='frozen'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(ledger::inspect(&pool, false, &p, None, false)
+        .await
+        .is_err());
+    pool.close().await;
+    std::fs::remove_file(dir).unwrap();
+}
+
+#[test]
+fn reviewer_cannot_send_unselected_units_or_invent_quotes_or_retarget_rows() {
+    let mut f = fixture();
+    f.review_units = vec![review::Unit {
+        id: "p0001_u001".into(),
+        page: 1,
+        narration: "这是一段虚构草稿".into(),
+    }];
+    assert!(f.clone().build().is_err());
+    f.scope.task = format!("course_review:{}", digest(&f.review_units).unwrap());
+    f.confirmed_scope_sha = f.scope.compute_scope_sha().unwrap();
+    let p = f.clone().build().unwrap();
+    assert!(p.body.to_string().contains("这是一段虚构草稿"));
+    assert_eq!(p.version(), "studio.critic.v1");
+    f.review_units[0].narration += "被替换";
+    assert!(f.build().is_err());
+    let row = json!({"page":1,"unit_key":"p0001_u001","source_id":"p1_notes","quote":"切勿急冷","issue":"缺少限制","suggestion":"请勿急冷。"});
+    assert!(review::verify(&p.input, &json!({"issues":[row]}).to_string()).is_ok());
+    for (key, value) in [
+        ("unit_key", json!("another")),
+        ("page", json!(2)),
+        ("source_id", json!("p1_title")),
+        ("quote", json!("可以急冷")),
+        ("approved", json!(true)),
+    ] {
+        let mut bad = row.clone();
+        bad[key] = value;
+        assert!(review::verify(&p.input, &json!({"issues":[bad]}).to_string()).is_err());
+    }
 }

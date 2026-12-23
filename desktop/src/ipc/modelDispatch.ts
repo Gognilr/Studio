@@ -7,9 +7,11 @@ export interface Rates {
   max_context:number; input_cents_per_million:number; output_cents_per_million:number;
   effective_date:string; image_cents_each:number|null;
 }
-export interface Quote { ticket:string; worst_cents:number; already_cents:number; calls_used:number; valid_seconds:number }
+export interface Quote { ticket:string; worst_cents:number; already_cents:number; calls_used:number; valid_seconds:number;cached?:Answer|null;prior_status?:string|null }
 export interface Suggestion {page:number;source:'title'|'body'|'notes'|'image'; quote:string; outline:string; narration:string; visual_note:string}
-export interface Answer {pages:Suggestion[];actual_cents:number|null;held_cents:number;request_id:string}
+export interface ReviewUnit{id:string;page:number;narration:string}
+export interface ReviewIssue{page:number;unit_key:string;source_id:string;quote:string;issue:string;suggestion:string}
+export interface Answer {review?:ReviewIssue[]|null;pages:Suggestion[];actual_cents:number|null;held_cents:number;request_id:string}
 export async function local<T>(name:'model_saved_key'|'model_receipts'|'model_prepare_send'|'model_drop_ticket'|'model_dispatch',body:unknown):Promise<T>{
   if (!isTauriRuntime()) throw new Error('请使用本机桌面端，网页演示不会发送。');
   let response:IpcResponse<T>;
@@ -18,12 +20,13 @@ export async function local<T>(name:'model_saved_key'|'model_receipts'|'model_pr
   if (!response.ok) throw new Error(response.error.message);
   return response.data;
 }
-export async function prepare(draft:ScopeDraft,lock:{project:string;revision:number;seq:number},price:Rates,current:()=>boolean){
+export async function prepare(draft:ScopeDraft,lock:{project:string;revision:number;seq:number},price:Rates,current:()=>boolean,local_context_sha:string,task='course_draft',review_units:ReviewUnit[]=[]){
+  if(task==='course_review'){const sha=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(review_units)));task+=':'+Array.from(new Uint8Array(sha),b=>b.toString(16).padStart(2,'0')).join('');}
   if(draft.demo) throw new Error('演示课件不允许发送。');
-  const scope=await buildScope(draft,current);
+  const scope=await buildScope(draft,current,task);
   const confirmed_scope_sha=await scopeSha(scope);
   if(!current()) throw new Error('内容已变化，请重新预览。');
-  return local<Quote>('model_prepare_send',{...lock,scope,confirmed_scope_sha,price,
+  return local<Quote>('model_prepare_send',{...lock,scope,confirmed_scope_sha,price,local_context_sha,review_units,
     context:[draft.audience,draft.teachingStyle,draft.requirements,draft.glossary],
     selected:draft.pages.filter(p=>p.text!==null||p.image!==null)});
 }

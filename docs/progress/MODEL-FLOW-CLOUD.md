@@ -11,7 +11,7 @@
 
 ## 实现与边界
 
-`crates/models/src/dispatch/` 负责单次请求、HTTPS 传输、预算预留、输出模式及逐字引用；`os_key.rs` 管 Windows 凭据；`desktop/src-tauri/src/model_flow.rs` 绑定真实项目及版本；`ModelAssistant.vue`、`modelDispatch.ts` 和讲稿编辑器负责范围、差异、采纳来源。三种选择通过 OpenAI 兼容的非流式接口工作：DeepSeek、通义千问及手动配置的兼容服务。图片模型不保证每个服务商/模型可用。拒绝重定向，失败不自动再次调用。费用单位为人民币分；真实价格、上下文和账单由使用者向服务商确认。
+`crates/models/src/dispatch/` 负责单次请求、HTTPS 传输、预算预留、输出模式及逐字引用；`os_key.rs` 管 Windows 凭据；`desktop/src-tauri/src/model_flow.rs` 绑定真实项目及版本；`ModelAssistant.vue`、`modelDispatch.ts` 和讲稿编辑器负责范围、差异、采纳来源。三种选择通过 OpenAI 兼容的非流式接口工作：DeepSeek、通义千问及手动配置的兼容服务。图片模型不保证每个服务商/模型可用。拒绝重定向，失败不自动再次调用。费用单位为美元的美分；真实价格、上下文和账单由使用者向服务商确认。
 
 ## 本次云端验证
 

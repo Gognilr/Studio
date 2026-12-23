@@ -1,19 +1,36 @@
 //! The only paid dispatch IPC. SQLite commits a worst-case hold BEFORE any HTTP bytes.
 use super::{AppState, Arc, Mutex, State};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use studio_jobs::{IpcRequest, IpcResponse, IPC_PROTOCOL_VERSION};
 use studio_models::{
-    dispatch::{http, ledger::budget, Prepare, Prepared, Suggestion},
+    dispatch::{checkpoint, http, ledger::inspect, review, Prepare, Prepared, Suggestion},
     os_key,
 };
+use tokio::sync::oneshot;
 type Api<T> = Result<IpcResponse<T>, String>;
 fn no<T>(s: &str) -> Api<T> {
     Ok(IpcResponse::failure("MODEL_NOT_COMPLETED", s, false, None))
 }
 #[derive(Default)]
 pub struct Runtime {
-    pending: Mutex<Option<(String, Instant, Prepared)>>,
+    entries: Mutex<Entries>,
+}
+#[derive(Default)]
+struct Entries {
+    pending: HashMap<String, (Instant, Prepared)>,
+    running: HashMap<String, (String, oneshot::Sender<()>)>,
+}
+struct Guard<'a>(&'a Runtime, String);
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut e) = self.0.entries.lock() {
+            e.running.remove(&self.1);
+        }
+    }
 }
 #[derive(Serialize)]
 pub struct Quote {
@@ -22,10 +39,13 @@ pub struct Quote {
     already_cents: u64,
     calls_used: u32,
     valid_seconds: u32,
+    cached: Option<Answer>,
+    prior_status: Option<String>,
 }
 #[derive(Serialize)]
 pub struct Answer {
     pub pages: Vec<Suggestion>,
+    pub review: Option<Vec<review::Issue>>,
     pub actual_cents: Option<u64>,
     pub held_cents: u64,
     pub request_id: String,
@@ -34,6 +54,8 @@ pub struct Answer {
 #[serde(deny_unknown_fields)]
 pub struct Token {
     ticket: String,
+    #[serde(default)]
+    retry_unknown: bool,
 }
 
 #[tauri::command]
@@ -49,11 +71,42 @@ pub async fn model_prepare_send(
         Ok(p) => p,
         Err(e) => return no(e),
     };
-    let (spent, calls) =
-        match budget(state.store.pool(), state.store.is_read_only(), &p, None).await {
-            Ok(x) => x,
-            Err(e) => return no(e),
-        };
+    let (spent, calls, prior) = match inspect(
+        state.store.pool(),
+        state.store.is_read_only(),
+        &p,
+        None,
+        false,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(e) => return no(e),
+    };
+    if let Some(r) = prior.as_ref() {
+        if let Some(content) = r.content.as_ref() {
+            let a = match validated(&p, content, r.actual, r.held as u64, r.id.clone()) {
+                Ok(a) => a,
+                Err(_) => return no("缓存数据已损坏，本次未发送。"),
+            };
+            return Ok(IpcResponse::success(
+                Quote {
+                    ticket: String::new(),
+                    worst_cents: 0,
+                    already_cents: spent,
+                    calls_used: calls,
+                    valid_seconds: 0,
+                    cached: Some(a),
+                    prior_status: None,
+                },
+                None,
+                None,
+            ));
+        }
+        if r.attempts > i64::from(p.input.scope.max_retries) {
+            return no("该页窗已到重试上限，不会重复收费。");
+        }
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let q = Quote {
         ticket: id.clone(),
@@ -61,12 +114,38 @@ pub async fn model_prepare_send(
         already_cents: spent,
         calls_used: calls,
         valid_seconds: 300,
+        cached: None,
+        prior_status: prior.map(|r| r.state),
     };
-    let mut lock = runtime
-        .pending
+    let mut entries = runtime
+        .entries
         .lock()
         .map_err(|_| "无法准备请求。".to_string())?;
-    *lock = Some((id, Instant::now(), p));
+    entries
+        .pending
+        .retain(|_, (t, _)| t.elapsed() < Duration::from_secs(300));
+    let bytes = entries
+        .pending
+        .values()
+        .map(|(_, v)| {
+            v.input
+                .selected
+                .iter()
+                .filter_map(|pg| pg.image.as_ref())
+                .map(String::len)
+                .sum::<usize>()
+        })
+        .sum::<usize>()
+        + p.input
+            .selected
+            .iter()
+            .filter_map(|pg| pg.image.as_ref())
+            .map(String::len)
+            .sum::<usize>();
+    if entries.pending.len() >= 128 || bytes > 20_000_000 {
+        return no("本次页窗或图片过多，请分批预览。");
+    }
+    entries.pending.insert(id, (Instant::now(), p));
     Ok(IpcResponse::success(q, None, None))
 }
 #[tauri::command]
@@ -74,15 +153,13 @@ pub fn model_drop_ticket(runtime: State<'_, Runtime>, req: IpcRequest<Token>) ->
     if req.v != IPC_PROTOCOL_VERSION {
         return no("请求版本不匹配。");
     }
-    let mut lock = runtime
-        .pending
+    let mut entries = runtime
+        .entries
         .lock()
         .map_err(|_| "无法撤回请求。".to_string())?;
-    if lock
-        .as_ref()
-        .is_some_and(|(id, _, _)| id == &req.body.ticket)
-    {
-        lock.take();
+    entries.pending.remove(&req.body.ticket);
+    if let Some((_, cancel)) = entries.running.remove(&req.body.ticket) {
+        let _ = cancel.send(());
     }
     Ok(IpcResponse::success(true, None, None))
 }
@@ -96,20 +173,26 @@ pub async fn model_dispatch(
         return no("请求版本不匹配。");
     }
     let id = req.body.ticket;
-    let p = {
-        let mut lock = runtime
-            .pending
+    let (p, mut cancelled) = {
+        let mut entries = runtime
+            .entries
             .lock()
             .map_err(|_| "无法读取授权。".to_string())?;
-        if lock.as_ref().is_none_or(|(key, _, _)| key != &id) {
+        let Some((when, p)) = entries.pending.remove(&id) else {
             return no("授权已用或已撤回。");
-        }
-        let (_, when, p) = lock.take().unwrap();
+        };
         if when.elapsed() > Duration::from_secs(300) {
             return no("授权已过期，请重新预览。");
         }
-        p
+        let key = checkpoint::key(&p).map_err(String::from)?;
+        if entries.running.values().any(|(k, _)| *k == key) {
+            return no("同一页窗仍在运行，不会重复发送。");
+        }
+        let (tx, rx) = oneshot::channel();
+        entries.running.insert(id.clone(), (key, tx));
+        (p, rx)
     };
+    let _guard = Guard(&runtime, id.clone());
     let target = match os_key::target(&p.input.scope.provider, &p.input.scope.base_url) {
         Ok(t) => t,
         Err(e) => return no(e),
@@ -118,19 +201,22 @@ pub async fn model_dispatch(
         Ok(k) => k,
         Err(e) => return no(e),
     };
-    if let Err(e) = budget(
+    match inspect(
         state.store.pool(),
         state.store.is_read_only(),
         &p,
         Some(&id),
+        req.body.retry_unknown,
     )
     .await
     {
-        return no(e);
+        Ok((_, _, Some(_))) => return no("当前页窗已完成，请重新预览并读取本地结果。"),
+        Err(e) => return no(e),
+        _ => {}
     }
-    // No automatic retries, no fallback to a different origin. Unknown usage retains its hold.
     let started = Instant::now();
-    let reply = http::send(&p, &secret).await;
+    // Dropping the send future stops uploading/reading. Bytes already sent and vendor billing cannot be undone.
+    let reply = http::until_cancel(&mut cancelled, http::send(&p, &secret)).await;
     let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     let reported = reply.as_ref().ok().and_then(|r| r.usage.as_ref());
     let prompt_tokens = reported.and_then(|u| i64::try_from(u.prompt_tokens).ok());
@@ -145,39 +231,54 @@ pub async fn model_dispatch(
                 .cost(u.prompt_tokens, u.completion_tokens, p.images)
         })
         .and_then(|v| i64::try_from(v).ok());
-    let pages = reply
-        .and_then(|r| r.content)
-        .and_then(|s| p.suggestions(&s));
-    let status = if pages.is_err() {
-        "error"
-    } else if actual.is_none() {
-        "usage_unknown"
-    } else {
-        "completed"
+    let result = reply.and_then(|r| r.content).and_then(|content| {
+        let answer = validated(&p, &content, actual, p.worst, id.clone())?;
+        Ok((answer, content))
+    });
+    let status = match &result {
+        Ok(_) if actual.is_none() => "usage_unknown",
+        Ok(_) => "completed",
+        Err(e) if e.contains("中止") => "cancelled_unknown",
+        Err(_) => "error",
     };
-    if sqlx::query("UPDATE model_call_receipts_v1 SET actual=?,state=?,prompt_tokens=?,completion_tokens=?,elapsed_ms=? WHERE request_id=?")
-        .bind(actual)
-        .bind(status).bind(prompt_tokens).bind(completion_tokens).bind(elapsed_ms)
-        .bind(&id)
-        .execute(state.store.pool())
-        .await
-        .is_err()
+    if let Err(e) = checkpoint::finish(
+        state.store.pool(),
+        &id,
+        result.as_ref().ok().map(|(_, s)| s.as_str()),
+        status,
+        actual,
+        prompt_tokens,
+        completion_tokens,
+        elapsed_ms,
+    )
+    .await
     {
-        return no("费用回执写入失败，已保留预留金额，不会重发。");
+        return no(e);
     }
-    match pages {
-        Ok(pages) => Ok(IpcResponse::success(
-            Answer {
-                pages,
-                actual_cents: actual.map(|n| n as u64),
-                held_cents: p.worst,
-                request_id: id,
-            },
-            None,
-            None,
-        )),
+    match result {
+        Ok((a, _)) => Ok(IpcResponse::success(a, None, None)),
         Err(e) => no(e),
     }
+}
+fn validated(
+    p: &Prepared,
+    content: &str,
+    actual: Option<i64>,
+    held: u64,
+    id: String,
+) -> Result<Answer, &'static str> {
+    let (pages, review) = if p.input.scope.task.starts_with("course_review:") {
+        (vec![], Some(review::verify(&p.input, content)?))
+    } else {
+        (p.suggestions(content)?, None)
+    };
+    Ok(Answer {
+        pages,
+        review,
+        actual_cents: actual.map(|c| c as u64),
+        held_cents: held,
+        request_id: id,
+    })
 }
 
 #[derive(Deserialize)]
