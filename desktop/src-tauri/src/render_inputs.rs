@@ -176,7 +176,12 @@ fn chosen_units(
         if ids.is_empty() || ids.iter().any(|id| id.trim().is_empty()) {
             return Err("代表片语段不能为空".into());
         }
-        let result: Vec<_> = draft.units.iter().filter(|u| ids.contains(&u.id)).collect();
+        let result: Vec<_> = draft
+            .units
+            .iter()
+            .filter(|u| ids.contains(&u.id))
+            .cloned()
+            .collect();
         if result.len() != ids.len() {
             return Err("代表片包含当前已保存讲稿不存在的语段".into());
         }
