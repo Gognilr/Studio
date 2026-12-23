@@ -518,7 +518,6 @@ pub fn scan_legacy_project(dir: &Path) -> Result<LegacySnapshot, String> {
         "inventory.json",
         "director.json",
         "report/content_review.json",
-        "report/voice_review.json",
         "report/media_qc.json",
         "report/primary_review.json",
     ] {
@@ -546,6 +545,12 @@ pub fn scan_legacy_project(dir: &Path) -> Result<LegacySnapshot, String> {
         ));
     };
     let both = values.contains_key("v3_course_plan.json") && values.contains_key("course.json");
+    // Voice review body may contain private reviewer notes. It influences
+    // the scan fingerprint only; never parse/display these notes.
+    hashes.insert(
+        "report/voice_review.json",
+        stream_hash(&root, "report/voice_review.json", JSON_MAX)?,
+    );
     let original = stream_hash(&root, "source/training.pptx", SOURCE_MAX)?;
     hashes.insert("source/training.pptx", original.clone());
     let index = stream_hash(&root, "output/交付索引.md", JSON_MAX)?;
@@ -587,11 +592,18 @@ pub fn scan_legacy_project(dir: &Path) -> Result<LegacySnapshot, String> {
         || mp.is_some() && ip.is_some() && mp != ip
     {
         reason = Some("旧课原件指纹或页数声明不一致/缺失，需先核对原件".into());
+    } else if mp.is_none() && ip.is_none() {
+        reason = Some("旧课无独立总页数声明，仅展示语段页序；无法证明原课件页覆盖完整".into());
     } else if warnings.iter().any(|w| w.contains("inventory.json")) {
         reason = Some("旧库存清单损坏，不能无损转换".into());
     }
     if original.is_none() {
         warnings.push("原始PPT未实物核验；未来制作必须重选原件并核对所声明的 SHA-256".into());
+    } else {
+        warnings.push(
+            "旧PPT仅流式核对文件 SHA-256，未解析内容或宏；重选原件时须通过当前安全导入检查。"
+                .into(),
+        );
     }
     warnings.push("旧版 profile、旧程序、声音授权及媒体/人工签收未继承；所有历史状态仅为声明，不授予当前交付资格".into());
     let mut draft = None;
