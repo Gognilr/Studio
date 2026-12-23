@@ -106,8 +106,13 @@ pub(crate) fn child(parent: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 impl WorkerState {
-    pub(crate) fn current_job(&self,id:&str,r:u32,s:u32)->Option<String>{
-        self.workers.lock().ok()?.iter().find(|(_,g)|g.project_id==id&&g.revision==r&&g.draft_seq==s).map(|(j,_)|j.clone())
+    pub(crate) fn current_job(&self, id: &str, r: u32, s: u32) -> Option<String> {
+        self.workers
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(_, g)| g.project_id == id && g.revision == r && g.draft_seq == s)
+            .map(|(j, _)| j.clone())
     }
     pub(crate) fn initialize(root: &Path, jobs: &JobManager, readonly: bool) -> Self {
         // Never recover or relaunch someone else's worker, including a second Studio process.
@@ -337,6 +342,11 @@ pub(crate) async fn start(
             let (end, detail) = match result {
                 Ok(render) => {
                     if let Ok(mut guard) = app.state::<delivery::NativeReceipts>().0.lock() {
+                        guard.retain(|_, older| {
+                            older.plan.project_id != id
+                                || older.plan.revision != rev
+                                || older.plan.draft_seq != seq
+                        });
                         guard.insert(job.clone(), render);
                         ("succeeded", "ready_for_primary_review".to_string())
                     } else {
@@ -362,9 +372,13 @@ pub(crate) async fn start(
                 .record_event(&job, "completion", end, None, done, Some(total), &detail)
                 .await
             {
-                if end=="succeeded"{
-                    let receipts=app.state::<delivery::NativeReceipts>();
-                    if let Ok(map)=receipts.0.lock(){ if let Some(r)=map.get(&job){crate::native_checkpoint::persist_render(&state.data_dir,r);} };
+                if end == "succeeded" {
+                    let receipts = app.state::<delivery::NativeReceipts>();
+                    if let Ok(map) = receipts.0.lock() {
+                        if let Some(r) = map.get(&job) {
+                            crate::native_checkpoint::persist_render(&state.data_dir, r);
+                        }
+                    };
                 }
                 let _ = app.emit("studio://job", &e);
             }

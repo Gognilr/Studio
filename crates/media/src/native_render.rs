@@ -45,7 +45,7 @@ pub struct RenderedCourse {
     pub srt_content: String,
     pub duration_ms: u64,
 }
-#[derive(Clone, Debug,serde::Serialize,serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ReviewPoint {
     pub label: String,
     pub time_ms: u64,

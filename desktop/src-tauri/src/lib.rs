@@ -2,12 +2,12 @@
 //! all 8 core Studio crates (domain, store, jobs, engine, models, director, media, export).
 
 mod delivery;
+mod native_checkpoint;
+mod project;
 mod render_inputs;
 mod render_worker;
-mod sample_preview;
-mod native_checkpoint;
 mod review_delivery;
-mod project;
+mod sample_preview;
 mod voice_draft;
 
 use serde::{Deserialize, Serialize};
@@ -800,12 +800,22 @@ async fn speaker_import(
         Ok(profile) => {
             // A prior read-only grant must not survive a replacement import. No
             // recording, transcript or authority to synthesize is persisted.
-            if let Err(err)=native_checkpoint::clear(&state.data_dir,native_checkpoint::Kind::PlaybackGrant,&profile.id) {
-                let _=reg.revoke(&profile.id);return Ok(IpcResponse::failure("PLAYBACK_GRANT_FAILED",err,true,None));
+            if let Err(err) = native_checkpoint::clear(
+                &state.data_dir,
+                native_checkpoint::Kind::PlaybackGrant,
+                &profile.id,
+            ) {
+                let _ = reg.revoke(&profile.id);
+                return Ok(IpcResponse::failure(
+                    "PLAYBACK_GRANT_FAILED",
+                    err,
+                    true,
+                    None,
+                ));
             }
-            native_checkpoint::remember_speaker(&state,&profile);
+            native_checkpoint::remember_speaker(&state, &profile);
             Ok(IpcResponse::success(profile, None, None))
-        },
+        }
         Err(e) => Ok(IpcResponse::failure(
             "SPEAKER_AUTH_FAILED",
             e.to_string(),
@@ -832,12 +842,26 @@ async fn speaker_revoke(
         .speakers
         .lock()
         .map_err(|_| "speaker registry lock poisoned".to_string())?;
-    let old=native_checkpoint::read::<native_checkpoint::PlaybackGrant>(&state.data_dir,native_checkpoint::Kind::PlaybackGrant,&req.body.speaker_id);
+    let old = native_checkpoint::read::<native_checkpoint::PlaybackGrant>(
+        &state.data_dir,
+        native_checkpoint::Kind::PlaybackGrant,
+        &req.body.speaker_id,
+    );
     // Delete the protected playback-only record before acknowledging revoke,
     // including after a process restart when no live TTS grant exists.
-    native_checkpoint::clear(&state.data_dir,native_checkpoint::Kind::PlaybackGrant,&req.body.speaker_id)?;
-    if let (Err(studio_engine::SpeakerAuthorizationError::NotFound(_)),Some(old))=(reg.verify_active_for_job(&req.body.speaker_id,1),old) {
-        return Ok(IpcResponse::success(old.revision.saturating_add(1),None,None));
+    native_checkpoint::clear(
+        &state.data_dir,
+        native_checkpoint::Kind::PlaybackGrant,
+        &req.body.speaker_id,
+    )?;
+    if let (Err(studio_engine::SpeakerAuthorizationError::NotFound(_)), Some(old)) =
+        (reg.verify_active_for_job(&req.body.speaker_id, 1), old)
+    {
+        return Ok(IpcResponse::success(
+            old.revision.saturating_add(1),
+            None,
+            None,
+        ));
     }
     match reg.revoke(&req.body.speaker_id) {
         Ok(new_rev) => Ok(IpcResponse::success(new_rev, None, None)),
@@ -1129,7 +1153,11 @@ pub fn run() {
                 .expect("failed to open studio local SQLite store");
             let store = opened.store;
             let jobs = JobManager::new(store.clone());
-            app.manage(render_worker::WorkerState::initialize(&data_dir, &jobs, store.is_read_only()));
+            app.manage(render_worker::WorkerState::initialize(
+                &data_dir,
+                &jobs,
+                store.is_read_only(),
+            ));
             app.manage(sample_preview::Samples::default());
             app.manage(delivery::NativeReceipts::default());
             app.manage(Arc::new(AppState {

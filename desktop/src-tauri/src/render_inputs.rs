@@ -222,18 +222,30 @@ fn motion_spec(
     Ok(MotionSpec { marks, board })
 }
 
-fn voice_hash(state: &AppState, id: &str, rev: u32,playback_only:bool) -> Result<String, String> {
+fn voice_hash(state: &AppState, id: &str, rev: u32, playback_only: bool) -> Result<String, String> {
     let reg = state.speakers.lock().map_err(|_| "讲师授权不可用")?;
-    let active=reg.verify_active_for_job(id,rev);
-    if playback_only && matches!(active,Err(studio_engine::SpeakerAuthorizationError::NotFound(_))) {
-        return super::native_checkpoint::remembered_voice(state,id,rev).ok_or("当前用户没有此版本成片的回放许可；请重新授权或重新制作".into());
+    let active = reg.verify_active_for_job(id, rev);
+    if playback_only
+        && matches!(
+            active,
+            Err(studio_engine::SpeakerAuthorizationError::NotFound(_))
+        )
+    {
+        return super::native_checkpoint::remembered_voice(state, id, rev)
+            .ok_or("当前用户没有此版本成片的回放许可；请重新授权或重新制作".into());
     }
-    let profile = active
-        .map_err(|_| "当前版本的讲师已撤销或没有授权，请重新导入并选择已授权的讲师")?;
+    let profile =
+        active.map_err(|_| "当前版本的讲师已撤销或没有授权，请重新导入并选择已授权的讲师")?;
     Ok(profile.reference_audio_sha256.clone())
 }
 
-async fn inputs(state: &AppState, id: &str, rev: u32, seq: u32, playback_only:bool) -> Result<Inputs, String> {
+async fn inputs(
+    state: &AppState,
+    id: &str,
+    rev: u32,
+    seq: u32,
+    playback_only: bool,
+) -> Result<Inputs, String> {
     let (draft, workspace, snapshot_sha) =
         project::render_snapshot(&state.store, id, rev, seq).await?;
     support(&draft)?;
@@ -253,7 +265,7 @@ async fn inputs(state: &AppState, id: &str, rev: u32, seq: u32, playback_only:bo
     let speaker_rev = workspace
         .speaker_rev
         .ok_or("讲师授权版本缺失，请重新选择并保存")?;
-    let voice = voice_hash(state, &speaker_id, speaker_rev,playback_only)?;
+    let voice = voice_hash(state, &speaker_id, speaker_rev, playback_only)?;
     let images = project::render_images(&state.data_dir, &workspace, &draft)?;
     let hashes: BTreeMap<_, _> = images.iter().map(|(&p, b)| (p, sha256_hex(b))).collect();
     let plan_sha = sha256_hex(
@@ -290,21 +302,39 @@ pub(crate) async fn validate_source(
     seq: u32,
     plan_sha: &str,
 ) -> Result<(), String> {
-    if inputs(state, id, rev, seq,false).await?.plan_sha != plan_sha {
+    if inputs(state, id, rev, seq, false).await?.plan_sha != plan_sha {
         return Err("当前课程、页图、审稿或讲师绑定已变化，请重新制作".into());
     }
     Ok(())
 }
 
-pub(crate) async fn validate_playback_source(state:&AppState,id:&str,rev:u32,seq:u32,plan_sha:&str)->Result<(),String>{
-    if inputs(state,id,rev,seq,true).await?.plan_sha!=plan_sha{return Err("原片来源或回放许可已失效".into())}Ok(())
+pub(crate) async fn validate_playback_source(
+    state: &AppState,
+    id: &str,
+    rev: u32,
+    seq: u32,
+    plan_sha: &str,
+) -> Result<(), String> {
+    if inputs(state, id, rev, seq, true).await?.plan_sha != plan_sha {
+        return Err("原片来源或回放许可已失效".into());
+    }
+    Ok(())
 }
 /// Cheap check during a single short in-memory streaming lease. The first and
 /// final calls also hash every source page and exact clean course revision.
-pub(crate) async fn playback_stamp(state:&AppState,id:&str,rev:u32,seq:u32)->Result<String,String>{
-    let (_,w,sha)=project::render_snapshot(&state.store,id,rev,seq).await?;let i=w.speaker_id.ok_or("缺少音色绑定")?;
-    let r=w.speaker_rev.ok_or("缺少音色版本")?;let h=voice_hash(state,&i,r,true)?;
-    Ok(sha256_hex(&serde_json::to_vec(&(id,rev,seq,sha,i,r,h)).map_err(|_|"回放版本无效")?))
+pub(crate) async fn playback_stamp(
+    state: &AppState,
+    id: &str,
+    rev: u32,
+    seq: u32,
+) -> Result<String, String> {
+    let (_, w, sha) = project::render_snapshot(&state.store, id, rev, seq).await?;
+    let i = w.speaker_id.ok_or("缺少音色绑定")?;
+    let r = w.speaker_rev.ok_or("缺少音色版本")?;
+    let h = voice_hash(state, &i, r, true)?;
+    Ok(sha256_hex(
+        &serde_json::to_vec(&(id, rev, seq, sha, i, r, h)).map_err(|_| "回放版本无效")?,
+    ))
 }
 pub(crate) async fn prepare(
     state: &AppState,
@@ -369,7 +399,7 @@ pub(crate) async fn prepare_selected(
     selected: Option<&BTreeSet<String>>,
     mut on_boundary: impl FnMut(usize) -> Result<(), String>,
 ) -> Result<PreparedCourse, String> {
-    let input = inputs(state, id, rev, seq,false).await?;
+    let input = inputs(state, id, rev, seq, false).await?;
     let Inputs {
         draft,
         images,
@@ -418,7 +448,7 @@ pub(crate) async fn prepare_selected(
             if current_sha != snapshot_sha {
                 return Err("制作中的项目编排或审稿已变化".into());
             }
-            voice_hash(state, &speaker_id, speaker_rev,false)?;
+            voice_hash(state, &speaker_id, speaker_rev, false)?;
             let image = if let Some(card) = u.card.as_ref() {
                 let (python, font, bold) = quiz_tools.as_ref().ok_or("问答卡组件不可用")?.clone();
                 let input = QuizCard {

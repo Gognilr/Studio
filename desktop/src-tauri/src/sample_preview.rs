@@ -1,13 +1,13 @@
 //! A representative MP4 is a separate, non-deliverable artifact. Its native
 //! manifest locks a subset of *the same* saved course, inputs and authorized voice.
+use crate::native_checkpoint::{self, Kind};
 use crate::{delivery, render_inputs, render_worker, review_delivery, *};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use studio_export::{media_bundle_sha256, MediaPlan};
-use studio_media::sample_stream::{Cue, MAX_INLINE, CHUNK};
-use crate::native_checkpoint::{self,Kind};
 use std::time::Instant;
+use studio_export::{media_bundle_sha256, MediaPlan};
+use studio_media::sample_stream::{Cue, CHUNK, MAX_INLINE};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 #[derive(Deserialize)]
@@ -16,7 +16,7 @@ pub struct SampleBody {
     #[serde(default)]
     extra_ids: Vec<String>,
 }
-#[derive(Clone, Serialize,Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SampleResult {
     job_id: String,
     scene_ids: Vec<String>,
@@ -24,7 +24,7 @@ pub struct SampleResult {
 }
 #[derive(Clone)]
 struct Entry {
-    cues:Vec<Cue>,
+    cues: Vec<Cue>,
     plan: MediaPlan,
     files: Vec<(String, PathBuf)>,
     sha: String,
@@ -34,7 +34,7 @@ struct Entry {
 pub(crate) struct Samples {
     entries: Mutex<HashMap<String, Entry>>,
     busy: Mutex<BTreeSet<String>>,
-    stream:Mutex<Option<ReadLease>>,
+    stream: Mutex<Option<ReadLease>>,
 }
 struct Busy<'a>(&'a Samples, String);
 impl Drop for Busy<'_> {
@@ -162,14 +162,16 @@ pub(crate) async fn media_make_sample(
             ))
         }
     };
-    entry.path(&id,rev,seq,&job)?;
+    entry.path(&id, rev, seq, &job)?;
     entry.checkpoint(&state.data_dir);
     let out = entry.result.clone();
     let mut m = samples.entries.lock().map_err(|_| "样片回执不可用")?;
     // An older sample must never supersede the new selection.
     m.retain(|_, e| e.plan.project_id != id);
     m.insert(job, entry);
-    if let Ok(mut l)=samples.stream.lock(){*l=None;}
+    if let Ok(mut l) = samples.stream.lock() {
+        *l = None;
+    }
     Ok(IpcResponse::success(out, Some(rev), Some(seq)))
 }
 #[tauri::command]
@@ -209,79 +211,284 @@ pub(crate) async fn media_open_sample(
     }
 }
 
-#[derive(Serialize,Deserialize)]
-struct Saved{plan:MediaPlan,dir:String,sha:String,result:SampleResult,cues:Vec<Cue>}
-impl Entry{
-    fn checkpoint(&self,root:&Path){
-        if let Some(dir)=native_checkpoint::relative_output(root,"samples",&self.plan,&self.files){
-            native_checkpoint::save(root,Kind::Sample,&self.plan.project_id,&Saved{plan:self.plan.clone(),dir,sha:self.sha.clone(),result:self.result.clone(),cues:self.cues.clone()});
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    plan: MediaPlan,
+    dir: String,
+    sha: String,
+    result: SampleResult,
+    cues: Vec<Cue>,
+}
+impl Entry {
+    fn checkpoint(&self, root: &Path) {
+        if let Some(dir) =
+            native_checkpoint::relative_output(root, "samples", &self.plan, &self.files)
+        {
+            native_checkpoint::save(
+                root,
+                Kind::Sample,
+                &self.plan.project_id,
+                &Saved {
+                    plan: self.plan.clone(),
+                    dir,
+                    sha: self.sha.clone(),
+                    result: self.result.clone(),
+                    cues: self.cues.clone(),
+                },
+            );
         }
     }
 }
-pub(crate) async fn resume(state:&AppState,samples:&Samples,id:&str,r:u32,s:u32)->Option<SampleResult>{
-    let existing=samples.entries.lock().ok()?.values().find(|e|e.plan.project_id==id && e.plan.revision==r && e.plan.draft_seq==s).cloned();
-    let entry=if let Some(e)=existing{e}else{
-        let v:Saved=native_checkpoint::read(&state.data_dir,Kind::Sample,id)?;
-        if v.plan.project_id!=id||v.plan.revision!=r||v.plan.draft_seq!=s||v.result.scene_ids!=v.plan.scene_ids||v.plan.job_id!=v.result.job_id{return None}
-        Entry{files:native_checkpoint::restored_outputs(&state.data_dir,"samples",&v.plan,&v.dir)?,plan:v.plan,sha:v.sha,result:v.result,cues:v.cues}
+pub(crate) async fn resume(
+    state: &AppState,
+    samples: &Samples,
+    id: &str,
+    r: u32,
+    s: u32,
+) -> Option<SampleResult> {
+    let existing = samples
+        .entries
+        .lock()
+        .ok()?
+        .values()
+        .find(|e| e.plan.project_id == id && e.plan.revision == r && e.plan.draft_seq == s)
+        .cloned();
+    let entry = if let Some(e) = existing {
+        e
+    } else {
+        let v: Saved = native_checkpoint::read(&state.data_dir, Kind::Sample, id)?;
+        if v.plan.project_id != id
+            || v.plan.revision != r
+            || v.plan.draft_seq != s
+            || v.result.scene_ids != v.plan.scene_ids
+            || v.plan.job_id != v.result.job_id
+        {
+            return None;
+        }
+        Entry {
+            files: native_checkpoint::restored_outputs(
+                &state.data_dir,
+                "samples",
+                &v.plan,
+                &v.dir,
+            )?,
+            plan: v.plan,
+            sha: v.sha,
+            result: v.result,
+            cues: v.cues,
+        }
     };
-    render_inputs::validate_playback_source(state,id,r,s,&entry.plan.course_plan_sha256).await.ok()?;
-    entry.path(id,r,s,&entry.plan.job_id).ok()?;
-    let result=entry.result.clone(); let mut m=samples.entries.lock().ok()?;m.retain(|_,v|v.plan.project_id!=id);m.insert(result.job_id.clone(),entry);Some(result)
+    render_inputs::validate_playback_source(state, id, r, s, &entry.plan.course_plan_sha256)
+        .await
+        .ok()?;
+    entry.path(id, r, s, &entry.plan.job_id).ok()?;
+    let result = entry.result.clone();
+    let mut m = samples.entries.lock().ok()?;
+    m.retain(|_, v| v.plan.project_id != id);
+    m.insert(result.job_id.clone(), entry);
+    Some(result)
 }
-struct ReadLease{
-    project:String,rev:u32,seq:u32,job:String,stamp:String,plan_sha:String,
-    data:Arc<Vec<u8>>,expires:Instant
+struct ReadLease {
+    project: String,
+    rev: u32,
+    seq: u32,
+    job: String,
+    stamp: String,
+    plan_sha: String,
+    data: Arc<Vec<u8>>,
+    expires: Instant,
 }
-#[derive(Deserialize)]#[serde(deny_unknown_fields)]
-pub(crate) struct ChunkRequest{job_id:String,offset:u64}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChunkRequest {
+    job_id: String,
+    offset: u64,
+}
 #[derive(Serialize)]
-pub(crate) struct StreamInfo{job_id:String,bytes:u64,sha256:String,duration_ms:u64,cues:Vec<Cue>,peaks:Vec<f32>}
+pub(crate) struct StreamInfo {
+    job_id: String,
+    bytes: u64,
+    sha256: String,
+    duration_ms: u64,
+    cues: Vec<Cue>,
+    peaks: Vec<f32>,
+}
 #[derive(Serialize)]
-pub(crate) struct StreamChunk{job_id:String,offset:u64,bytes_base64:String}
+pub(crate) struct StreamChunk {
+    job_id: String,
+    offset: u64,
+    bytes_base64: String,
+}
 #[tauri::command]
-pub(crate) async fn media_sample_stream_info(app:tauri::AppHandle,state:State<'_,Arc<AppState>>,samples:State<'_,Samples>,req:IpcRequest<MachineQcBody>)->Result<IpcResponse<StreamInfo>,String>{
-    let Some((id,r,s))=delivery::scope(&req)else{return Ok(delivery::stale())};let job=&req.body.job_id;
-    let Some(e)=samples.entries.lock().ok().and_then(|m|m.get(job).cloned()).filter(|e|e.plan.project_id==id&&e.plan.revision==r&&e.plan.draft_seq==s)else{return Ok(delivery::stale())};
-    if render_inputs::validate_playback_source(&state,id,r,s,&e.plan.course_plan_sha256).await.is_err(){return Ok(delivery::stale())}
-    let resources=app.path().resource_dir().map_err(|_|"引擎目录不可用")?;let own=id.to_owned();let j=job.clone();let plan=e.plan.course_plan_sha256.clone(); let duration=e.result.duration_ms;
-    let handle=tokio::task::spawn_blocking(move||->Result<Option<(Arc<Vec<u8>>,String,Vec<f32>,Vec<Cue>)>,String>{
-        let p=e.path(&own,r,s,&j)?;
-        let size=std::fs::metadata(p).map_err(|_|"样片不完整")?.len();
-        if size>MAX_INLINE || duration>14_400_000{return Ok(None)}
-        let mut rd=std::fs::File::open(p).map_err(|_|"样片不可读")?;
-        use std::io::Read;
-        let mut data=Vec::with_capacity(size as usize);std::io::Read::take(&mut rd,MAX_INLINE+1).read_to_end(&mut data).map_err(|_|"样片加载失败")?;
-        if data.len()as u64!=size||size==0{return Err("样片已变化".into())}
-        let (ffmpeg,_)=studio_engine::voice::production_media_tools(&resources)?;
-        let peaks=studio_media::sample_stream::peaks(&ffmpeg,p,duration)?;
-        e.path(&own,r,s,&j)?;
-        let sha=studio_domain::sha256_hex(&data);Ok(Some((Arc::new(data),sha,peaks,e.cues)))
-    }).await.map_err(|_|"样片读取已中断")?;
-    let (data,sha,peaks,cues)=match handle{
-        Ok(Some(v))=>v,Ok(None)=>return Ok(IpcResponse::failure("SAMPLE_EXTERNAL_ONLY","此样片较大，请使用系统播放器。",true,None)),
-        Err(_)=>return Ok(IpcResponse::failure("SAMPLE_UNAVAILABLE","无法验证或解码当前样片。",true,None))
+pub(crate) async fn media_sample_stream_info(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    samples: State<'_, Samples>,
+    req: IpcRequest<MachineQcBody>,
+) -> Result<IpcResponse<StreamInfo>, String> {
+    let Some((id, r, s)) = delivery::scope(&req) else {
+        return Ok(delivery::stale());
     };
-    if render_inputs::validate_playback_source(&state,id,r,s,&plan).await.is_err(){return Ok(delivery::stale())}
-    let stamp=render_inputs::playback_stamp(&state,id,r,s).await?;
-    let size=data.len()as u64;
-    let current=samples.entries.lock().ok().is_some_and(|m|m.contains_key(job));if !current{return Ok(delivery::stale())}
-    *samples.stream.lock().map_err(|_|"样片读取已中断")?=Some(ReadLease{project:id.into(),rev:r,seq:s,job:job.clone(),stamp,plan_sha:plan,data,expires:Instant::now()+std::time::Duration::from_secs(60)});
-    Ok(IpcResponse::success(StreamInfo{job_id:job.clone(),bytes:size,sha256:sha,duration_ms:duration,cues,peaks},Some(r),Some(s)))
-}
-#[tauri::command]
-pub(crate) async fn media_sample_read_chunk(state:State<'_,Arc<AppState>>,samples:State<'_,Samples>,req:IpcRequest<ChunkRequest>)->Result<IpcResponse<StreamChunk>,String>{
-    let Some((id,r,s))=delivery::scope(&req)else{return Ok(delivery::stale())};let job=&req.body.job_id;
-    let stamp=match render_inputs::playback_stamp(&state,id,r,s).await{Ok(v)=>v,Err(_)=>return Ok(delivery::stale())};
-    let (data,plan)={let mut v=samples.stream.lock().map_err(|_|"播放授权已失效")?;
-        if v.as_ref().is_some_and(|x|x.expires<=Instant::now()){v.take();}
-        let Some(l)=v.as_mut().filter(|l|l.project==id&&l.rev==r&&l.seq==s&&l.job==*job&&l.stamp==stamp)else{return Ok(delivery::stale())};
-        l.expires=Instant::now()+std::time::Duration::from_secs(60);(l.data.clone(),l.plan_sha.clone())};
-    let Ok(offset)=usize::try_from(req.body.offset)else{return Ok(delivery::stale())};
-    if offset>=data.len()||offset%CHUNK!=0{return Ok(delivery::stale())}let end=(offset+CHUNK).min(data.len());
-    if end==data.len(){
-        if render_inputs::validate_playback_source(&state,id,r,s,&plan).await.is_err(){return Ok(delivery::stale())}
-        if let Ok(mut l)=samples.stream.lock(){if l.as_ref().is_some_and(|v|v.job==*job && Arc::ptr_eq(&v.data,&data)){l.take();}}
+    let job = &req.body.job_id;
+    let Some(e) = samples
+        .entries
+        .lock()
+        .ok()
+        .and_then(|m| m.get(job).cloned())
+        .filter(|e| e.plan.project_id == id && e.plan.revision == r && e.plan.draft_seq == s)
+    else {
+        return Ok(delivery::stale());
+    };
+    if render_inputs::validate_playback_source(&state, id, r, s, &e.plan.course_plan_sha256)
+        .await
+        .is_err()
+    {
+        return Ok(delivery::stale());
     }
-    Ok(IpcResponse::success(StreamChunk{job_id:job.clone(),offset:req.body.offset,bytes_base64:encode_base64_std(&data[offset..end])},Some(r),Some(s)))
+    let resources = app.path().resource_dir().map_err(|_| "引擎目录不可用")?;
+    let own = id.to_owned();
+    let j = job.clone();
+    let plan = e.plan.course_plan_sha256.clone();
+    let duration = e.result.duration_ms;
+    let handle = tokio::task::spawn_blocking(
+        move || -> Result<Option<(Arc<Vec<u8>>, String, Vec<f32>, Vec<Cue>)>, String> {
+            let p = e.path(&own, r, s, &j)?;
+            let size = std::fs::metadata(p).map_err(|_| "样片不完整")?.len();
+            if size > MAX_INLINE || duration > 14_400_000 {
+                return Ok(None);
+            }
+            let mut rd = std::fs::File::open(p).map_err(|_| "样片不可读")?;
+            use std::io::Read;
+            let mut data = Vec::with_capacity(size as usize);
+            std::io::Read::take(&mut rd, MAX_INLINE + 1)
+                .read_to_end(&mut data)
+                .map_err(|_| "样片加载失败")?;
+            if data.len() as u64 != size || size == 0 {
+                return Err("样片已变化".into());
+            }
+            let (ffmpeg, _) = studio_engine::voice::production_media_tools(&resources)?;
+            let peaks = studio_media::sample_stream::peaks(&ffmpeg, p, duration)?;
+            e.path(&own, r, s, &j)?;
+            let sha = studio_domain::sha256_hex(&data);
+            Ok(Some((Arc::new(data), sha, peaks, e.cues)))
+        },
+    )
+    .await
+    .map_err(|_| "样片读取已中断")?;
+    let (data, sha, peaks, cues) = match handle {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return Ok(IpcResponse::failure(
+                "SAMPLE_EXTERNAL_ONLY",
+                "此样片较大，请使用系统播放器。",
+                true,
+                None,
+            ))
+        }
+        Err(_) => {
+            return Ok(IpcResponse::failure(
+                "SAMPLE_UNAVAILABLE",
+                "无法验证或解码当前样片。",
+                true,
+                None,
+            ))
+        }
+    };
+    if render_inputs::validate_playback_source(&state, id, r, s, &plan)
+        .await
+        .is_err()
+    {
+        return Ok(delivery::stale());
+    }
+    let stamp = render_inputs::playback_stamp(&state, id, r, s).await?;
+    let size = data.len() as u64;
+    let current = samples
+        .entries
+        .lock()
+        .ok()
+        .is_some_and(|m| m.contains_key(job));
+    if !current {
+        return Ok(delivery::stale());
+    }
+    *samples.stream.lock().map_err(|_| "样片读取已中断")? = Some(ReadLease {
+        project: id.into(),
+        rev: r,
+        seq: s,
+        job: job.clone(),
+        stamp,
+        plan_sha: plan,
+        data,
+        expires: Instant::now() + std::time::Duration::from_secs(60),
+    });
+    Ok(IpcResponse::success(
+        StreamInfo {
+            job_id: job.clone(),
+            bytes: size,
+            sha256: sha,
+            duration_ms: duration,
+            cues,
+            peaks,
+        },
+        Some(r),
+        Some(s),
+    ))
+}
+#[tauri::command]
+pub(crate) async fn media_sample_read_chunk(
+    state: State<'_, Arc<AppState>>,
+    samples: State<'_, Samples>,
+    req: IpcRequest<ChunkRequest>,
+) -> Result<IpcResponse<StreamChunk>, String> {
+    let Some((id, r, s)) = delivery::scope(&req) else {
+        return Ok(delivery::stale());
+    };
+    let job = &req.body.job_id;
+    let stamp = match render_inputs::playback_stamp(&state, id, r, s).await {
+        Ok(v) => v,
+        Err(_) => return Ok(delivery::stale()),
+    };
+    let (data, plan) = {
+        let mut v = samples.stream.lock().map_err(|_| "播放授权已失效")?;
+        if v.as_ref().is_some_and(|x| x.expires <= Instant::now()) {
+            v.take();
+        }
+        let Some(l) = v.as_mut().filter(|l| {
+            l.project == id && l.rev == r && l.seq == s && l.job == *job && l.stamp == stamp
+        }) else {
+            return Ok(delivery::stale());
+        };
+        l.expires = Instant::now() + std::time::Duration::from_secs(60);
+        (l.data.clone(), l.plan_sha.clone())
+    };
+    let Ok(offset) = usize::try_from(req.body.offset) else {
+        return Ok(delivery::stale());
+    };
+    if offset >= data.len() || offset % CHUNK != 0 {
+        return Ok(delivery::stale());
+    }
+    let end = (offset + CHUNK).min(data.len());
+    if end == data.len() {
+        if render_inputs::validate_playback_source(&state, id, r, s, &plan)
+            .await
+            .is_err()
+        {
+            return Ok(delivery::stale());
+        }
+        if let Ok(mut l) = samples.stream.lock() {
+            if l.as_ref()
+                .is_some_and(|v| v.job == *job && Arc::ptr_eq(&v.data, &data))
+            {
+                l.take();
+            }
+        }
+    }
+    Ok(IpcResponse::success(
+        StreamChunk {
+            job_id: job.clone(),
+            offset: req.body.offset,
+            bytes_base64: encode_base64_std(&data[offset..end]),
+        },
+        Some(r),
+        Some(s),
+    ))
 }
