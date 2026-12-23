@@ -116,6 +116,7 @@ pub(crate) struct Render {
     pub machine: MachineReview,
     pub primary: Option<PrimaryReviewAttestation>,
     pub opened: bool,
+    pub frames: std::collections::BTreeMap<String, Vec<studio_media::native_render::ReviewPoint>>,
 }
 impl Render {
     pub(crate) fn check(&self, id: &str, rev: u32, seq: u32, job: &str) -> Option<QcReport> {

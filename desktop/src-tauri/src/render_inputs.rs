@@ -476,6 +476,20 @@ pub(crate) async fn prepare_selected(
             let path = work.join(format!("unit-{i:04}.wav"));
             studio_store::atomic_write(&path, &wav).map_err(|e| e.to_string())?;
             let spec = motion.remove(&u.id).ok_or("动态编排绑定缺失")?;
+            let mut review_points = match u.kind {
+                UnitKind::Question | UnitKind::Answer => {
+                    vec![studio_media::native_render::ReviewPoint {
+                        label: if matches!(u.kind, UnitKind::Question) {
+                            "问题卡"
+                        } else {
+                            "讲评卡"
+                        }
+                        .into(),
+                        time_ms: duration_ms / 2,
+                    }]
+                }
+                _ => Vec::new(),
+            };
             let motion_video = if spec.has_motion() {
                 if char_times_ms.len() != u.narration.chars().count() + 1
                     || char_times_ms.last().is_none_or(|t| *t > duration_ms)
@@ -504,6 +518,7 @@ pub(crate) async fn prepare_selected(
                     marks: spec.marks,
                     board: spec.board,
                 };
+                review_points = studio_media::motion::review_points(&motion_scene)?;
                 tokio::task::spawn_blocking(move || {
                     render_motion(&python, &font, &bold, &ffmpeg, &source, &dst, &motion_scene)
                 })
@@ -519,6 +534,7 @@ pub(crate) async fn prepare_selected(
                 chapter: u.chapter,
                 image,
                 motion_video,
+                review_points,
                 wav: path,
                 narration: u.narration.clone(),
                 pause_ms: u.pause_after_ms,

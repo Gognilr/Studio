@@ -313,3 +313,94 @@ pub(crate) async fn export_pick_dir(
         .map_err(|_| "此目录不适合用于交付")?;
     Ok(IpcResponse::success(token, Some(rev), Some(seq)))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SceneFrameRequest {
+    job_id: String,
+    scene_id: String,
+}
+#[derive(Serialize)]
+pub(crate) struct SceneFrame {
+    label: String,
+    time_ms: u64,
+    jpeg_base64: String,
+}
+#[derive(Serialize)]
+pub(crate) struct SceneFrameResult {
+    scene_id: String,
+    frames: Vec<SceneFrame>,
+}
+#[tauri::command]
+pub(crate) async fn media_review_scene(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    receipts: State<'_, delivery::NativeReceipts>,
+    req: IpcRequest<SceneFrameRequest>,
+) -> Result<IpcResponse<SceneFrameResult>, String> {
+    let Some((p, r, s)) = delivery::scope(&req) else {
+        return Ok(delivery::stale());
+    };
+    let job = &req.body.job_id;
+    if !matches_inputs(&state, &receipts, &req, job).await {
+        return Ok(delivery::stale());
+    }
+    let selected = {
+        let lock = receipts.0.lock().map_err(|_| "成片证据不可用")?;
+        lock.get(job)
+            .filter(|x| x.check(p, r, s, job).is_some())
+            .and_then(|x| {
+                let points = x.frames.get(&req.body.scene_id)?.clone();
+                let movie = x.files.iter().find(|(n, _)| n == "course.mp4")?.1.clone();
+                Some((points, movie))
+            })
+    };
+    let Some((points, movie)) = selected else {
+        return Ok(delivery::unavailable());
+    };
+    let resources = app.path().resource_dir().map_err(|_| "渲染引擎未就绪")?;
+    let frames = tokio::task::spawn_blocking(move || -> Result<Vec<SceneFrame>, String> {
+        let (ffmpeg, _) = studio_engine::voice::production_media_tools(&resources)?;
+        points
+            .into_iter()
+            .map(|pt| {
+                let data =
+                    studio_media::native_render::actual_review_jpeg(&ffmpeg, &movie, pt.time_ms)?;
+                Ok(SceneFrame {
+                    label: pt.label,
+                    time_ms: pt.time_ms,
+                    jpeg_base64: encode_base64_std(&data),
+                })
+            })
+            .collect()
+    })
+    .await
+    .map_err(|_| "提取成片画面中断")?;
+    if !matches_inputs(&state, &receipts, &req, job).await {
+        return Ok(delivery::stale());
+    }
+    if !receipts
+        .0
+        .lock()
+        .ok()
+        .is_some_and(|g| g.get(job).is_some_and(|v| v.check(p, r, s, job).is_some()))
+    {
+        return Ok(delivery::stale());
+    }
+    Ok(match frames {
+        Ok(frames) => IpcResponse::success(
+            SceneFrameResult {
+                scene_id: req.body.scene_id,
+                frames,
+            },
+            Some(r),
+            Some(s),
+        ),
+        Err(_) => IpcResponse::failure(
+            "REVIEW_FRAME_UNAVAILABLE",
+            "未能解码当前成片中的这组实帧。",
+            true,
+            None,
+        ),
+    })
+}

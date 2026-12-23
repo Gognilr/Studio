@@ -30,6 +30,8 @@ pub struct RenderScene {
     pub image: PathBuf,
     pub wav: PathBuf,
     pub motion_video: Option<PathBuf>,
+    /// Native rendering plan only: positions are relative to this verified unit.
+    pub review_points: Vec<ReviewPoint>,
     pub narration: String,
     pub cues: Vec<RelativeCue>,
     pub pause_ms: u32,
@@ -37,10 +39,55 @@ pub struct RenderScene {
 }
 #[derive(Debug)]
 pub struct RenderedCourse {
+    pub review_points: BTreeMap<String, Vec<ReviewPoint>>,
     pub files: Vec<(String, PathBuf)>,
     pub present_wav_unit_ids: Vec<String>,
     pub srt_content: String,
     pub duration_ms: u64,
+}
+#[derive(Clone, Debug)]
+pub struct ReviewPoint {
+    pub label: String,
+    pub time_ms: u64,
+}
+/// Read actual pixels without accepting a renderer, path, timestamp or image from the WebView.
+pub fn actual_review_jpeg(ffmpeg: &Path, course: &Path, t: u64) -> Result<Vec<u8>, String> {
+    let o = go(Command::new(regular(ffmpeg, false)?)
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-ss",
+            &format!("{:.3}", t as f64 / 1000.0),
+            "-i",
+        ])
+        .arg(regular(course, false)?)
+        .args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-an",
+            "-vf",
+            "scale=480:270",
+            "-threads",
+            "1",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "3",
+            "-f",
+            "image2pipe",
+            "-",
+        ]))?;
+    if !o.stdout.starts_with(&[0xff, 0xd8])
+        || !o.stdout.ends_with(&[0xff, 0xd9])
+        || o.stdout.len() > 262144
+    {
+        return Err("unable to decode actual review frame".into());
+    }
+    Ok(o.stdout)
 }
 const CACHE_VERSION: &str = "native-motion-1080p25-pcm48-v4";
 static NONCE: AtomicU64 = AtomicU64::new(0);
@@ -395,21 +442,32 @@ fn mux(
         ])
         .arg(&concat);
     if let Some(m) = metadata {
-        cmd.args(["-f", "ffmetadata", "-i"]).arg(m).args([
-            "-map_metadata",
-            "1",
-            "-map_chapters",
-            "1",
-        ]);
+        cmd.args(["-f", "ffmetadata", "-i"]).arg(m);
+    }
+    let captions = dir.join(format!("{name}-captions.srt"));
+    write_new(&captions, track(units)?.as_bytes())?;
+    cmd.args(["-sub_charenc", "UTF-8", "-f", "srt", "-i"])
+        .arg(&captions);
+    if metadata.is_some() {
+        cmd.args(["-map_metadata", "1", "-map_chapters", "1"]);
     } else {
         cmd.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
     }
+    let caption_stream = if metadata.is_some() { "2:s:0" } else { "1:s:0" };
     go(cmd
         .args([
             "-map",
             "0:v:0",
             "-map",
             "0:a:0",
+            "-map",
+            caption_stream,
+            "-c:s",
+            "mov_text",
+            "-metadata:s:s:0",
+            "language=zho",
+            "-disposition:s:0",
+            "default",
             "-c:v",
             "copy",
             "-c:a",
@@ -432,6 +490,9 @@ fn mux(
         units.iter().map(|u| u.total).sum(),
         chapters,
     )?;
+    if stream(&probe(ffprobe, &dst)?, "subtitle")?["codec_name"] != "mov_text" {
+        return Err("missing embedded source-bound subtitle stream".into());
+    }
     // Measure actual encoded thinking audio away from AAC boundary transients.
     let mut cursor = 0u64;
     for u in units {
@@ -748,8 +809,45 @@ pub fn render_course(
         .find(|(name, _)| name == "course.mp4")
         .ok_or("missing full video")?;
     let duration_ms = (duration(&probe(&ffprobe, &full.1)?)? * 1000.0).round() as u64;
+    let mut review_points = BTreeMap::new();
+    let mut cursor = 0u64;
+    for u in &units {
+        let mut pts = vec![ReviewPoint {
+            label: "语段开头".into(),
+            time_ms: cursor,
+        }];
+        let max = u.total.saturating_sub(40);
+        for p in &u.scene.review_points {
+            if p.time_ms > u.total {
+                return Err("review marker outside unit".into());
+            }
+            if pts.len() < 3 {
+                pts.push(ReviewPoint {
+                    label: p.label.clone(),
+                    time_ms: cursor + p.time_ms.min(max),
+                });
+            }
+        }
+        if u.scene.thinking_ms > 0 {
+            pts.push(ReviewPoint {
+                label: "思考停顿".into(),
+                time_ms: cursor
+                    + (u.speech + u.scene.pause_ms as u64 + u.scene.thinking_ms as u64 / 2)
+                        .min(max),
+            });
+        }
+        if pts.len() < 4 {
+            pts.push(ReviewPoint {
+                label: "语段结尾".into(),
+                time_ms: cursor + max,
+            });
+        }
+        review_points.insert(u.scene.id.clone(), pts);
+        cursor += u.total;
+    }
     run.committed = true;
     Ok(RenderedCourse {
+        review_points,
         files,
         present_wav_unit_ids: scenes.iter().map(|s| s.id.clone()).collect(),
         srt_content,
@@ -795,6 +893,7 @@ mod tests {
         .unwrap();
         RenderScene {
             motion_video: None,
+            review_points: vec![],
             id: name.to_owned(),
             chapter: 1,
             image,
@@ -813,6 +912,7 @@ mod tests {
     fn rejects_invalid_asr_cues() {
         let mut s = RenderScene {
             motion_video: None,
+            review_points: vec![],
             id: "u".into(),
             chapter: 1,
             image: PathBuf::new(),

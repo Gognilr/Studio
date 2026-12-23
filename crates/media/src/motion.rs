@@ -139,6 +139,33 @@ fn validate(s: &MotionScene) -> Result<(), String> {
     }
     Ok(())
 }
+/// Use the same ASR boundary and board scheduler as the actual scene, not a guessed video time.
+pub fn review_points(s: &MotionScene) -> Result<Vec<crate::native_render::ReviewPoint>, String> {
+    validate(s)?;
+    let mut out = vec![];
+    if let Some(m) = s.marks.first() {
+        out.push(crate::native_render::ReviewPoint {
+            label: "标注落笔".into(),
+            time_ms: when(m.start_ms, &m.anchor, s)? + m.draw_ms as u64,
+        });
+    }
+    if let Some(b) = s.board.as_ref() {
+        let mut cursor = 0u64;
+        for it in &b.items {
+            let start = when(it.start_ms, &it.anchor, s)?.max(cursor + 420);
+            let draw = it
+                .draw_ms
+                .map(u64::from)
+                .unwrap_or_else(|| (it.text.chars().count() as u64 * 450).clamp(1000, 5000));
+            cursor = start + draw;
+        }
+        out.push(crate::native_render::ReviewPoint {
+            label: "板书写完".into(),
+            time_ms: cursor,
+        });
+    }
+    Ok(out)
+}
 fn file(p: &Path) -> Result<PathBuf, String> {
     if !p.is_absolute()
         || !p.is_file()
@@ -405,6 +432,7 @@ mod tests {
                     image: src.clone(),
                     wav: wav.clone(),
                     motion_video: Some(out.clone()),
+                    review_points: review_points(&s).unwrap(),
                     narration: s.narration.clone(),
                     cues: vec![RelativeCue {
                         start_ms: 0,

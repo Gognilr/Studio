@@ -1143,6 +1143,7 @@ pub fn run() {
             sample_preview::media_make_sample,
             sample_preview::media_open_sample,
             review_delivery::media_review_info,
+            review_delivery::media_review_scene,
             review_delivery::media_open_candidate,
             review_delivery::media_primary_review,
             review_delivery::export_pick_dir,

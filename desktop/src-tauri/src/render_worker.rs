@@ -314,6 +314,7 @@ pub(crate) async fn start(
                         machine,
                         primary: None,
                         opened: false,
+                        frames: product.review_points,
                     })
                 })
                 .await

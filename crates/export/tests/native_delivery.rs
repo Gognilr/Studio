@@ -51,6 +51,7 @@ fn make(exe: &Path, root: &Path, n: &str, ch: u32) -> RenderScene {
         .success());
     RenderScene {
         motion_video: None,
+        review_points: vec![],
         id: format!("u{ch}"),
         chapter: ch,
         image: png,
@@ -77,6 +78,20 @@ fn real_media_must_match_a_separate_review_before_export() {
         make(&bin, &root, "合成字幕乙", 2),
     ];
     let output = render_course(&root.join("work"), &bin, &probe, &units, |_| Ok(())).unwrap();
+    let preview_points = &output.review_points["u2"];
+    assert!(preview_points[0].time_ms >= 500);
+    let course = &output
+        .files
+        .iter()
+        .find(|(n, _)| n == "course.mp4")
+        .unwrap()
+        .1;
+    assert!(
+        studio_media::native_render::actual_review_jpeg(&bin, course, preview_points[0].time_ms)
+            .unwrap()
+            .len()
+            > 500
+    );
     let plan = MediaPlan {
         project_id: "synthetic".into(),
         revision: 2,
