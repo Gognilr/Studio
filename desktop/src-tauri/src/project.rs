@@ -9,6 +9,7 @@ use studio_jobs::{IpcRequest, IpcResponse, IPC_PROTOCOL_VERSION};
 use studio_store::{atomic_write, ProjectSummary, StoreError, StudioStore};
 
 pub mod images;
+pub mod migration;
 
 const MIB: u64 = 1024 * 1024;
 const MAX_WORKSPACE: u64 = 2 * MIB;

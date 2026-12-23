@@ -2,6 +2,7 @@
 //! all 8 core Studio crates (domain, store, jobs, engine, models, director, media, export).
 
 mod delivery;
+mod legacy_commands;
 mod native_checkpoint;
 mod project;
 mod render_inputs;
@@ -34,7 +35,6 @@ use studio_media::{
     run_machine_qc, select_representative_units, QcCheckInput, QcReport, SampleManifest,
 };
 use studio_models::{CredentialRecord, CredentialVault, OutboundScopeRequest, ScopeGrant};
-use studio_store::legacy::{inspect_legacy_project, LegacyProjectInspection};
 use studio_store::{ProjectSummary, StudioStore};
 use tauri::{Emitter, Manager, State};
 
@@ -1133,14 +1133,6 @@ fn audio_ipc_rejects_renderer_supplied_receipts_and_paths() {
     );
 }
 
-#[tauri::command]
-async fn legacy_inspect_project(
-    req: IpcRequest<LegacyInspectBody>,
-) -> Result<IpcResponse<LegacyProjectInspection>, String> {
-    let res = inspect_legacy_project(std::path::Path::new(&req.body.dir_path));
-    Ok(IpcResponse::success(res, None, None))
-}
-
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
@@ -1208,7 +1200,14 @@ pub fn run() {
             export_deliver_bundle,
             media_synthesize_preview,
             media_export_audio,
-            legacy_inspect_project
+            legacy_commands::legacy_pick_folder,
+            legacy_commands::legacy_inspect_project,
+            legacy_commands::legacy_import_project,
+            legacy_commands::legacy_open_copy,
+            legacy_commands::legacy_list_copies,
+            legacy_commands::legacy_fork_copy,
+            project::migration::project_rebind_source,
+            project::migration::project_fork_revision
         ])
         .run(tauri::generate_context!())
         .expect("error while running 智课工坊 desktop application");

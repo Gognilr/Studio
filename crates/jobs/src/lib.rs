@@ -93,6 +93,7 @@ impl<T> IpcResponse<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileTokenPurpose {
+    LegacyReadOnlyDir,
     DeckSource,
     SlideImage,
     SpeakerAudio,
