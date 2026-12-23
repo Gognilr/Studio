@@ -2,6 +2,7 @@
 //! all 8 core Studio crates (domain, store, jobs, engine, models, director, media, export).
 
 mod delivery;
+mod model_flow;
 mod project;
 mod voice_draft;
 
@@ -795,6 +796,24 @@ async fn model_store_key(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<ModelKeyStoreBody>,
 ) -> Result<IpcResponse<CredentialRecord>, String> {
+    if req.v != IPC_PROTOCOL_VERSION || state.store.is_read_only() {
+        return Ok(IpcResponse::failure(
+            "CREDENTIAL_STORE_FAILED",
+            "只读或请求版本不符。",
+            false,
+            None,
+        ));
+    }
+    let saved = studio_models::os_key::target(&req.body.profile_id, &req.body.base_url)
+        .and_then(|target| studio_models::os_key::save(&target, req.body.raw_secret.trim()));
+    if let Err(e) = saved {
+        return Ok(IpcResponse::failure(
+            "CREDENTIAL_STORE_FAILED",
+            e,
+            false,
+            None,
+        ));
+    }
     let mut vault = state
         .credentials
         .lock()
@@ -1064,6 +1083,7 @@ pub fn run() {
             let store = opened.store;
             let jobs = JobManager::new(store.clone());
             app.manage(delivery::NativeReceipts::default());
+            app.manage(model_flow::Runtime::default());
             app.manage(Arc::new(AppState {
                 store,
                 jobs,
@@ -1093,6 +1113,11 @@ pub fn run() {
             speaker_revoke,
             model_store_key,
             model_authorize_scope,
+            model_flow::model_saved_key,
+            model_flow::model_receipts,
+            model_flow::model_prepare_send,
+            model_flow::model_drop_ticket,
+            model_flow::model_dispatch,
             director_import_markdown,
             director_freeze_course,
             media_select_sample,
