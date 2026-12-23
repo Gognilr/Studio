@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { CourseStage, ProjectSummary } from './ipc/types';
-import { resumeProjectMedia } from './ipc/client';
+import { resumeProjectMedia, type OpenProjectResult } from './ipc/client';
 import { useVoiceDraftStore } from './stores/voiceDraft';
 import { useStudioStore } from './stores/studio';
 import { useImportSessionStore } from './stores/session';
@@ -11,6 +11,7 @@ import { useProductionStore } from './stores/production';
 
 import StepHeader from './components/shell/StepHeader.vue';
 import StatusFooter from './components/shell/StatusFooter.vue';
+import ProjectVersionActions from './components/shell/ProjectVersionActions.vue';
 import StartView from './views/StartView.vue';
 import IntakeView from './views/IntakeView.vue';
 import LessonDesk from './views/LessonDesk.vue';
@@ -84,7 +85,8 @@ function stepToIndex(step: CourseStage): number {
 }
 
 const leaving = ref(false);
-const opening = computed(() => session.parsing || studio.opening || studio.updatingArchive || leaving.value);
+const versionActionBusy = ref(false);
+const opening = computed(() => session.parsing || studio.opening || studio.updatingArchive || leaving.value || versionActionBusy.value);
 
 function resetProgress() {
   maxUnlockedIndex.value = 1;
@@ -130,6 +132,7 @@ async function goHome() {
 }
 
 function enterStep(step: CourseStage) {
+  if (versionActionBusy.value) return;
   const idx = stepToIndex(step);
   if (prod.isActiveJob && step !== 'produce') return;
   if (nativeSample.busy && step === 'produce') return;
@@ -180,6 +183,16 @@ async function handleResumeProject(project: ProjectSummary) {
     // Native verification unavailable: leave the saved project at its safe
     // editable stage, without asserting any previous media or sign-off.
   }
+}
+
+function applyVersionReceipt(data: OpenProjectResult, seq: number) {
+  versionActionBusy.value = false;
+  session.restoreProject(data);
+  resetProgress();
+  editor.restoreProject(data, seq);
+  studio.rememberProject(data.project);
+  // No historical media, reviewed flags or speaker state is carried here.
+  enterStep('script');
 }
 
 async function handleEnterVoiceOnly() {
@@ -450,6 +463,9 @@ onMounted(async () => {
       @open-settings="(el) => openModal('settings', el)"
       @toggle-theme="toggleTheme"
     />
+
+    <ProjectVersionActions v-if="activeSurface === 'workspace' && ['intake','script'].includes(studio.activeStep) && !session.demoMode"
+      :store-read-only="Boolean(studio.probe?.read_only_store)" @busy="versionActionBusy = $event" @restore="applyVersionReceipt" />
 
     <main class="studio-main" role="main">
       <StartView

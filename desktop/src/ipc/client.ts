@@ -149,7 +149,12 @@ export interface AudioExportReceiptResult extends SpeakerBinding {
 export interface LegacyInspectionResult {
   format: string;
   title: string;
-  status: 'imported_read_only_copy' | 'read_only_lossy_warning' | 'unrecognized';
+  status: 'ready_for_read_only_copy' | 'read_only_lossy_warning' | 'unrecognized';
+  source_sha256: string | null;
+  pptx_sha256: string | null;
+  receipt_state: string;
+  unit_count: number;
+  page_count: number;
   review_bound: boolean;
   explanation: string;
 }
@@ -726,8 +731,53 @@ export async function inspectLegacyProject(
       format: 'browser_preview',
       title: dirPath || '未选择目录',
       status: 'unrecognized',
+      source_sha256: null, pptx_sha256: null, receipt_state: 'none', unit_count: 0, page_count: 0,
       review_bound: false,
       explanation: '浏览器预览模式不读取本地磁盘目录，请在 Windows 桌面端运行。',
     },
   };
+}
+
+export interface LegacyCopySummary {
+  project_id: string;
+  title: string;
+  format: string;
+  status: 'imported_read_only_copy';
+  source_sha256: string;
+  pptx_sha256: string | null;
+  receipt_state: string;
+  can_fork: boolean;
+  unit_count: number;
+  page_count: number;
+  explanation: string;
+}
+export interface LegacyCopy extends LegacyCopySummary {
+  units: Array<{ id: string; page: number; chapter: number; title?: string; narration: string }>;
+  warnings: string[];
+}
+export function pickLegacyFolder() {
+  if (!isTauriRuntime()) return Promise.resolve(noProjectStore());
+  return invoke<IpcResponse<{dir_path:string;display_name:string}>>('legacy_pick_folder', {req:makeRequest({})});
+}
+export function importLegacyProject(dir_path: string, expected_sha256: string) {
+  if (!isTauriRuntime()) return Promise.resolve(noProjectStore());
+  return invoke<IpcResponse<LegacyCopySummary>>('legacy_import_project', {req:makeRequest({dir_path,expected_sha256})});
+}
+export function listLegacyCopies() {
+  if (!isTauriRuntime()) return Promise.resolve(noProjectStore());
+  return invoke<IpcResponse<LegacyCopySummary[]>>('legacy_list_copies', {req:makeRequest({})});
+}
+export function openLegacyCopy(project_id: string) {
+  if (!isTauriRuntime()) return Promise.resolve(noProjectStore());
+  return invoke<IpcResponse<LegacyCopy>>('legacy_open_copy', {req:makeRequest({project_id})});
+}
+export function forkLegacyCopy(project_id: string, expected_sha256: string) {
+  if (!isTauriRuntime()) return Promise.resolve(noProjectStore());
+  return invoke<IpcResponse<ProjectSummary>>('legacy_fork_copy', {req:makeRequest({project_id,expected_sha256})});
+}
+export function rebindProjectSource(lock: ProductionLock, body: {file_name:string;bytes_base64:string;expected_source_sha256:string}) {
+  return mediaCommand<OpenProjectResult>('project_rebind_source',lock,body);
+}
+export function forkProjectRevision(lock: ProductionLock) {
+  return mediaCommand<OpenProjectResult>('project_fork_revision',lock,{});
 }
