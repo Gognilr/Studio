@@ -10,3 +10,4 @@ sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 studio-domain.workspace = true
+tempfile.workspace = true

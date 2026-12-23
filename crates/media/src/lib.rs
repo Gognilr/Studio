@@ -24,3 +24,5 @@ pub use speech::{
     compute_blast_radius, prepare_speech_segments, AlignmentCacheKey, BlastRadius, SpeechError,
     SpeechSegmentPlan,
 };
+
+pub mod motion;

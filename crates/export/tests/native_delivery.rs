@@ -50,6 +50,7 @@ fn make(exe: &Path, root: &Path, n: &str, ch: u32) -> RenderScene {
         .unwrap()
         .success());
     RenderScene {
+        motion_video: None,
         id: format!("u{ch}"),
         chapter: ch,
         image: png,

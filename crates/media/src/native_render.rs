@@ -1,6 +1,5 @@
-//! Native static-scene rendering. Only already-rendered PNGs and validated
-//! narration WAVs belong here. Dynamic pen/board/presenter plans must be rejected
-//! upstream rather than silently flattened. Subtitles require upstream source-bound ASR cues.
+//! Native rendering from source-bound PNGs, optional validated native motion, and
+//! validated narration WAVs. Unsupported visual plans must never be silently flattened. Subtitles require upstream source-bound ASR cues.
 use crate::{build_srt, SrtCue};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -30,6 +29,7 @@ pub struct RenderScene {
     pub chapter: u32,
     pub image: PathBuf,
     pub wav: PathBuf,
+    pub motion_video: Option<PathBuf>,
     pub narration: String,
     pub cues: Vec<RelativeCue>,
     pub pause_ms: u32,
@@ -42,7 +42,7 @@ pub struct RenderedCourse {
     pub srt_content: String,
     pub duration_ms: u64,
 }
-const CACHE_VERSION: &str = "native-static-1080p25-pcm48-v3";
+const CACHE_VERSION: &str = "native-motion-1080p25-pcm48-v4";
 static NONCE: AtomicU64 = AtomicU64::new(0);
 // The on-disk files are editable. Only digests registered by successful rendering
 // in this process authorize reuse. On restart old files never become authority.
@@ -306,6 +306,7 @@ struct Unit {
     total: u64,
     image_hash: String,
     wav_hash: String,
+    motion_hash: Option<String>,
 }
 fn validate_cues(scene: &RenderScene, speech: Option<u64>) -> Result<(), String> {
     if scene.narration.trim().is_empty() || scene.cues.is_empty() {
@@ -524,6 +525,29 @@ pub fn render_course(
         let speech = wav_duration(&ffmpeg, &ffprobe, &wav)?;
         validate_cues(s, Some(speech))?;
         let total = (speech + s.pause_ms as u64 + s.thinking_ms as u64).div_ceil(40) * 40;
+        let motion = s
+            .motion_video
+            .as_deref()
+            .map(|p| regular(p, false))
+            .transpose()?;
+        let motion_hash = motion.as_deref().map(sha).transpose()?;
+        if let Some(p) = motion.as_ref() {
+            let info = probe(&ffprobe, p)?;
+            let st = stream(&info, "video")?;
+            if info["streams"].as_array().map(Vec::len) != Some(1)
+                || st["codec_name"] != "h264"
+                || st["width"] != 1920
+                || st["height"] != 1080
+                || st["r_frame_rate"] != "25/1"
+                || ((duration(&info)? * 1000.0).round() as u64).abs_diff(total) > 40
+            {
+                return Err("invalid source-bound motion track".into());
+            }
+            go(Command::new(&ffmpeg)
+                .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+                .arg(p)
+                .args(["-f", "null", "-"]))?;
+        }
         let key = hex::encode(Sha256::digest(
             serde_json::to_vec(&json!([
                 CACHE_VERSION,
@@ -532,6 +556,7 @@ pub fn render_course(
                 s.chapter,
                 ih,
                 wh,
+                motion_hash,
                 s.narration,
                 s.cues,
                 s.pause_ms,
@@ -558,29 +583,25 @@ pub fn render_course(
         } else {
             false
         };
-        if reuse {
-        } else {
+        if !reuse {
             let dur = format!("{:.3}", total as f64 / 1000.0);
             let mut vf = "scale=1728:972:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1920:1080:(ow-iw)/2:0:color=0x101c32,setsar=1".to_string();
-            if s.thinking_ms > 0 {
+            if motion.is_none() && s.thinking_ms > 0 {
                 vf.push_str(&format!(
                     ",drawbox=x=120:y=870:w=1680:h=8:color=0x138668:t=fill:enable='gte(t,{:.3})'",
                     (speech + s.pause_ms as u64) as f64 / 1000.0
                 ));
             }
-            go(Command::new(&ffmpeg)
-                .args([
-                    "-nostdin",
-                    "-v",
-                    "error",
-                    "-xerror",
-                    "-loop",
-                    "1",
-                    "-framerate",
-                    "25",
-                    "-i",
-                ])
-                .arg(&image)
+            let mut cmd = Command::new(&ffmpeg);
+            cmd.args(["-nostdin", "-v", "error", "-xerror", "-filter_threads", "1"]);
+            if let Some(track) = motion.as_ref() {
+                vf = "setsar=1,tpad=stop_mode=clone:stop_duration=0.04".to_string();
+                cmd.arg("-i").arg(track);
+            } else {
+                cmd.args(["-loop", "1", "-framerate", "25", "-i"])
+                    .arg(&image);
+            }
+            go(cmd
                 .arg("-i")
                 .arg(&wav)
                 .args([
@@ -614,7 +635,10 @@ pub fn render_course(
                 ])
                 .arg(&clip))?;
             verify(&ffmpeg, &ffprobe, &clip, total, 0)?;
-            if sha(&image)? != ih || sha(&wav)? != wh {
+            if sha(&image)? != ih
+                || sha(&wav)? != wh
+                || motion.as_deref().map(sha).transpose()? != motion_hash
+            {
                 return Err("render inputs changed while working".into());
             }
             // New cache filenames are generated exclusively; do not replace another process's files.
@@ -647,7 +671,10 @@ pub fn render_course(
                 .map_err(err)?
                 .insert(cache_id, (entry, digest));
         }
-        if sha(&image)? != ih || sha(&wav)? != wh {
+        if sha(&image)? != ih
+            || sha(&wav)? != wh
+            || motion.as_deref().map(sha).transpose()? != motion_hash
+        {
             return Err("render inputs changed while working".into());
         }
         units.push(Unit {
@@ -657,6 +684,7 @@ pub fn render_course(
             total,
             image_hash: ih,
             wav_hash: wh,
+            motion_hash,
         });
     }
     on_boundary(scenes.len())?;
@@ -708,7 +736,10 @@ pub fn render_course(
     write_new(&path, srt_content.as_bytes())?;
     files.push(("course.srt".into(), path));
     for u in &units {
-        if sha(&u.scene.image)? != u.image_hash || sha(&u.scene.wav)? != u.wav_hash {
+        if sha(&u.scene.image)? != u.image_hash
+            || sha(&u.scene.wav)? != u.wav_hash
+            || u.scene.motion_video.as_deref().map(sha).transpose()? != u.motion_hash
+        {
             return Err("render inputs changed before completion".into());
         }
     }
@@ -763,6 +794,7 @@ mod tests {
             .arg(&wav))
         .unwrap();
         RenderScene {
+            motion_video: None,
             id: name.to_owned(),
             chapter: 1,
             image,
@@ -780,6 +812,7 @@ mod tests {
     #[test]
     fn rejects_invalid_asr_cues() {
         let mut s = RenderScene {
+            motion_video: None,
             id: "u".into(),
             chapter: 1,
             image: PathBuf::new(),
