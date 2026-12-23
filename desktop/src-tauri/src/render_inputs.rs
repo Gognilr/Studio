@@ -150,6 +150,39 @@ pub(crate) async fn prepare(
     rev: u32,
     seq: u32,
     job_dir: &Path,
+    on_boundary: impl FnMut(usize) -> Result<(), String>,
+) -> Result<PreparedCourse, String> {
+    prepare_selected(state, resources, id, rev, seq, job_dir, None, on_boundary).await
+}
+
+fn chosen_units<'a>(
+    draft: &'a DraftCourse,
+    selected: Option<&BTreeSet<String>>,
+) -> Result<Vec<&'a studio_domain::DraftUnit>, String> {
+    if let Some(ids) = selected {
+        if ids.is_empty() || ids.iter().any(|id| id.trim().is_empty()) {
+            return Err("代表片语段不能为空".into());
+        }
+        let result: Vec<_> = draft.units.iter().filter(|u| ids.contains(&u.id)).collect();
+        if result.len() != ids.len() {
+            return Err("代表片包含当前已保存讲稿不存在的语段".into());
+        }
+        Ok(result)
+    } else {
+        Ok(draft.units.iter().collect())
+    }
+}
+
+/// Representative preview uses the exact same trusted full snapshot binding
+/// but does not generate speech or copy page images for unselected units.
+pub(crate) async fn prepare_selected(
+    state: &AppState,
+    resources: &Path,
+    id: &str,
+    rev: u32,
+    seq: u32,
+    job_dir: &Path,
+    selected: Option<&BTreeSet<String>>,
     mut on_boundary: impl FnMut(usize) -> Result<(), String>,
 ) -> Result<PreparedCourse, String> {
     let input = inputs(state, id, rev, seq).await?;
@@ -161,6 +194,8 @@ pub(crate) async fn prepare(
         snapshot_sha,
         plan_sha,
     } = input;
+    let chosen = chosen_units(&draft, selected)?;
+    let chosen_pages: BTreeSet<_> = chosen.iter().map(|u| u.page).collect();
     // Trusted resource directory only, never PATH, CWD or a webview setting.
     let resources_owned = resources.to_path_buf();
     let (ffmpeg, ffprobe) =
@@ -172,11 +207,14 @@ pub(crate) async fn prepare(
     fs::create_dir(&work).map_err(|e| e.to_string())?; // cannot reuse stale artifacts
     let result = async {
         for (page, bytes) in images {
+            if !chosen_pages.contains(&page) {
+                continue;
+            }
             studio_store::atomic_write(&work.join(format!("page-{page:04}.png")), &bytes)
                 .map_err(|e| e.to_string())?;
         }
-        let mut scenes = Vec::with_capacity(draft.units.len());
-        for (i, u) in draft.units.iter().enumerate() {
+        let mut scenes = Vec::with_capacity(chosen.len());
+        for (i, u) in chosen.into_iter().enumerate() {
             on_boundary(i)?;
             let (_, _, current_sha) = project::render_snapshot(&state.store, id, rev, seq).await?;
             if current_sha != snapshot_sha {
@@ -269,6 +307,24 @@ mod tests {
         serde_json::from_value(json!({"schema_version":1,"title":"测试","audience":"测试","source_sha256":"a".repeat(64),"page_count":1,
           "chapters":[{"id":1,"title":"测试"}],"core_items":[{"id":"k","page":1,"text":"讲稿"}],
           "units":[{"id":"u","page":1,"chapter":1,"kind":"lecture","narration":"讲稿","core_ids":["k"]}]})).unwrap()
+    }
+    #[test]
+    fn representative_selection_only_uses_existing_ids_in_saved_order() {
+        let mut d = draft();
+        let mut second = d.units[0].clone();
+        second.id = "a".into();
+        d.units.push(second);
+        let picked = BTreeSet::from(["a".to_string(), "u".to_string()]);
+        assert_eq!(
+            chosen_units(&d, Some(&picked))
+                .unwrap()
+                .iter()
+                .map(|u| u.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u", "a"]
+        );
+        assert!(chosen_units(&d, Some(&BTreeSet::new())).is_err());
+        assert!(chosen_units(&d, Some(&BTreeSet::from(["missing".to_owned()]))).is_err());
     }
     #[test]
     fn supported_default_and_explicit_rejection_of_omissions() {
