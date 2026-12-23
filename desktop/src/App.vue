@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { CourseStage, ProjectSummary } from './ipc/types';
+import { resumeProjectMedia } from './ipc/client';
 import { useVoiceDraftStore } from './stores/voiceDraft';
 import { useStudioStore } from './stores/studio';
 import { useImportSessionStore } from './stores/session';
@@ -156,9 +157,29 @@ async function handleResumeProject(project: ProjectSummary) {
   session.restoreProject(loaded.data);
   resetProgress();
   editor.restoreProject(loaded.data, loaded.seq);
-  // Job, sample and delivery receipts are not part of an editable draft.
-  // Never unlock those stages just because an old list row says "review".
-  enterStep(loaded.data.workspace?.last_step === 'intake' && !session.sourceMissing ? 'intake' : 'script');
+  // Old list labels do not establish a playable sample or finished candidate.
+  const initial = loaded.data.workspace?.last_step === 'intake' && !session.sourceMissing ? 'intake' : 'script';
+  enterStep(initial);
+  if (!session.canSynthesizeVoice || session.sourceMissing || editor.readOnly || editor.unreviewedCount > 0) return;
+  const lock = { project_id: editor.projectId, base_revision: editor.activeRevision, draft_seq: editor.draftSeq };
+  const current = () => editor.projectId === lock.project_id && editor.activeRevision === lock.base_revision &&
+    editor.draftSeq === lock.draft_seq && !editor.hasUnsavedChanges && session.canSynthesizeVoice &&
+    activeSurface.value === 'workspace';
+  if (!current()) return;
+  try {
+    const restored = await resumeProjectMedia(lock);
+    if (!current() || studio.activeStep !== initial || !restored.ok ||
+        restored.revision !== lock.base_revision || restored.draft_seq !== lock.draft_seq) return;
+    if (restored.data.sample) nativeSample.restore(lock, restored.data.sample);
+    if (restored.data.production && await prod.restoreBackendJob(lock, restored.data.production) && current()) {
+      if (studio.activeStep !== initial) return;
+      enterStep('produce');
+      if (prod.canReview) enterStep('review');
+    } else if (current() && studio.activeStep === initial && nativeSample.playable) enterStep('sample');
+  } catch {
+    // Native verification unavailable: leave the saved project at its safe
+    // editable stage, without asserting any previous media or sign-off.
+  }
 }
 
 async function handleEnterVoiceOnly() {

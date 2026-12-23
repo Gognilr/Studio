@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import { useNativeSampleStore } from '../../stores/sample';
 import { useEditorStore } from '../../stores/editor';
+import NativeSampleVideo from './NativeSampleVideo.vue';
 const sample = useNativeSampleStore(), editor = useEditorStore();
 const extras = ref<string[]>([]);
 watch(() => editor.contentVersion, () => { extras.value = []; });
@@ -18,7 +19,7 @@ const duration = computed(() => Math.round((sample.result?.duration_ms ?? 0)/100
     <div class="sample-head">
       <div>
         <h2 id="native-sample-title">本机代表片</h2>
-        <p>自动选择开场、术语与问答等代表语段，可额外加入当前段。生成真实音画样片后打开系统播放器；不代表全课制作、机检或主审通过。</p>
+        <p>自动选择开场、术语与问答等代表语段，可额外加入当前段。制作真实音画样片并在此内嵌播放；不支持解码或较大文件可使用系统播放器。代表片不代表全课制作、机检或主审通过。</p>
       </div>
       <span class="status-pill" :class="sample.playable ? 'ok' : 'warn'">{{ sample.playable ? '样片回执已确认' : '待制作' }}</span>
     </div>
@@ -27,14 +28,15 @@ const duration = computed(() => Math.round((sample.result?.duration_ms ?? 0)/100
         {{ selected && extras.includes(selected.id) ? '移除当前额外语段' : '将当前语段加入代表片' }}
       </button>
       <button class="btn-primary" type="button" :disabled="!sample.eligible || sample.busy" @click="sample.prepare(extras)">
-        {{ sample.busy ? '正在等待本机回执…' : '制作并播放代表片' }}
+        {{ sample.busy ? '正在等待本机回执…' : '制作代表片' }}
       </button>
-      <button class="btn-secondary" type="button" :disabled="!sample.playable || sample.busy" @click="sample.replay()">再次打开代表片</button>
+      <button class="btn-secondary" type="button" :disabled="!sample.playable || sample.busy" @click="sample.replay()">在系统播放器打开代表片</button>
     </div>
     <p v-if="extras.length">额外选段：{{ extras.join('、') }}</p>
     <p v-if="!sample.eligible">请先恢复课件来源、授权讲师并核对全部讲稿，再制作代表片。</p>
-    <p v-if="sample.playable && sample.result" role="status">已确认本机样片 · 约 {{ duration }} 秒 · {{ sample.result.scene_ids.length }} 段（{{ sample.result.scene_ids.join('、') }}）。播放、快进与倍速取决于系统默认播放器。</p>
+    <p v-if="sample.playable && sample.result" role="status">已确认本机样片 · 约 {{ duration }} 秒 · {{ sample.result.scene_ids.length }} 段（{{ sample.result.scene_ids.join('、') }}）。内嵌播放器使用实际字幕及波形；系统播放器是较大文件或解码失败时的备用方式。</p>
     <p v-if="sample.error" class="sample-error" role="alert">{{ sample.error }}</p>
+    <NativeSampleVideo v-if="sample.playable" />
   </section>
 </template>
 <style scoped>

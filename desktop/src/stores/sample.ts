@@ -16,6 +16,7 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
   const eligible = computed(() => !session.demoMode && session.canSynthesizeVoice &&
     !editor.readOnly && !session.sourceMissing && editor.units.length > 0 && editor.unreviewedCount === 0);
   const playable = computed(() => matching.value && !!result.value);
+  const playbackLock = computed(() => playable.value ? lock.value : null);
   function invalidate() {
     ++epoch;
     result.value = null;
@@ -56,6 +57,20 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
     } finally { if (ticket === epoch) busy.value = false; }
   }
 
+  function restore(savedLock: ProductionLock, sample: SampleRenderResult): boolean {
+    if (!eligible.value || busy.value || editor.hasUnsavedChanges ||
+        savedLock.project_id !== editor.projectId || savedLock.base_revision !== editor.activeRevision ||
+        savedLock.draft_seq !== editor.draftSeq || !sample?.job_id ||
+        !Number.isSafeInteger(sample.duration_ms) || sample.duration_ms <= 0 ||
+        !Array.isArray(sample.scene_ids) || !sample.scene_ids.length ||
+        new Set(sample.scene_ids).size !== sample.scene_ids.length ||
+        sample.scene_ids.some(id => !editor.units.some(unit => unit.id === id))) return false;
+    invalidate();
+    lock.value = { ...savedLock };
+    result.value = sample;
+    return playable.value;
+  }
+
   async function replay() {
     if (!playable.value || busy.value) return false;
     const ticket = epoch, requestLock = lock.value!, jobId = result.value!.job_id;
@@ -73,5 +88,5 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
       return false;
     } finally { if (ticket === epoch) busy.value = false; }
   }
-  return { busy, error, result, eligible, playable, prepare, replay };
+  return { busy, error, result, eligible, playable, playbackLock, prepare, replay, restore };
 });
