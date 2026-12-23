@@ -1,18 +1,28 @@
 //! Native static-scene rendering. Only already-rendered PNGs and validated
 //! narration WAVs belong here. Dynamic pen/board/presenter plans must be rejected
-//! upstream rather than silently flattened. Subtitles are unit-level, not ASR alignment.
+//! upstream rather than silently flattened. Subtitles require upstream source-bound ASR cues.
 use crate::{build_srt, SrtCue};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RelativeCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct RenderScene {
@@ -21,6 +31,7 @@ pub struct RenderScene {
     pub image: PathBuf,
     pub wav: PathBuf,
     pub narration: String,
+    pub cues: Vec<RelativeCue>,
     pub pause_ms: u32,
     pub thinking_ms: u32,
 }
@@ -29,9 +40,29 @@ pub struct RenderedCourse {
     pub files: Vec<(String, PathBuf)>,
     pub present_wav_unit_ids: Vec<String>,
     pub srt_content: String,
+    pub duration_ms: u64,
 }
-const CACHE_VERSION: &str = "native-static-1080p25-pcm48-v2";
+const CACHE_VERSION: &str = "native-static-1080p25-pcm48-v3";
 static NONCE: AtomicU64 = AtomicU64::new(0);
+// The on-disk files are editable. Only digests registered by successful rendering
+// in this process authorize reuse. On restart old files never become authority.
+type CacheIndex = BTreeMap<(PathBuf, String), (PathBuf, String)>;
+static TRUSTED_CACHE: OnceLock<Mutex<CacheIndex>> = OnceLock::new();
+fn cache_index() -> &'static Mutex<CacheIndex> {
+    TRUSTED_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+struct RunDir {
+    path: PathBuf,
+    committed: bool,
+}
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -276,30 +307,49 @@ struct Unit {
     image_hash: String,
     wav_hash: String,
 }
-fn cue_text(text: &str) -> Result<String, String> {
-    if text.trim().is_empty() || text.contains("-->") || text.contains('\0') {
-        return Err("invalid narration for subtitles".into());
+fn validate_cues(scene: &RenderScene, speech: Option<u64>) -> Result<(), String> {
+    if scene.narration.trim().is_empty() || scene.cues.is_empty() {
+        return Err("render requires verified ASR subtitle cues".into());
     }
-    // Unit-level subtitle; do not fabricate intra-unit timing. Wrap text only.
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    Ok(normalized
-        .chars()
-        .collect::<Vec<_>>()
-        .chunks(28)
-        .map(|cs| cs.iter().collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n"))
+    let mut last = 0;
+    let mut joined = String::new();
+    for cue in &scene.cues {
+        let lines = cue.text.lines().collect::<Vec<_>>();
+        if cue.start_ms < last
+            || cue.end_ms <= cue.start_ms
+            || speech.is_some_and(|n| cue.end_ms > n)
+            || lines.is_empty()
+            || lines.len() > 2
+            || cue.text.trim() != cue.text
+            || lines.iter().any(|l| {
+                l.trim().is_empty()
+                    || l.chars().count() > 28
+                    || l.contains("-->")
+                    || l.contains('\0')
+            })
+        {
+            return Err("invalid ASR cue timing/text/line bounds".into());
+        }
+        joined.push_str(&cue.text.replace(['\r', '\n'], ""));
+        last = cue.end_ms;
+    }
+    if joined != scene.narration.replace(['\r', '\n'], "") {
+        return Err("ASR subtitle text differs from source narration".into());
+    }
+    Ok(())
 }
 fn track(units: &[Unit]) -> Result<String, String> {
     let mut cursor = 0;
     let mut cues = vec![];
     for u in units {
-        cues.push(SrtCue {
-            index: cues.len() + 1,
-            start_ms: cursor,
-            end_ms: cursor + u.speech,
-            text: cue_text(&u.scene.narration)?,
-        });
+        for cue in &u.scene.cues {
+            cues.push(SrtCue {
+                index: cues.len() + 1,
+                start_ms: cursor + cue.start_ms,
+                end_ms: cursor + cue.end_ms,
+                text: cue.text.clone(),
+            });
+        }
         if u.scene.thinking_ms > 0 {
             cues.push(SrtCue {
                 index: cues.len() + 1,
@@ -413,6 +463,10 @@ pub fn render_course(
     let identity = format!("{}:{}", sha(&ffmpeg)?, sha(&ffprobe)?);
     let cache = makedir(&work.join("native-unit-cache"))?;
     let dir = fresh_dir(&work)?;
+    let mut run = RunDir {
+        path: dir.clone(),
+        committed: false,
+    };
     let mut seen = BTreeSet::new();
     let mut chapter_seen = BTreeSet::new();
     let mut chapter = 0;
@@ -433,7 +487,7 @@ pub fn render_course(
             }
             chapter = s.chapter;
         }
-        cue_text(&s.narration)?;
+        validate_cues(s, None)?;
     }
     for (i, s) in scenes.iter().enumerate() {
         on_boundary(i)?;
@@ -468,6 +522,7 @@ pub fn render_course(
         let ih = sha(&image)?;
         let wh = sha(&wav)?;
         let speech = wav_duration(&ffmpeg, &ffprobe, &wav)?;
+        validate_cues(s, Some(speech))?;
         let total = (speech + s.pause_ms as u64 + s.thinking_ms as u64).div_ceil(40) * 40;
         let key = hex::encode(Sha256::digest(
             serde_json::to_vec(&json!([
@@ -478,6 +533,7 @@ pub fn render_course(
                 ih,
                 wh,
                 s.narration,
+                s.cues,
                 s.pause_ms,
                 s.thinking_ms,
                 speech,
@@ -485,18 +541,24 @@ pub fn render_course(
             ]))
             .map_err(err)?,
         ));
-        let entry = cache.join(format!("{key}.mkv"));
-        let receipt = cache.join(format!("{key}.sha256"));
         let clip = dir.join(format!("unit-{i:06}.mkv"));
-        let reuse = regular(&entry, false).is_ok()
-            && regular(&receipt, false).is_ok()
-            && fs::read_to_string(&receipt)
-                .ok()
-                .zip(sha(&entry).ok())
-                .is_some_and(|(a, b)| a == b);
+        let cache_id = (cache.clone(), key.clone());
+        let remembered = cache_index().lock().map_err(err)?.get(&cache_id).cloned();
+        let reuse = if let Some((entry, digest)) = remembered {
+            if sha(&entry).ok().as_ref() == Some(&digest) {
+                fs::copy(&entry, &clip).map_err(err)?;
+                if sha(&clip)? != digest {
+                    return Err("cached clip changed during copy".into());
+                }
+                verify(&ffmpeg, &ffprobe, &clip, total, 0)?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if reuse {
-            fs::copy(&entry, &clip).map_err(err)?;
-            verify(&ffmpeg, &ffprobe, &clip, total, 0)?;
         } else {
             let dur = format!("{:.3}", total as f64 / 1000.0);
             let mut vf = "scale=1728:972:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1920:1080:(ow-iw)/2:0:color=0x101c32,setsar=1".to_string();
@@ -555,17 +617,35 @@ pub fn render_course(
             if sha(&image)? != ih || sha(&wav)? != wh {
                 return Err("render inputs changed while working".into());
             }
-            // Populate cache without replacing an existing file (including invalid entries).
-            if !entry.exists() && !receipt.exists() {
-                let mut f = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&entry)
-                    .map_err(err)?;
-                std::io::copy(&mut fs::File::open(&clip).map_err(err)?, &mut f).map_err(err)?;
-                f.sync_all().map_err(err)?;
-                write_new(&receipt, sha(&entry)?.as_bytes())?;
+            // New cache filenames are generated exclusively; do not replace another process's files.
+            // Register authority only after full copy+hash+receipt verification.
+            let cache_name = format!(
+                "{key}-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(err)?
+                    .as_nanos(),
+                NONCE.fetch_add(1, Ordering::Relaxed)
+            );
+            let entry = cache.join(format!("{cache_name}.mkv"));
+            let receipt = cache.join(format!("{cache_name}.sha256"));
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&entry)
+                .map_err(err)?;
+            std::io::copy(&mut fs::File::open(&clip).map_err(err)?, &mut f).map_err(err)?;
+            f.sync_all().map_err(err)?;
+            let digest = sha(&entry)?;
+            if digest != sha(&clip)? {
+                return Err("cache write verification failed".into());
             }
+            write_new(&receipt, digest.as_bytes())?;
+            cache_index()
+                .lock()
+                .map_err(err)?
+                .insert(cache_id, (entry, digest));
         }
         if sha(&image)? != ih || sha(&wav)? != wh {
             return Err("render inputs changed while working".into());
@@ -632,10 +712,17 @@ pub fn render_course(
             return Err("render inputs changed before completion".into());
         }
     }
+    let full = files
+        .iter()
+        .find(|(name, _)| name == "course.mp4")
+        .ok_or("missing full video")?;
+    let duration_ms = (duration(&probe(&ffprobe, &full.1)?)? * 1000.0).round() as u64;
+    run.committed = true;
     Ok(RenderedCourse {
         files,
         present_wav_unit_ids: scenes.iter().map(|s| s.id.clone()).collect(),
         srt_content,
+        duration_ms,
     })
 }
 
@@ -681,9 +768,37 @@ mod tests {
             image,
             wav,
             narration: "测试课程。".into(),
+            cues: vec![RelativeCue {
+                start_ms: 0,
+                end_ms: 400,
+                text: "测试课程。".into(),
+            }],
             pause_ms: 200,
             thinking_ms: 400,
         }
+    }
+    #[test]
+    fn rejects_invalid_asr_cues() {
+        let mut s = RenderScene {
+            id: "u".into(),
+            chapter: 1,
+            image: PathBuf::new(),
+            wav: PathBuf::new(),
+            narration: "完整字幕。".into(),
+            cues: vec![RelativeCue {
+                start_ms: 30,
+                end_ms: 500,
+                text: "完整字幕。".into(),
+            }],
+            pause_ms: 0,
+            thinking_ms: 0,
+        };
+        assert!(validate_cues(&s, Some(500)).is_ok());
+        assert!(validate_cues(&s, Some(499)).is_err());
+        s.cues[0].text = "伪字幕".into();
+        assert!(validate_cues(&s, None).is_err());
+        s.cues.clear();
+        assert!(validate_cues(&s, None).is_err());
     }
     // Run with installed native binaries (no mock). Linux default is used by cloud CI;
     // Windows can supply absolute pinned paths through STUDIO_TEST_FFMPEG/FFPROBE.
@@ -708,6 +823,7 @@ mod tests {
         .unwrap();
         assert_eq!(boundaries, [0, 1, 2]);
         assert_eq!(out.files.len(), 6);
+        assert_eq!(out.duration_ms, 2000);
         assert_eq!(out.present_wav_unit_ids, ["a", "b"]);
         assert!(out.srt_content.contains("00:00:01,000 --> 00:00:01,400"));
         let full = &out.files.iter().find(|f| f.0 == "course.mp4").unwrap().1;
@@ -726,9 +842,33 @@ mod tests {
         .unwrap_err();
         assert_eq!(e, "cancelled");
         assert_eq!(fs::read_dir(&cache).unwrap().count(), 4);
-        a.narration = "新讲稿。".into();
-        let _ = render_course(&root.join("work"), &f, &p, &[a, b], |_| Ok(())).unwrap();
+        assert_eq!(fs::read_dir(root.join("work")).unwrap().count(), 2); // cache + successful run; cancelled dir removed
+                                                                         // Fabricating a sidecar hash cannot authorize a locally modified clip.
+        let forged = cache_index()
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|((dir, _), _)| dir == &cache)
+            .unwrap()
+            .1
+             .0
+            .clone();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&forged)
+            .unwrap()
+            .write_all(b"tampered")
+            .unwrap();
+        fs::write(forged.with_extension("sha256"), sha(&forged).unwrap()).unwrap();
+        let _ = render_course(&root.join("work"), &f, &p, &[a.clone(), b.clone()], |_| {
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(fs::read_dir(&cache).unwrap().count(), 6);
+        a.narration = "新讲稿。".into();
+        a.cues[0].text = "新讲稿。".into();
+        let _ = render_course(&root.join("work"), &f, &p, &[a, b], |_| Ok(())).unwrap();
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 8);
         fs::remove_dir_all(root).unwrap();
     }
 }
