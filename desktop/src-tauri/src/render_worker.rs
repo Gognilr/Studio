@@ -63,8 +63,15 @@ impl Gate {
         }
         send("running", "processing_unit")
     }
-    fn finish(&self) -> Result<(), String> {
+    fn finish(&self, tx: &UnboundedSender<Signal>, done: usize) -> Result<(), String> {
         let mut m = self.mode.lock().map_err(|_| "制作控制已关闭")?;
+        if *m == Mode::Pause {
+            tx.send(("qc", "paused", done, "paused_at_boundary"))
+                .map_err(|_| "制作记录器已关闭")?;
+        }
+        while *m == Mode::Pause {
+            m = self.wake.wait(m).map_err(|_| "制作控制已关闭")?;
+        }
         if *m != Mode::Running {
             return Err("CANCELLED".into());
         }
@@ -76,7 +83,7 @@ pub(crate) struct WorkerState {
     _lease: Option<File>,
     workers: Mutex<HashMap<String, Arc<Gate>>>,
 }
-fn child(parent: &Path, name: &str) -> Result<PathBuf, String> {
+pub(crate) fn child(parent: &Path, name: &str) -> Result<PathBuf, String> {
     if !project::valid_id(name) {
         return Err("制作目录标识不合法".into());
     }
@@ -266,7 +273,7 @@ pub(crate) async fn start(
                         unresolved_blockers: 0,
                     };
                     g.at(&send, "qc", plan.scene_ids.len())?;
-                    g.finish()?;
+                    g.finish(&send, plan.scene_ids.len())?;
                     Ok(delivery::Render {
                         plan,
                         files: product.files,
@@ -329,7 +336,7 @@ pub(crate) async fn start(
 }
 
 // Never persist subprocess arguments, absolute local paths or raw tracebacks.
-fn safe_reason(e: &str) -> String {
+pub(crate) fn safe_reason(e: &str) -> String {
     if e.len() > 450 || e.contains(['\\', '/', '\n', '\r']) {
         "本机媒体工具或输入检查失败；请检查工具、授权、页图及磁盘后重试。".into()
     } else {

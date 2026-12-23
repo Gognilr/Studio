@@ -38,11 +38,12 @@ pub fn select_representative_units(course: &DraftCourse, extra_ids: &[String]) -
     let mut includes_qa_pair = false;
     if let Some(q) = course.units.iter().find(|u| u.kind == UnitKind::Question) {
         push_unique(&mut selected, &q.id);
-        if let Some(a) = course
-            .units
-            .iter()
-            .find(|u| u.kind == UnitKind::Answer && u.question_id.as_deref() == Some(&q.id))
-        {
+        if let Some(a) = course.units.iter().find(|u| {
+            u.kind == UnitKind::Answer
+                && u.question_id
+                    .as_deref()
+                    .is_some_and(|pair| Some(pair) == q.question_id.as_deref() || pair == q.id)
+        }) {
             push_unique(&mut selected, &a.id);
             includes_qa_pair = true;
         }

@@ -230,3 +230,24 @@ fn qc_stops_at_pending_primary_review_and_standalone_audio_checks_receipt_guard(
         AudioExportError::InvalidAudioSignal
     );
 }
+
+#[test]
+fn sample_keeps_question_and_answer_linked_by_shared_pair_id() {
+    let mut d = sample_course();
+    let q = d
+        .units
+        .iter_mut()
+        .find(|u| u.kind == UnitKind::Question)
+        .unwrap();
+    q.question_id = Some("pair-not-a-unit-id".into());
+    let a = d
+        .units
+        .iter_mut()
+        .find(|u| u.kind == UnitKind::Answer)
+        .unwrap();
+    a.question_id = Some("pair-not-a-unit-id".into());
+    let aid = a.id.clone();
+    let manifest = select_representative_units(&d, &[]);
+    assert!(manifest.includes_qa_pair);
+    assert!(manifest.selected_unit_ids.contains(&aid));
+}

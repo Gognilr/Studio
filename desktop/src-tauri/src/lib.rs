@@ -4,6 +4,7 @@
 mod delivery;
 mod render_inputs;
 mod render_worker;
+mod sample_preview;
 mod review_delivery;
 mod project;
 mod voice_draft;
@@ -1113,6 +1114,7 @@ pub fn run() {
             let store = opened.store;
             let jobs = JobManager::new(store.clone());
             app.manage(render_worker::WorkerState::initialize(&data_dir, &jobs, store.is_read_only()));
+            app.manage(sample_preview::Samples::default());
             app.manage(delivery::NativeReceipts::default());
             app.manage(Arc::new(AppState {
                 store,
@@ -1138,6 +1140,8 @@ pub fn run() {
             job_start,
             job_events,
             render_worker::job_control,
+            sample_preview::media_make_sample,
+            sample_preview::media_open_sample,
             review_delivery::media_review_info,
             review_delivery::media_open_candidate,
             review_delivery::media_primary_review,

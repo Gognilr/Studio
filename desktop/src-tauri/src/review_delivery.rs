@@ -90,7 +90,7 @@ fn system_exe(tail: &str) -> Result<PathBuf, String> {
     }
     Ok(path)
 }
-fn show_movie(path: &Path) -> Result<(), String> {
+pub(crate) fn show_movie(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let mut c = Command::new(system_exe("explorer.exe")?);
     #[cfg(target_os = "linux")]
