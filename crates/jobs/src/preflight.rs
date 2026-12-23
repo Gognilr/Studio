@@ -174,7 +174,7 @@ impl JobManager {
         Ok((self.snapshot(&id).await?, Some(event)))
     }
 
-    /// The store grants only one writable process. A previous process cannot resume
+    /// Caller must own the exclusive OS production-worker lock. A dead process cannot resume
     /// a native child or retain a human signature. Close interrupted jobs with a real
     /// terminal event before accepting new work (inputs and completed units survive).
     pub async fn recover_orphaned_production(&self) -> Result<usize, JobError> {

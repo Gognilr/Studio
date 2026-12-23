@@ -11,3 +11,6 @@ hex.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 tempfile.workspace = true
+
+[dev-dependencies]
+studio-media.workspace = true

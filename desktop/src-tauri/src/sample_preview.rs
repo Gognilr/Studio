@@ -1,6 +1,6 @@
 //! A representative MP4 is a separate, non-deliverable artifact. Its native
 //! manifest locks a subset of *the same* saved course, inputs and authorized voice.
-use crate::{delivery, project, render_inputs, render_worker, review_delivery, *};
+use crate::{delivery, render_inputs, render_worker, review_delivery, *};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};

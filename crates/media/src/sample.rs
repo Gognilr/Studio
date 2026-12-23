@@ -60,6 +60,28 @@ pub fn select_representative_units(course: &DraftCourse, extra_ids: &[String]) -
         }
     }
 
+    // If the operator explicitly adds either half of another question, include
+    // the matching other half. Production draft IDs and question-pair IDs differ.
+    for q in course.units.iter().filter(|u| u.kind == UnitKind::Question) {
+        if let Some(a) = course.units.iter().find(|a| {
+            a.kind == UnitKind::Answer
+                && a.question_id
+                    .as_deref()
+                    .is_some_and(|pair| Some(pair) == q.question_id.as_deref() || pair == q.id)
+        }) {
+            if selected.contains(&q.id) || selected.contains(&a.id) {
+                push_unique(&mut selected, &q.id);
+                push_unique(&mut selected, &a.id);
+                includes_qa_pair = true;
+            }
+        }
+    }
+    let selected = course
+        .units
+        .iter()
+        .filter(|u| selected.contains(&u.id))
+        .map(|u| u.id.clone())
+        .collect();
     SampleManifest {
         course_title: course.title.clone(),
         selected_unit_ids: selected,
