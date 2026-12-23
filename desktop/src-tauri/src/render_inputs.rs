@@ -189,10 +189,9 @@ fn motion_spec(
         {
             return Err(format!("编排标注 {} 不在当前页可见区域", a.label));
         }
-        let kind = a
-            .kind
-            .clone()
-            .ok_or_else(|| format!("编排标注 {} 缺少实际类型", a.label))?;
+        // Legacy saved annotations without kind are rendered as circle by
+        // PreviewPlayer; preserve that documented display behavior.
+        let kind = a.kind.clone().unwrap_or_else(|| "circle".into());
         if !matches!(
             kind.as_str(),
             "circle" | "underline" | "highlight" | "arrow"
@@ -200,9 +199,14 @@ fn motion_spec(
             return Err(format!("编排标注 {} 类型不支持", a.label));
         }
         validate_anchor(&u.narration, Some(&a.trigger_word), None)?;
+        let color = match kind.as_str() {
+            "highlight" => "d97706",
+            "arrow" => "16794b",
+            _ => "c96442",
+        };
         marks.push(MotionMark {
             kind,
-            color: "df5139".into(),
+            color: color.into(),
             box_norm: [a.x, a.y, a.w, a.h],
             anchor: Some(a.trigger_word.clone()),
             start_ms: None,
@@ -600,6 +604,33 @@ mod tests {
         );
         d.units.remove(0);
         assert!(support(&d).unwrap_err().contains("原始内容"));
+    }
+    #[test]
+    fn workspace_annotations_use_exact_trigger_type_and_source_geometry() {
+        let mut d = draft();
+        d.units[0].narration = "先看重点再看答案".into();
+        let mut ann = project::Annotation {
+            id: "annotation1".into(),
+            kind: Some("highlight".into()),
+            page: 1,
+            unit_id: "u".into(),
+            label: "重点高亮".into(),
+            trigger_word: "重点".into(),
+            x: 0.2,
+            y: 0.3,
+            w: 0.4,
+            h: 0.1,
+        };
+        let spec = motion_spec(&d.units[0], &[ann.clone()]).unwrap();
+        assert_eq!(spec.marks[0].kind, "highlight");
+        assert_eq!(spec.marks[0].color, "d97706");
+        assert_eq!(spec.marks[0].box_norm, [0.2, 0.3, 0.4, 0.1]);
+        d.units[0].narration = "重点再看重点".into();
+        assert!(motion_spec(&d.units[0], &[ann.clone()]).is_err());
+        ann.trigger_word = "再看重点".into();
+        assert!(motion_spec(&d.units[0], &[ann.clone()]).is_ok());
+        ann.w = 0.95;
+        assert!(motion_spec(&d.units[0], &[ann]).is_err());
     }
     #[test]
     fn supported_default_and_explicit_rejection_of_omissions() {
