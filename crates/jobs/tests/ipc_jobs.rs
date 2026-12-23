@@ -295,3 +295,56 @@ async fn native_render_single_claim_revision_and_interrupted_recovery() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn reopened_library_interrupts_old_job_and_never_promotes_old_sql_success() {
+    let dir = tempdir().unwrap();
+    let store = StudioStore::open(dir.path()).await.unwrap().store;
+    let draft = dummy_draft();
+    let p = store
+        .create_project(&draft.title, &draft.source_sha256, &draft)
+        .await
+        .unwrap();
+    let jobs = JobManager::new(store.clone());
+    let before = jobs
+        .queue_production("before-restart", &p.id, 1, 1)
+        .await
+        .unwrap()
+        .0;
+    jobs.record_event(
+        &before.job_id,
+        "render",
+        "running",
+        None,
+        1,
+        Some(1),
+        "unit_done",
+    )
+    .await
+    .unwrap();
+    drop(jobs);
+    store.pool().close().await;
+    drop(store);
+    let reopened = StudioStore::open(dir.path()).await.unwrap().store;
+    let jobs = JobManager::new(reopened.clone());
+    assert_eq!(jobs.recover_orphaned_production().await.unwrap(), 1);
+    assert_eq!(jobs.recover_orphaned_production().await.unwrap(), 0);
+    let interrupted = jobs.snapshot(&before.job_id).await.unwrap();
+    assert_eq!(interrupted.state, "failed");
+    let events = jobs.events_after(&before.job_id, 0).await.unwrap();
+    assert_eq!(events.last().unwrap().event, "PRODUCTION_INTERRUPTED");
+    // Replaying the old id is never a new work authorization.
+    assert!(jobs
+        .queue_production("before-restart", &p.id, 1, 1)
+        .await
+        .unwrap()
+        .1
+        .is_none());
+    let retry = jobs
+        .queue_production("after-restart", &p.id, 1, 1)
+        .await
+        .unwrap();
+    assert!(retry.1.is_some());
+    assert_ne!(retry.0.job_id, before.job_id);
+    assert_eq!(retry.0.state, "queued");
+}
