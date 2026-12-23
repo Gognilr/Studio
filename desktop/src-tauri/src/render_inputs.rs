@@ -476,7 +476,7 @@ pub(crate) async fn prepare_selected(
                 work.join(format!("page-{:04}.png", u.page))
             };
             let voice_cache_scope = sha256_hex(
-                &serde_json::to_vec(&(id, rev, &draft.source_sha256, &u))
+                &serde_json::to_vec(&("project-source-unit/v2",id, &draft.source_sha256, &u))
                     .map_err(|e| e.to_string())?,
             );
             let rendered = synthesize_course_unit(
