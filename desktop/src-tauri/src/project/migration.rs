@@ -28,6 +28,7 @@ fn clean_workspace(w: Option<Workspace>, draft: &DraftCourse) -> Workspace {
         last_step: "script".into(),
         teaching_style: "practical".into(),
         reviewed_ids: vec![],
+        model_sources: BTreeMap::new(),
         annotations: vec![],
     });
     w.reviewed_ids.clear();
@@ -267,6 +268,9 @@ mod tests {
             IpcResponse::Err { .. }
         ));
         let mut w = o.workspace.unwrap();
+        assert!(w.model_sources.is_empty());
+        let trace = "6432ca5f-93e5-497b-9499-5097e808eef1:P1";
+        w.model_sources.insert("u1".into(), trace.into());
         w.reviewed_ids = vec!["u1".into()];
         w.speaker_id = Some("synthetic".into());
         w.speaker_rev = Some(1);
@@ -289,6 +293,7 @@ mod tests {
         };
         let fresh = f.workspace.unwrap();
         assert!(fresh.reviewed_ids.is_empty() && fresh.speaker_id.is_none());
+        assert_eq!(fresh.model_sources.get("u1").map(String::as_str), Some(trace));
         assert_eq!(f.deck.unwrap().page_count, 1);
         assert_eq!(f.draft.units[0].narration, "保留这句话");
         let old = load_workspace(&store, &id, 1, 2, &draft).unwrap();
