@@ -35,6 +35,20 @@ describe('saved course revision controls',()=>{
   expect(view.emitted('restore')?.[0]?.[1]).toBe(1);
   view.unmount();
  });
+ it('rebinds only matching original source on the same version without replacing narration',async()=>{
+  const {view,receipt}=fixture();
+  const nativeDeck={snapshot:{sha256:sha},page_count:1};
+  invoke.mockResolvedValueOnce(receipt(3,10,nativeDeck));
+  const file=new File([new Uint8Array([1,2,3])],'original.pptx');
+  const input=view.get('input[type=file]');
+  Object.defineProperty(input.element,'files',{value:[file],configurable:true});
+  await input.trigger('change');await flushPromises();
+  expect(invoke).toHaveBeenCalledWith('project_rebind_source',{req:expect.objectContaining({
+    ...lock,body:{file_name:'original.pptx',bytes_base64:'AQID',expected_source_sha256:sha}
+  })});
+  expect(view.emitted('restore')?.[0]?.[1]).toBe(10);
+  view.unmount();
+ });
  it('rejects old reviews or changed draft in a native reply and blocks unsaved operations',async()=>{
   const {view,editor,receipt}=fixture();
   await view.findAll('button').find(b=>b.text()==='创建新版本')!.trigger('click');
