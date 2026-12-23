@@ -47,7 +47,7 @@ export function scopeProblem(draft: ScopeDraft | null): string | null {
   if (!draft || !draft.source || (!draft.demo && !/^[0-9a-f]{64}$/.test(draft.source))) {
     return '当前课件不可用，请检查课件快照或切回本机讲稿。';
   }
-  if (!['deepseek', 'openai_compatible'].includes(draft.provider) || !serviceHost(draft.baseUrl) ||
+  if (!['deepseek', 'qwen', 'openai_compatible'].includes(draft.provider) || !serviceHost(draft.baseUrl) ||
       !draft.model || draft.model.trim() !== draft.model || /[\u0000-\u001f\u007f]/u.test(draft.model)) {
     return '请检查模型名称和 HTTPS 地址，地址中不能带凭据、查询参数或片段。';
   }
@@ -86,7 +86,7 @@ function decodeImage(image: string): Uint8Array<ArrayBuffer> {
 
 export async function buildScope(
   draft: ScopeDraft,
-  isCurrent: () => boolean
+  isCurrent: () => boolean, task = 'course_draft'
 ): Promise<OutboundScopeRequest> {
   if (scopeProblem(draft)) throw new Error('Invalid local preview');
   const pages: OutboundScopeRequest['pages'] = [];
@@ -106,7 +106,7 @@ export async function buildScope(
     provider: draft.provider,
     base_url: draft.baseUrl,
     model: draft.model,
-    task: 'course_draft',
+    task,
     context_sha256: await digest(JSON.stringify([
       draft.audience, draft.teachingStyle, draft.requirements, draft.glossary,
     ])),

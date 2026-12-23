@@ -8,6 +8,7 @@ import SlideRail from '../components/SlideRail/SlideRail.vue';
 import PreviewPlayer from '../components/PreviewPlayer/PreviewPlayer.vue';
 import NativeSamplePanel from '../components/PreviewPlayer/NativeSamplePanel.vue';
 import WaveRail from '../components/WaveRail/WaveRail.vue';
+import ModelAssistant from '../components/ModelAssistant.vue';
 import CueEditor from '../components/CueEditor/CueEditor.vue';
 
 const props = defineProps<{
@@ -300,6 +301,7 @@ onBeforeUnmount(() => {
     />
 
     <div class="center-stage">
+      <ModelAssistant v-if="props.mode === 'script' && !session.demoMode && session.scriptSource !== 'local_notes' && !session.offlineMode" />
       <div v-if="props.mode === 'sample'" class="sample-guide-bar" role="region" aria-label="样片生成与试听操作栏">
         <div class="sample-guide-info">
           <strong>分页语音试听（已合成 {{ generatedSampleCount }} / {{ session.slides.length }} 页）</strong>

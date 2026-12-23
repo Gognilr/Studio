@@ -42,9 +42,12 @@ export interface DemoUnitExtended extends DraftUnit {
   /** Real measured or estimated speech duration in ms (never fixed 8000ms). */
   duration_ms: number;
   reviewed: boolean;
+  model_source?: string;
   ai_suggestion?: {
     narration: string;
     reason: string;
+    base_text?: string;
+    source_ref?: string;
   };
   /** Simulated waveform peak envelope (0.05..1.0). */
   peaks: number[];

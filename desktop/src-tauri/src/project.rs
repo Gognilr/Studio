@@ -47,6 +47,9 @@ pub struct Workspace {
     last_step: String,
     teaching_style: String,
     reviewed_ids: Vec<String>,
+    // Optional local provenance, never an approval or a model credential.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_sources: BTreeMap<String, String>,
     pub(crate) annotations: Vec<Annotation>,
 }
 
@@ -234,6 +237,14 @@ impl Workspace {
                 .last_unit
                 .as_deref()
                 .is_none_or(|id| units.contains_key(id))
+            && self.model_sources.iter().all(|(id, trace)| {
+                let Some((request, page)) = trace.split_once(":P") else {
+                    return false;
+                };
+                uuid::Uuid::parse_str(request).is_ok()
+                    && page.parse::<u32>().ok() == units.get(id.as_str()).copied()
+                    && units.contains_key(id.as_str())
+            })
             && self.reviewed_ids.len() <= units.len()
             && self
                 .reviewed_ids
