@@ -107,7 +107,9 @@ pub(crate) fn show_movie(path: &Path) -> Result<(), String> {
         })
         .map_err(|_| "无法打开系统播放器，请检查默认视频播放程序".into())
 }
-fn pick_folder() -> Result<Option<PathBuf>, String> { select_directory("选择课程交付目录") }
+pub(crate) fn pick_directory(legacy: bool) -> Result<Option<PathBuf>, String> {
+    select_directory(if legacy { "选择旧课目录（只读）" } else { "选择课程交付目录" })
+}
 pub(crate) fn select_directory(title: &'static str) -> Result<Option<PathBuf>, String> {
     #[cfg(target_os="windows")]
     let output=Command::new(system_exe("System32/WindowsPowerShell/v1.0/powershell.exe")?).env("STUDIO_PICK_TITLE",title)
@@ -291,7 +293,7 @@ pub(crate) async fn export_pick_dir(
             None,
         ));
     }
-    let selected = tokio::task::spawn_blocking(pick_folder)
+    let selected = tokio::task::spawn_blocking(|| pick_directory(false))
         .await
         .map_err(|_| "目录选择中断")??;
     let Some(p) = selected else {

@@ -1,0 +1,63 @@
+import { mount, flushPromises } from '@vue/test-utils';
+import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
+import LibraryView from '../views/LibraryView.vue';
+const {invoke}=vi.hoisted(()=>({invoke:vi.fn()}));
+vi.mock('@tauri-apps/api/core',()=>({invoke}));
+const hash='a'.repeat(64);
+const ack=(data:unknown,rev:number|null=null,seq:number|null=null)=>({ok:true,data,revision:rev,draft_seq:seq});
+const copy={project_id:'readonly-1',title:'虚构课',format:'legacy-v3',status:'imported_read_only_copy',source_sha256:hash,pptx_sha256:'b'.repeat(64),receipt_state:'historical',can_fork:true,unit_count:1,page_count:1,explanation:'只读'};
+const inspection={format:'legacy-v3',title:'虚构课',status:'ready_for_read_only_copy',source_sha256:hash,pptx_sha256:'b'.repeat(64),receipt_state:'historical',review_bound:false,unit_count:1,page_count:1,explanation:'可验证'};
+function button(view:ReturnType<typeof mount>,text:string){return view.findAll('button').find(b=>b.text()===text)!;}
+describe('native legacy migration library',()=>{
+ beforeEach(()=>{invoke.mockReset();(window as any).__TAURI_INTERNALS__={};});
+ afterEach(()=>{delete (window as any).__TAURI_INTERNALS__;});
+ it('uses opaque native picker token, inspection alone never creates, explicit save then read-only view and supported fork',async()=>{
+   invoke.mockResolvedValueOnce(ack([]));
+   const view=mount(LibraryView,{props:{projects:[]}});
+   await flushPromises();
+   invoke.mockResolvedValueOnce(ack({dir_path:'opaque-token',display_name:'虚构旧课目录'}));
+   await button(view,'选择旧课目录').trigger('click');await flushPromises();
+   expect(view.text()).toContain('虚构旧课目录');expect(view.text()).not.toContain('opaque-token');
+   invoke.mockResolvedValueOnce(ack(inspection));
+   await button(view,'只读检查旧目录').trigger('click');await flushPromises();
+   expect(view.text()).toContain('尚未创建任何项目或副本');
+   expect(invoke.mock.calls.map(c=>c[0])).toEqual(['legacy_list_copies','legacy_pick_folder','legacy_inspect_project']);
+   expect(invoke).toHaveBeenLastCalledWith('legacy_inspect_project',{req:expect.objectContaining({body:{dir_path:'opaque-token'}})});
+   invoke.mockResolvedValueOnce(ack(copy)).mockResolvedValueOnce(ack([copy]));
+   await button(view,'确认保存只读副本').trigger('click');await flushPromises();
+   expect(invoke).toHaveBeenCalledWith('legacy_import_project',{req:expect.objectContaining({body:{dir_path:'opaque-token',expected_sha256:hash}})});
+   invoke.mockResolvedValueOnce(ack({...copy,warnings:['仅历史声明'],units:[{id:'s1',page:1,chapter:1,narration:'虚构讲稿'}]}));
+   await button(view,'查看只读副本').trigger('click');await flushPromises();
+   expect(view.text()).toContain('虚构讲稿');
+   expect(view.text()).toContain('未继承历史审核或配音授权');
+   const project={id:'new-project',title:'虚构课',active_rev:1,source_sha:'b'.repeat(64),archived_at:null};
+   invoke.mockResolvedValueOnce(ack(project));
+   await button(view,'创建独立编辑副本').trigger('click');await flushPromises();
+   expect(invoke).toHaveBeenLastCalledWith('legacy_fork_copy',{req:expect.objectContaining({body:{project_id:copy.project_id,expected_sha256:hash}})});
+   expect(view.emitted('resume')?.[0]).toEqual([project]);
+   view.unmount();
+ });
+ it('does not fork lossy/proprietary content, cancels selection and rejects mismatched copies',async()=>{
+   const lossy={...copy,can_fork:false};
+   invoke.mockResolvedValueOnce(ack([lossy]));
+   const view=mount(LibraryView,{props:{projects:[]}});
+   await flushPromises();
+   invoke.mockResolvedValueOnce({ok:false,error:{code:'CANCELLED',message:'取消'}});
+   await button(view,'选择旧课目录').trigger('click');await flushPromises();
+   expect(button(view,'只读检查旧目录').attributes('disabled')).toBeDefined();
+   invoke.mockResolvedValueOnce(ack({...lossy,warnings:['不可迁移'],units:[{id:'s1',page:1,chapter:1,narration:'虚构讲稿'}]}));
+   await button(view,'查看只读副本').trigger('click');await flushPromises();
+   expect(button(view,'创建独立编辑副本')).toBeUndefined();
+   expect(view.text()).toContain('保持只读');
+   view.unmount();
+ });
+ it('keeps the readable inventory when unsupported unit data cannot be displayed or forked',async()=>{
+   const meta={...copy,can_fork:false,unit_count:11,receipt_state:'unbound'};
+   invoke.mockResolvedValueOnce(ack([meta]));
+   const view=mount(LibraryView,{props:{projects:[]}});await flushPromises();
+   invoke.mockResolvedValueOnce(ack({...meta,warnings:['专有字段未转换'],units:[]}));
+   await button(view,'查看只读副本').trigger('click');await flushPromises();
+   expect(view.text()).toContain('未提取到可显示的讲稿');expect(view.text()).toContain('未绑定审阅');
+   expect(button(view,'创建独立编辑副本')).toBeUndefined();view.unmount();
+ });
+});

@@ -293,10 +293,7 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
 
     const libWrapper = mount(LibraryView, { props: { projects: [] } });
     expect(libWrapper.text()).toContain('项目库与旧课迁移');
-    await libWrapper.find('#legacy-dir-input').setValue('E:\\Legacy\\Safety2025');
-    await libWrapper.find('.legacy-input-group button').trigger('click');
-    await vi.waitFor(() => {
-      expect(libWrapper.text()).toContain('browser_preview');
-    });
+    expect(libWrapper.text()).toContain('browser_preview');
+    expect(libWrapper.find('.legacy-input-group button').attributes('disabled')).toBeDefined();
   });
 });

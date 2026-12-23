@@ -32,7 +32,7 @@
 | [ZK-22](tasks/ZK-22.md) | M4　合成全课、字幕、章节与机器检查 | ZK-20、ZK-21 | GPT-6（Codex）· 高 | Claude Opus · 高 | V11,V12 | REVIEW (`docs/progress/ZK-22.md`) |
 | [ZK-23](tasks/ZK-23.md) | M4　对照复核、主审记录与安全导出 | ZK-08、ZK-22 | GPT-6（Codex）· 极高 | Claude Opus · 极高 | V12,V17 | REVIEW (`docs/progress/ZK-23.md`) |
 | [ZK-24](tasks/ZK-24.md) | M4　独立配音工作流 | ZK-11、ZK-13、ZK-21 | GPT-6（Codex）· 高 | Claude Opus · 高 | V08,V09,V18 | REVIEW (`docs/progress/ZK-24.md`) |
-| [ZK-25](tasks/ZK-25.md) | M4　旧课迁移、最近项目和局部修订 | ZK-03、ZK-21、ZK-23、ZK-24 | GPT-6（Codex）· 极高 | Claude Opus · 高 | V02,V10,V19 | REVIEW (`docs/progress/ZK-25.md`) |
+| [ZK-25](tasks/ZK-25.md) | M4　旧课迁移、最近项目和局部修订 | ZK-03、ZK-21、ZK-23、ZK-24 | GPT-6（Codex）· 极高 | Claude Opus · 高 | V02,V10,V19 | REVIEW（真实旧课副本 / 局部修订云端通过，Windows 壳待验；`docs/progress/ZK-25.md`） |
 | [ZK-26](tasks/ZK-26.md) | M5　集成、隐私与故障回归 | ZK-15、ZK-16、ZK-23、ZK-24、ZK-25 | GPT-6（Codex）· 极高 | Claude Opus · 极高 | V00,V03,V13,V16,V17,V19 | REVIEW (`docs/progress/ZK-26.md`) |
 | [ZK-27](tasks/ZK-27.md) | M5　真实模型最小验收与成本核对 | ZK-16、ZK-18、ZK-19、ZK-26 | GPT-6（Codex）· 极高 | Claude Opus · 极高 | V14,V20 | BLOCKED-LIVE (`docs/progress/ZK-27.md`) |
 | [ZK-28](tasks/ZK-28.md) | M5　Windows 分包安装、离线运行与回滚 | ZK-09、ZK-23、ZK-24、ZK-26 | GPT-6（Codex）· 高 | Claude Opus · 高 | V17,V18,V21 | REVIEW (`docs/progress/ZK-28.md`) |

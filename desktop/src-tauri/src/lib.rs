@@ -2,6 +2,7 @@
 //! all 8 core Studio crates (domain, store, jobs, engine, models, director, media, export).
 
 mod delivery;
+mod legacy_commands;
 mod native_checkpoint;
 mod project;
 mod render_inputs;
@@ -35,7 +36,6 @@ use studio_media::{
     run_machine_qc, select_representative_units, QcCheckInput, QcReport, SampleManifest,
 };
 use studio_models::{CredentialRecord, CredentialVault, OutboundScopeRequest, ScopeGrant};
-use studio_store::legacy::{inspect_legacy_project, LegacyProjectInspection};
 use studio_store::{ProjectSummary, StudioStore};
 use tauri::{Emitter, Manager, State};
 
@@ -188,6 +188,7 @@ pub struct ExportDeliverBody {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExportDeliverResult {
+    pub history_recorded: bool,
     pub target_dir: String,
     pub index: DeliveryIndex,
 }
@@ -1028,7 +1029,38 @@ async fn export_deliver_bundle(
     if !review_delivery::matches_inputs(&state, &receipts, &req, &req.body.job_id).await {
         return Ok(delivery::unavailable());
     }
-    Ok(delivery::export(&state.jobs, &receipts, &state.tokens, req).await)
+    let id = req.project_id.clone().unwrap_or_default();
+    let mut result = delivery::export(&state.jobs, &receipts, &state.tokens, req).await;
+    if let IpcResponse::Ok {
+        data,
+        revision: Some(rev),
+        draft_seq: Some(seq),
+        ..
+    } = &mut result
+    {
+        let i = &data.index;
+        use studio_store::delivery_history::DeliveryRecord;
+        data.history_recorded = state
+            .store
+            .record_native_delivery(
+                &id,
+                &i.media_bundle_sha256,
+                DeliveryRecord {
+                    delivered_at: i.exported_at.clone(),
+                    version: *rev,
+                    seq: *seq,
+                    files: i.files.iter().map(|f| f.relative_path.clone()).collect(),
+                    delivery_name: std::path::Path::new(&data.target_dir)
+                        .file_name()
+                        .and_then(|x| x.to_str())
+                        .unwrap_or(&i.bundle_name)
+                        .to_owned(),
+                },
+            )
+            .await
+            .is_ok();
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1167,14 +1199,6 @@ fn audio_ipc_rejects_renderer_supplied_receipts_and_paths() {
     );
 }
 
-#[tauri::command]
-async fn legacy_inspect_project(
-    req: IpcRequest<LegacyInspectBody>,
-) -> Result<IpcResponse<LegacyProjectInspection>, String> {
-    let res = inspect_legacy_project(std::path::Path::new(&req.body.dir_path));
-    Ok(IpcResponse::success(res, None, None))
-}
-
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
@@ -1250,7 +1274,15 @@ pub fn run() {
             export_deliver_bundle,
             media_synthesize_preview,
             media_export_audio,
-            legacy_inspect_project
+            legacy_commands::legacy_pick_folder,
+            legacy_commands::legacy_inspect_project,
+            legacy_commands::legacy_import_project,
+            legacy_commands::legacy_open_copy,
+            legacy_commands::legacy_list_copies,
+            legacy_commands::legacy_fork_copy,
+            project::migration::project_rebind_source,
+            project::migration::project_delivery_history,
+            project::migration::project_fork_revision
         ])
         .run(tauri::generate_context!())
         .expect("error while running 智课工坊 desktop application");

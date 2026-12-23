@@ -53,6 +53,7 @@ onBeforeUnmount(() => {
         <div v-else class="done-box">
           <strong>本机交付清单已返回</strong>
           <p class="done-file">{{ prod.nativeExport.target_dir }}</p>
+          <p v-if="prod.nativeExport.history_recorded === false" role="status">文件已导出，但本机历史记录未保存。请保留交付索引。</p>
           <ul class="manifest-list"><li v-for="file in prod.nativeExport.index.files" :key="file.relative_path">{{ file.relative_path }} · {{ file.bytes }} 字节</li></ul>
         </div>
         <p v-if="prod.lastBackendError" role="alert">{{ prod.lastBackendError }}</p>

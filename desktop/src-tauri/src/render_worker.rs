@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::Condvar;
 use studio_export::{MachineReview, MediaPlan};
-use studio_media::native_render::render_course;
+use studio_media::native_render::render_course_with_project_cache;
 use tokio::sync::mpsc::UnboundedSender;
 
 type Signal = (&'static str, &'static str, usize, &'static str);
@@ -269,8 +269,10 @@ pub(crate) async fn start(
                     // Cache keys include bytes/settings/tool identity. Every completed attempt has
                     // a distinct output directory even for identical input or a retry after failure.
                     let render_root = child(&project_root, &format!("render-v{rev:04}"))?;
-                    let product = render_course(
+                    let cache_root = child(&project_root, "shared-unit-assets")?;
+                    let product = render_course_with_project_cache(
                         &render_root,
+                        &cache_root,
                         &prepared.ffmpeg,
                         &prepared.ffprobe,
                         &prepared.scenes,
