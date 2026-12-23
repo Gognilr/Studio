@@ -160,6 +160,8 @@ pub enum VoiceOutput {
         wav: Vec<u8>,
         wav_sha256: String,
         cues: Vec<AlignedCue>,
+        char_times_ms: Vec<u64>,
+        duration_ms: u64,
     },
     Preview {
         wav: Vec<u8>,
@@ -347,6 +349,7 @@ struct CheckedUnits {
     needs_review: bool,
     export_frames: u64,
     cues: Vec<AlignedCue>,
+    char_times_ms: Vec<u64>,
 }
 
 /// Validate ASR timing against the original PCM samples (not a reported
@@ -357,7 +360,7 @@ fn aligned_cues(
     narration: &str,
     pcm: &studio_media::audio_export::Pcm16<'_>,
     offset_frames: u64,
-) -> Result<Vec<AlignedCue>, String> {
+) -> Result<(Vec<AlignedCue>, Vec<u64>), String> {
     let duration = pcm.frames as f64 / f64::from(pcm.rate);
     let claimed = subtitle["seconds"].as_f64().ok_or(BAD_RECEIPT)?;
     if (claimed - duration).abs() > 0.001 || !claimed.is_finite() {
@@ -371,7 +374,7 @@ fn aligned_cues(
         Ok(t.min(duration))
     };
     let char_times = subtitle["char_times"].as_array().ok_or(BAD_RECEIPT)?;
-    if char_times.len() != narration.chars().count() + 1 {
+    if char_times.len() != narration.chars().count() + 1 || checked_time(&char_times[0])? > 0.001 {
         return Err(BAD_RECEIPT.into());
     }
     let mut last = 0.0;
@@ -424,7 +427,11 @@ fn aligned_cues(
     if result.is_empty() || combined != narration || previous < duration - 0.001 {
         return Err(BAD_RECEIPT.into());
     }
-    Ok(result)
+    let times = char_times
+        .iter()
+        .map(|v| checked_time(v).map(to_ms))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((result, times))
 }
 
 fn check_units(
@@ -440,6 +447,7 @@ fn check_units(
         needs_review: false,
         export_frames: 0,
         cues: Vec::new(),
+        char_times_ms: Vec::new(),
     };
     for u in units {
         let id = &u.id;
@@ -478,9 +486,15 @@ fn check_units(
             + (u.pause_after * 48_000.0).round() as u64;
         if precise {
             let offset_frames = checked.samples.len() as u64 / 2;
-            let cues = aligned_cues(&subtitle, &u.narration, &pcm, offset_frames)
+            let (cues, times) = aligned_cues(&subtitle, &u.narration, &pcm, offset_frames)
                 .map_err(|_| format!("第 {id} 段 ASR 字幕文本或时间与真实 PCM 不一致"))?;
             checked.cues.extend(cues);
+            // The boundary at the next block's first character belongs to
+            // that block, including the exact inserted PCM silence offset.
+            if !checked.char_times_ms.is_empty() {
+                checked.char_times_ms.pop();
+            }
+            checked.char_times_ms.extend(times);
         }
         if preview {
             let gap = (u.pause_after * f64::from(pcm.rate)).round() as usize * 2;
@@ -689,6 +703,8 @@ async fn synthesize_controlled(
                 wav_sha256: sha256_hex(&wav),
                 wav,
                 cues: checked.cues,
+                char_times_ms: checked.char_times_ms,
+                duration_ms,
             }
         } else {
             VoiceOutput::Preview {
@@ -842,7 +858,8 @@ mod tests {
             "seconds":1.0, "char_times":[0.0,0.25,0.5,0.75,1.0],
             "cues":[{"start":0.0,"end":0.5,"text":"甲乙"}, {"start":0.5,"end":1.0,"text":"丙丁"}]
         });
-        let cues = aligned_cues(&receipt, "甲乙丙丁", &pcm, 32000).unwrap();
+        let (cues, times) = aligned_cues(&receipt, "甲乙丙丁", &pcm, 32000).unwrap();
+        assert_eq!(times, vec![1000, 1250, 1500, 1750, 2000]);
         assert_eq!(
             (cues[0].start_ms, cues[0].end_ms, cues[1].end_ms),
             (1000, 1500, 2000)
