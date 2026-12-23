@@ -71,7 +71,7 @@ pub struct QcReport {
     pub checked_units: usize,
 }
 
-fn parse_srt_time(value: &str) -> Option<u64> {
+pub(crate) fn parse_srt_time(value: &str) -> Option<u64> {
     let parts: Vec<_> = value.split([':', ',']).collect();
     if parts.len() != 4
         || !value.is_ascii()
