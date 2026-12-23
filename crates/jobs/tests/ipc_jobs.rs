@@ -262,3 +262,25 @@ async fn production_check_is_auditable_not_a_phantom_render_and_ignores_stale_re
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn native_render_single_claim_revision_and_interrupted_recovery() {
+    let dir=tempdir().unwrap();
+    let store=StudioStore::open(dir.path()).await.unwrap().store;
+    let draft=dummy_draft();
+    let p=store.create_project(&draft.title,&draft.source_sha256,&draft).await.unwrap();
+    let jobs=JobManager::new(store.clone());
+    let (a,b)=tokio::join!(jobs.queue_production("click-a",&p.id,1,1),jobs.queue_production("click-b",&p.id,1,1));
+    let ((a,ea),(b,eb))=(a.unwrap(),b.unwrap());
+    assert_eq!(a.job_id,b.job_id);
+    assert_ne!(ea.is_some(),eb.is_some());
+    assert_eq!(a.state,"queued");
+    jobs.record_event(&a.job_id,"input","running",None,0,Some(1),"preparing").await.unwrap();
+    assert_eq!(jobs.recover_orphaned_production().await.unwrap(),1);
+    assert_eq!(jobs.recover_orphaned_production().await.unwrap(),0);
+    assert_eq!(jobs.snapshot(&a.job_id).await.unwrap().state,"failed");
+    let next=jobs.queue_production("retry",&p.id,1,1).await.unwrap().0;
+    assert_ne!(next.job_id,a.job_id);
+    store.save_draft(&p.id,1,1,&draft).await.unwrap();
+    assert!(jobs.current_production_job(&next.job_id,&p.id,1,2).await.is_err());
+}

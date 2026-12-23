@@ -1,5 +1,4 @@
-//! The desktop has no full-course worker yet. Perform a real draft preflight
-//! and close the request with an auditable blocker, never a phantom running job.
+//! Bind native worker claims or explicit preflight-only blockers to the exact saved draft.
 use super::*;
 use studio_domain::{sha256_hex, validate_draft};
 
@@ -12,6 +11,20 @@ impl JobManager {
         project_id: &str,
         revision: u32,
         draft_seq: u32,
+    ) -> Result<(JobSnapshot, Option<JobEvent>), JobError> {
+        self.claim_production(request_id, project_id, revision, draft_seq, false).await
+    }
+
+    /// Only the native executor calls this. An initial event is returned to exactly one
+    /// caller; polling, double-clicks and replay never launch a second worker.
+    pub async fn queue_production(
+        &self, request_id: &str, project_id: &str, revision: u32, draft_seq: u32
+    ) -> Result<(JobSnapshot, Option<JobEvent>), JobError> {
+        self.claim_production(request_id, project_id, revision, draft_seq, true).await
+    }
+
+    async fn claim_production(
+        &self, request_id: &str, project_id: &str, revision: u32, draft_seq: u32, worker: bool,
     ) -> Result<(JobSnapshot, Option<JobEvent>), JobError> {
         if self.store.is_read_only()
             || request_id.trim().is_empty()
@@ -72,6 +85,21 @@ impl JobManager {
             tx.commit().await?;
             return Ok((self.snapshot(&id).await?, None));
         }
+        if worker {
+            if let Some(existing) = sqlx::query_scalar::<_, String>(
+                "SELECT j.id FROM jobs j JOIN job_units u ON j.id=u.job_id AND u.stage='preflight'
+                 AND u.unit_id='course' AND j.attempt=u.attempt
+                 WHERE j.kind='full_render' AND j.project_id=?1 AND j.rev=?2 AND u.input_sha=?3
+                 AND j.ended_at IS NULL ORDER BY j.started_at DESC LIMIT 1")
+                .bind(project_id).bind(i64::from(revision)).bind(&input)
+                .fetch_optional(&mut *tx).await? {
+                tx.commit().await?;
+                return Ok((self.snapshot(&existing).await?, None));
+            }
+        }
+        let status = if worker { "queued" } else { "blocked" };
+        let first = if worker { "production_queued" } else { BLOCKER };
+        let error = (!worker).then_some(BLOCKER);
         let id = Uuid::new_v4().to_string();
         let now = Utc::now();
         let event = JobEvent {
@@ -81,34 +109,37 @@ impl JobManager {
             revision,
             seq: 1,
             stage: "preflight".into(),
-            status: "blocked".into(),
+            status: status.into(),
             unit_id: None,
             done: 0,
             total: Some(u32::try_from(draft.units.len()).map_err(|_| JobError::InvalidJob)?),
-            event: BLOCKER.into(),
+            event: first.into(),
             at_ms: now.timestamp_millis(),
         };
         sqlx::query(
             "INSERT INTO jobs (id, project_id, rev, kind, state, attempt,
                 dedup_key, last_seq, error_code, started_at, ended_at)
-             VALUES (?1,?2,?3,'full_render','blocked',1,?4,1,?5,?6,?6)",
+             VALUES (?1,?2,?3,'full_render',?7,1,?4,1,?5,?6,?8)",
         )
         .bind(&id)
         .bind(project_id)
         .bind(i64::from(revision))
         .bind(&key)
-        .bind(BLOCKER)
+        .bind(error)
         .bind(now.to_rfc3339())
+        .bind(status)
+        .bind((!worker).then(|| now.to_rfc3339()))
         .execute(&mut *tx)
         .await?;
         sqlx::query(
             "INSERT INTO job_units (job_id,stage,unit_id,attempt,ord,input_sha,state,reason)
-                     VALUES (?1,'preflight','course',1,?2,?3,'blocked',?4)",
+                     VALUES (?1,'preflight','course',1,?2,?3,?5,?4)",
         )
         .bind(&id)
         .bind(i64::from(seq))
         .bind(input)
-        .bind(BLOCKER)
+        .bind(error)
+        .bind(status)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -118,13 +149,30 @@ impl JobManager {
         .bind(&id)
         .bind(project_id)
         .bind(i64::from(revision))
-        .bind(BLOCKER)
+        .bind(first)
         .bind(serde_json::to_string(&event)?)
         .bind(now.to_rfc3339())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok((self.snapshot(&id).await?, Some(event)))
+    }
+
+    /// The store grants only one writable process. A previous process cannot resume
+    /// a native child or retain a human signature. Close interrupted jobs with a real
+    /// terminal event before accepting new work (inputs and completed units survive).
+    pub async fn recover_orphaned_production(&self) -> Result<usize, JobError> {
+        if self.store.is_read_only() { return Ok(0); }
+        let ids = sqlx::query_scalar::<_,String>(
+            "SELECT id FROM jobs WHERE kind='full_render' AND ended_at IS NULL")
+            .fetch_all(self.store.pool()).await?;
+        for id in &ids {
+            let events = self.events_after(id,0).await?;
+            let last=events.last();
+            self.record_event(id, "recovery", "failed", None, last.map_or(0,|e|e.done),
+                last.and_then(|e|e.total), "PRODUCTION_INTERRUPTED").await?;
+        }
+        Ok(ids.len())
     }
 
     /// Reject cross-project, obsolete and same-revision-but-edited receipts.
