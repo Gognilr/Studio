@@ -106,6 +106,9 @@ pub(crate) fn child(parent: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 impl WorkerState {
+    pub(crate) fn current_job(&self,id:&str,r:u32,s:u32)->Option<String>{
+        self.workers.lock().ok()?.iter().find(|(_,g)|g.project_id==id&&g.revision==r&&g.draft_seq==s).map(|(j,_)|j.clone())
+    }
     pub(crate) fn initialize(root: &Path, jobs: &JobManager, readonly: bool) -> Self {
         // Never recover or relaunch someone else's worker, including a second Studio process.
         let lease = (!readonly)
@@ -359,6 +362,10 @@ pub(crate) async fn start(
                 .record_event(&job, "completion", end, None, done, Some(total), &detail)
                 .await
             {
+                if end=="succeeded"{
+                    let receipts=app.state::<delivery::NativeReceipts>();
+                    if let Ok(map)=receipts.0.lock(){ if let Some(r)=map.get(&job){crate::native_checkpoint::persist_render(&state.data_dir,r);} };
+                }
                 let _ = app.emit("studio://job", &e);
             }
             if let Ok(mut w) = app.state::<WorkerState>().workers.lock() {

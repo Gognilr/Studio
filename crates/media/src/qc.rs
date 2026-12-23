@@ -53,7 +53,7 @@ pub fn build_srt(cues: &[SrtCue]) -> String {
     out
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize,Deserialize)]
 pub struct QcCheckInput {
     pub expected_plan_sha256: String,
     pub actual_plan_sha256: String,
