@@ -160,15 +160,51 @@ fn wav_duration(ffmpeg: &Path, ffprobe: &Path, wav: &Path) -> Result<u64, String
     {
         return Err("expected standalone PCM WAV".into());
     }
-    go(Command::new(ffmpeg)
-        .args(["-v", "error", "-xerror", "-i"])
-        .arg(wav)
-        .args(["-map", "0:a:0", "-f", "null", "-"]))?;
+    if measure_volume(ffmpeg, wav, None)? < -80.0 {
+        return Err("narration WAV is effectively silent".into());
+    }
     let ms = (duration(&p)? * 1000.0).ceil();
     if ms < 1.0 || ms > 3_600_000.0 {
         return Err("unsupported narration duration".into());
     }
     Ok(ms as u64)
+}
+fn measure_volume(ffmpeg: &Path, path: &Path, range: Option<(u64, u64)>) -> Result<f64, String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-v", "info", "-xerror"]);
+    let filter = if let Some((start, length)) = range {
+        cmd.args(["-ss", &format!("{:.3}", start as f64 / 1000.0)]);
+        format!(
+            "atrim=duration={:.3},asetpts=PTS-STARTPTS,volumedetect",
+            length as f64 / 1000.0
+        )
+    } else {
+        "volumedetect".into()
+    };
+    cmd.arg("-i").arg(path);
+    if let Some((_, length)) = range {
+        cmd.args(["-t", &format!("{:.3}", length as f64 / 1000.0)]);
+    }
+    let o = go(cmd.args(["-map", "0:a:0", "-vn", "-af", &filter, "-f", "null", "-"]))?;
+    let log = String::from_utf8_lossy(&o.stderr);
+    let samples = log
+        .lines()
+        .filter_map(|line| {
+            line.split_once("n_samples:")
+                .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0);
+    if samples == 0 {
+        return Err("no decoded PCM samples to measure".into());
+    }
+    log.lines()
+        .find_map(|line| {
+            line.split_once("mean_volume:")
+                .and_then(|(_, v)| v.split_whitespace().next()?.parse::<f64>().ok())
+        })
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| "failed to measure decoded audio".into())
 }
 fn verify(
     ffmpeg: &Path,
@@ -237,6 +273,8 @@ struct Unit {
     clip: PathBuf,
     speech: u64,
     total: u64,
+    image_hash: String,
+    wav_hash: String,
 }
 fn cue_text(text: &str) -> Result<String, String> {
     if text.trim().is_empty() || text.contains("-->") || text.contains('\0') {
@@ -343,6 +381,18 @@ fn mux(
         units.iter().map(|u| u.total).sum(),
         chapters,
     )?;
+    // Measure actual encoded thinking audio away from AAC boundary transients.
+    let mut cursor = 0u64;
+    for u in units {
+        if u.scene.thinking_ms > 160 {
+            let start = cursor + u.speech + u.scene.pause_ms as u64 + 80;
+            let length = u.scene.thinking_ms as u64 - 160;
+            if measure_volume(ffmpeg, &dst, Some((start, length)))? > -55.0 {
+                return Err("thinking interval contains unexpected audio".into());
+            }
+        }
+        cursor += u.total;
+    }
     Ok((format!("{name}.mp4"), dst))
 }
 /// The boundary callback is called before each unit and once before final assembly.
@@ -525,6 +575,8 @@ pub fn render_course(
             clip,
             speech,
             total,
+            image_hash: ih,
+            wav_hash: wh,
         });
     }
     on_boundary(scenes.len())?;
@@ -575,6 +627,11 @@ pub fn render_course(
     let path = dir.join("course.srt");
     write_new(&path, srt_content.as_bytes())?;
     files.push(("course.srt".into(), path));
+    for u in &units {
+        if sha(&u.scene.image)? != u.image_hash || sha(&u.scene.wav)? != u.wav_hash {
+            return Err("render inputs changed before completion".into());
+        }
+    }
     Ok(RenderedCourse {
         files,
         present_wav_unit_ids: scenes.iter().map(|s| s.id.clone()).collect(),
