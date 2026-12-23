@@ -802,8 +802,22 @@ mod tests {
         assert_eq!(deck.slides[1].source_notes, "FIRST NOTES");
         assert_eq!(std::fs::read(&deck.snapshot.snapshot_path).unwrap(), src);
         let dir = deck_dir(&root, "deck-test").unwrap();
+        // Production requires the native import receipt plus the exact selected
+        // staged page. A replacement with another valid PNG must fail closed.
+        let images = render_images(&root, &selected, &restored.draft).unwrap();
+        assert_eq!(images[&1], decode_base64_std(WIDE).unwrap());
+        assert_eq!(images[&2], decode_base64_std(STANDARD).unwrap());
+        let ordinary = dir.join("slides/slide_001.png");
+        std::fs::write(&ordinary, decode_base64_std(STANDARD).unwrap()).unwrap();
+        assert!(render_images(&root, &selected, &restored.draft)
+            .unwrap_err()
+            .contains("第 1 页"));
+        std::fs::write(&ordinary, decode_base64_std(WIDE).unwrap()).unwrap();
         let asset = dir.join(format!("slides/manual_002_{}.png", png.sha256));
         std::fs::write(asset, decode_base64_std(WIDE).unwrap()).unwrap();
+        assert!(render_images(&root, &selected, &restored.draft)
+            .unwrap_err()
+            .contains("第 2 页"));
         let damaged = ok(open(&store, request(id, 0, OpenBody {})).await, 1);
         let pages = damaged.deck.unwrap().slides;
         assert!(
