@@ -1030,6 +1030,45 @@ mod tests {
     }
 
     #[test]
+    fn recovered_voice_rejects_changed_content_scope_or_unsigned_receipt() {
+        let folder = tempdir().unwrap();
+        let wav = synthetic_wav(32000, 1);
+        let receipt = || VoiceReceipt {
+            key: "expected".into(),
+            wav_sha256: sha256_hex(&wav),
+            cues: vec![AlignedCue {
+                start_ms: 0,
+                end_ms: 1000,
+                text: "原稿".into(),
+            }],
+            char_times_ms: vec![0, 500, 1000],
+            duration_ms: 1000,
+        };
+        assert!(parse_cached_voice(receipt(), wav.clone(), "expected", "原稿").is_some());
+        assert!(parse_cached_voice(receipt(), wav.clone(), "other", "原稿").is_none());
+        assert!(parse_cached_voice(receipt(), wav.clone(), "expected", "改稿").is_none());
+        let mut changed = wav.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(parse_cached_voice(receipt(), changed, "expected", "原稿").is_none());
+        let root = voice_cache_root(folder.path(), true).unwrap();
+        let candidate = root.join("expected-forgery");
+        fs::create_dir(&candidate).unwrap();
+        fs::write(candidate.join("voice.wav"), &wav).unwrap();
+        fs::write(
+            candidate.join("voice.protected"),
+            serde_json::to_vec(&receipt()).unwrap(),
+        )
+        .unwrap();
+        assert!(load_course_voice(folder.path(), "expected", "原稿").is_none());
+        let value = parse_cached_voice(receipt(), wav, "expected", "原稿").unwrap();
+        save_course_voice(folder.path(), "expected", &value);
+        assert_eq!(
+            load_course_voice(folder.path(), "expected", "原稿").is_some(),
+            cfg!(windows)
+        );
+    }
+
+    #[test]
     fn course_asr_cues_bind_exact_text_and_sample_duration() {
         let wav = synthetic_wav(32000, 1);
         let pcm = decode_pcm16(&wav).unwrap();

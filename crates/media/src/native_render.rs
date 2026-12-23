@@ -985,6 +985,31 @@ mod tests {
         s.cues.clear();
         assert!(validate_cues(&s, None).is_err());
     }
+    #[test]
+    fn cross_process_lookup_requires_os_protection_and_exact_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().canonicalize().unwrap();
+        let name = "test-count";
+        let path = cache.join(format!("{name}.mkv"));
+        fs::write(&path, b"synthetic artifact").unwrap();
+        let record = ProtectedClip {
+            key: "test".into(),
+            filename: format!("{name}.mkv"),
+            digest: sha(&path).unwrap(),
+        };
+        let payload = serde_json::to_vec(&record).unwrap();
+        let tag = cache.join(format!("{name}.protected"));
+        fs::write(&tag, &payload).unwrap();
+        assert!(restored_clip(&cache, "test").is_none());
+        if let Some(sealed) = crate::protected_cache::seal(CLIP_SEAL_DOMAIN, &payload) {
+            fs::write(&tag, sealed).unwrap();
+            assert_eq!(restored_clip(&cache, "test").unwrap().0, path);
+            assert!(restored_clip(&cache, "other").is_none());
+            fs::write(&path, b"modified valid file").unwrap();
+            fs::write(path.with_extension("sha256"), sha(&path).unwrap()).unwrap();
+            assert!(restored_clip(&cache, "test").is_none());
+        }
+    }
     // Run with installed native binaries (no mock). Linux default is used by cloud CI;
     // Windows can supply absolute pinned paths through STUDIO_TEST_FFMPEG/FFPROBE.
     #[test]
@@ -1015,7 +1040,12 @@ mod tests {
         let info = probe(&p, full).unwrap();
         assert_eq!(info["chapters"].as_array().unwrap().len(), 2);
         let cache = root.join("work/native-unit-cache");
-        assert_eq!(fs::read_dir(&cache).unwrap().count(), 4);
+        let files_per_clip = if crate::protected_cache::seal(CLIP_SEAL_DOMAIN, b"test").is_some() {
+            3
+        } else {
+            2
+        };
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 2 * files_per_clip);
         // Cancel before second scene; verified first clip cache remains unchanged.
         let e = render_course(&root.join("work"), &f, &p, &[a.clone(), b.clone()], |i| {
             if i == 1 {
@@ -1026,7 +1056,7 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(e, "cancelled");
-        assert_eq!(fs::read_dir(&cache).unwrap().count(), 4);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 2 * files_per_clip);
         assert_eq!(fs::read_dir(root.join("work")).unwrap().count(), 2); // cache + successful run; cancelled dir removed
                                                                          // Fabricating a sidecar hash cannot authorize a locally modified clip.
         let forged = cache_index()
@@ -1049,11 +1079,11 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(fs::read_dir(&cache).unwrap().count(), 6);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 3 * files_per_clip);
         a.narration = "新讲稿。".into();
         a.cues[0].text = "新讲稿。".into();
         let _ = render_course(&root.join("work"), &f, &p, &[a, b], |_| Ok(())).unwrap();
-        assert_eq!(fs::read_dir(&cache).unwrap().count(), 8);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 4 * files_per_clip);
         fs::remove_dir_all(root).unwrap();
     }
 }
