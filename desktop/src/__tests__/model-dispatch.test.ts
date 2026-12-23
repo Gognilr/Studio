@@ -48,6 +48,29 @@ describe('Paid assistance is a separate, user-confirmed action',()=>{
   await click('送入语段对照');expect(first.narration).toBe(original);expect(first.ai_suggestion!.reason).toContain('虚构原句');
   editor.acceptAiSuggestion(first.id);expect(first.narration).toBe('请核实这段候选讲稿。');expect(first.reviewed).toBe(false);expect(first.model_source).toBe(TICKET+':P1');
  });
+ it('mounts a validated gap-only rich proposal from the paid entry without manufacturing narration',async()=>{
+  const original=editor.units.map(u=>u.narration);const impl=invoke.getMockImplementation()!;
+  invoke.mockImplementation(async(name,args)=>name==='model_dispatch'?ok({request_id:TICKET,actual_cents:1,held_cents:7,pages:[],teaching:{schema_version:1,chapters:[],core_items:[],units:[],gaps:[{page:1,reason:'来源待人工补充'}],boards:[],review_notes:[]}}):impl(name,args));
+  await view.get('select').setValue('teaching_plan');await click('预览本次发送');await vi.waitFor(()=>expect(view.text()).toContain('确认发送一次'));
+  expect(invoke.mock.calls.find(c=>c[0]==='model_prepare_send')![1].req.body.scope.task).toBe('teaching_plan');
+  await click('确认发送一次');expect(view.get('[aria-label="教学建议审阅"]').text()).toContain('来源待人工补充');
+  expect(view.text()).not.toContain('送入语段对照');expect(editor.units.map(u=>u.narration)).toEqual(original);
+ });
+ it('restores a completed window even against a fully spent budget and makes no provider dispatch',async()=>{
+  const impl=invoke.getMockImplementation()!;
+  invoke.mockImplementation(async(name,args)=>name==='model_prepare_send'?ok({ticket:'',already_cents:500,calls_used:100,worst_cents:0,cached:{request_id:TICKET,actual_cents:1,held_cents:7,pages:[]}}):impl(name,args));
+  await click('预览本次发送');await vi.waitFor(()=>expect(view.text()).toContain('从本机恢复'));
+  expect(ops()).not.toContain('model_dispatch');expect(view.text()).not.toContain('确认发送一次');
+ });
+ it('masks nominated text in both source and separately confirmed second-review scripts; empty issues do not approve',async()=>{
+  const impl=invoke.getMockImplementation()!;
+  invoke.mockImplementation(async(name,args)=>name==='model_dispatch'?ok({request_id:TICKET,actual_cents:1,held_cents:7,pages:[],review:[]}):impl(name,args));
+  await view.get('select').setValue('course_review');await view.get('textarea').setValue('虚构原句');
+  await click('预览本次发送');await vi.waitFor(()=>expect(view.text()).toContain('确认发送一次'));
+  const b=invoke.mock.calls.find(c=>c[0]==='model_prepare_send')![1].req.body;
+  expect(b.scope.task).toMatch(/^course_review:[a-f0-9]{64}$/);expect(b.selected[0].text[2]).toBe('【已遮盖】');expect(b.review_units[0].page).toBe(1);
+  expect(view.text()).toContain('待审讲稿');await click('确认发送一次');expect(view.text()).toContain('仍需人工审稿');expect(editor.units.some(u=>u.reviewed)).toBe(false);
+ });
  it('shows a budget refusal with no dispatch or draft modification',async()=>{
   refuse=true;const original=editor.units[0]!.narration;await click('预览本次发送');await vi.waitFor(()=>expect(view.text()).toContain('次数不足'));
   expect(ops()).not.toContain('model_dispatch');expect(editor.units[0]!.narration).toBe(original);

@@ -46,6 +46,7 @@ pub struct Quote {
 pub struct Answer {
     pub pages: Vec<Suggestion>,
     pub review: Option<Vec<review::Issue>>,
+    pub teaching: Option<studio_models::dispatch::teaching::RichProposal>,
     pub actual_cents: Option<u64>,
     pub held_cents: u64,
     pub request_id: String,
@@ -267,14 +268,20 @@ fn validated(
     held: u64,
     id: String,
 ) -> Result<Answer, &'static str> {
-    let (pages, review) = if p.input.scope.task.starts_with("course_review:") {
-        (vec![], Some(review::verify(&p.input, content)?))
+    let (pages, review, teaching) = if p.input.scope.task.starts_with("course_review:") {
+        (vec![], Some(review::verify(&p.input, content)?), None)
+    } else if p.input.scope.task == "teaching_plan" {
+        let teach = studio_models::dispatch::teaching::verify(p, content)?;
+        // The full review component owns explicit per-unit/pair acceptance. Do not offer the
+        // aggregate narration as a shortcut around quote, quiz or markup review.
+        (vec![], None, Some(teach.proposal))
     } else {
-        (p.suggestions(content)?, None)
+        (p.suggestions(content)?, None, None)
     };
     Ok(Answer {
         pages,
         review,
+        teaching,
         actual_cents: actual.map(|c| c as u64),
         held_cents: held,
         request_id: id,

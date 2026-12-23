@@ -21,3 +21,8 @@ export async function contextHash(pages:number[],units:ReadonlyArray<Pick<SubUni
  const raw=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(data)));
  return [...new Uint8Array(raw)].map(b=>b.toString(16).padStart(2,'0')).join('');
 }
+export function redact(text:string|null,terms:string[]):string|null{
+ if(text===null)return null;
+ const ordered=[...new Set(terms.map(s=>s.trim()).filter(Boolean))].sort((a,b)=>b.length-a.length);
+ return ordered.reduce((t,w)=>t.split(w).join('【已遮盖】'),text);
+}
