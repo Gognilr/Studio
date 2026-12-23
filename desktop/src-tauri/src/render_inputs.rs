@@ -395,6 +395,34 @@ mod tests {
         assert!(chosen_units(&d, Some(&BTreeSet::from(["missing".to_owned()]))).is_err());
     }
     #[test]
+    fn quiz_pairs_preserve_original_page_and_do_not_sample_answer_alone() {
+        let mut d = draft();
+        let mut q = d.units[0].clone();
+        q.id = "quiz-q".into();
+        q.kind = UnitKind::Question;
+        q.question_id = Some("pair-1".into());
+        q.card =
+            Some(serde_json::from_value(json!({"question":"问题","options":["甲","乙"]})).unwrap());
+        let mut a = q.clone();
+        a.id = "quiz-a".into();
+        a.kind = UnitKind::Answer;
+        a.card.as_mut().unwrap().answer = Some("甲".into());
+        d.units.extend([q, a]);
+        assert!(support(&d).is_ok());
+        assert!(chosen_units(&d, Some(&BTreeSet::from(["quiz-a".into()]))).is_err());
+        assert_eq!(
+            chosen_units(
+                &d,
+                Some(&BTreeSet::from(["quiz-q".into(), "quiz-a".into()]))
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+        d.units.remove(0);
+        assert!(support(&d).unwrap_err().contains("原始内容"));
+    }
+    #[test]
     fn supported_default_and_explicit_rejection_of_omissions() {
         let mut d = draft();
         assert!(support(&d).is_ok());
