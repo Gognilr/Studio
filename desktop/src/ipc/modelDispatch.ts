@@ -1,0 +1,42 @@
+import { invoke } from '@tauri-apps/api/core';
+import { isTauriRuntime } from './client';
+import { IPC_PROTOCOL_VERSION, type IpcResponse } from './types';
+import { buildScope, scopeSha, type ScopeDraft } from './scope';
+
+export interface Rates {
+  max_context:number; input_cents_per_million:number; output_cents_per_million:number;
+  effective_date:string; image_cents_each:number|null;
+}
+export interface Quote { ticket:string; worst_cents:number; already_cents:number; calls_used:number; valid_seconds:number }
+export interface Suggestion {page:number;source:'title'|'body'|'notes'|'image'; quote:string; outline:string; narration:string; visual_note:string}
+export interface Answer {pages:Suggestion[];actual_cents:number|null;held_cents:number;request_id:string}
+export async function local<T>(name:'model_saved_key'|'model_receipts'|'model_prepare_send'|'model_drop_ticket'|'model_dispatch',body:unknown):Promise<T>{
+  if (!isTauriRuntime()) throw new Error('请使用本机桌面端，网页演示不会发送。');
+  let response:IpcResponse<T>;
+  try {response=await invoke(name,{req:{v:IPC_PROTOCOL_VERSION,request_id:crypto.randomUUID(),body}});}
+  catch {throw new Error('未收到桌面端回执；不会自动重发。');}
+  if (!response.ok) throw new Error(response.error.message);
+  return response.data;
+}
+export async function prepare(draft:ScopeDraft,lock:{project:string;revision:number;seq:number},price:Rates,current:()=>boolean){
+  if(draft.demo) throw new Error('演示课件不允许发送。');
+  const scope=await buildScope(draft,current);
+  const confirmed_scope_sha=await scopeSha(scope);
+  if(!current()) throw new Error('内容已变化，请重新预览。');
+  return local<Quote>('model_prepare_send',{...lock,scope,confirmed_scope_sha,price,
+    context:[draft.audience,draft.teachingStyle,draft.requirements,draft.glossary],
+    selected:draft.pages.filter(p=>p.text!==null||p.image!==null)});
+}
+export interface Crop{left:number;top:number;width:number;height:number}
+export async function cropForPreview(raw:string,c:Crop):Promise<string>{
+  if(!/^data:image\/png;base64,/.test(raw) || raw.length>20_000_000 ||
+    ![c.left,c.top,c.width,c.height].every(Number.isInteger) || c.left<0||c.top<0||c.width<=0||c.height<=0||
+    c.left+c.width>100||c.top+c.height>100||c.width*c.height>=10000)throw new Error('请选择有效的局部区域；不发送整页原图。');
+  const img=new Image();img.src=raw;await img.decode();
+  const sw=img.naturalWidth*c.width/100,sh=img.naturalHeight*c.height/100;
+  const scale=Math.min(1,1280/Math.max(sw,sh)), cv=document.createElement('canvas');
+  cv.width=Math.max(1,Math.floor(sw*scale));cv.height=Math.max(1,Math.floor(sh*scale));
+  const ctx=cv.getContext('2d');if(!ctx)throw new Error('浏览器无法生成裁切预览。');
+  ctx.drawImage(img,img.naturalWidth*c.left/100,img.naturalHeight*c.top/100,sw,sh,0,0,cv.width,cv.height);
+  return cv.toDataURL('image/png');
+}

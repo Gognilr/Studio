@@ -180,6 +180,7 @@ function onProviderChange(event: Event) {
         >
           <option value="local_notes">使用已有稿 / 本机备注（无需 API Key）</option>
           <option value="deepseek">DeepSeek 云端辅助起草</option>
+          <option value="qwen">通义千问云端辅助起草</option>
           <option value="openai_compatible">自定义 OpenAI 兼容服务</option>
         </select>
 
@@ -187,7 +188,7 @@ function onProviderChange(event: Event) {
           当前处于脱机模式，仅使用本机已有稿。
         </div>
         <div v-else-if="session.scriptSource !== 'local_notes'" class="cloud-gate">
-          <span v-if="session.requiresCloudAuth" class="status-pill warn">需在本机确认范围 · 未启用外发</span>
+          <span v-if="session.requiresCloudAuth" class="status-pill warn">需在本机确认范围 · 未发送</span>
           <span v-else class="status-pill ok">已在本机确认范围 · 未发送</span>
           <span v-if="!session.hasApiKey" class="field-hint">未配置 Key，可继续使用本地讲稿。</span>
           <div class="cloud-actions">

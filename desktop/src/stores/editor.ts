@@ -234,6 +234,7 @@ export const useEditorStore = defineStore('editor', () => {
       last_unit: selectedUnitId.value || null,
       last_step: studio.activeStep === 'intake' ? 'intake' : 'script',
       teaching_style: session.teachingStyle,
+      model_sources: Object.fromEntries(units.value.filter(u=>u.model_source).map(u=>[u.id,u.model_source!])),
       reviewed_ids: units.value.filter((u) => u.reviewed).map((u) => u.id),
       annotations: annotations.value.map((a) => ({ ...a })),
     };
@@ -454,7 +455,7 @@ export const useEditorStore = defineStore('editor', () => {
     draftSeq.value = seq;
     draftTemplate = data.draft;
     const reviewed = new Set(data.workspace?.reviewed_ids ?? []);
-    units.value = data.draft.units.map((u) => ({ ...editableUnit(u), reviewed: reviewed.has(u.id) }));
+    units.value = data.draft.units.map((u) => ({ ...editableUnit(u), model_source:data.workspace?.model_sources?.[u.id], reviewed: reviewed.has(u.id) }));
     annotations.value = data.workspace?.annotations.map((a) => ({ ...a })) ?? [];
     const lastUnit = data.workspace?.last_unit ?? data.project.last_unit;
     selectUnit(units.value.find((u) => u.id === lastUnit)?.id ?? units.value[0]?.id ?? '');
@@ -578,6 +579,7 @@ export const useEditorStore = defineStore('editor', () => {
       tts_input: unit.tts_input,
     });
     unit.narration = narration;
+    delete unit.model_source;
     // An explicit pronunciation is a complete alternate script, not a dictionary.
     // Keeping it would cause the old text to be spoken after the script changed.
     unit.tts_input = undefined;
@@ -607,6 +609,7 @@ export const useEditorStore = defineStore('editor', () => {
     if (!unit || unit.locked) return false;
     undoStack.value.pop();
     unit.narration = snap.narration;
+    delete unit.model_source;
     unit.tts_input = snap.tts_input;
     invalidateUnit(unit);
     return true;
@@ -710,7 +713,14 @@ export const useEditorStore = defineStore('editor', () => {
   function acceptAiSuggestion(unitId: string) {
     const unit = units.value.find((u) => u.id === unitId);
     if (!unit || !unit.ai_suggestion || unit.locked || readOnly.value) return;
+    if (unit.ai_suggestion.base_text !== undefined && unit.ai_suggestion.base_text !== unit.narration) {
+      impactNotice.value = '原稿已经修改，旧建议不能覆盖。请重新生成并核对。';
+      unit.ai_suggestion = undefined;
+      return;
+    }
+    const ref = unit.ai_suggestion.source_ref;
     updateUnitNarration(unitId, unit.ai_suggestion.narration);
+    if(ref) {unit.model_source=ref; markDirty();}
     unit.ai_suggestion = undefined;
   }
 

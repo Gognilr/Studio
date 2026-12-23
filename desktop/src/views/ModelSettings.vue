@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { handleModalKeydown } from '../components/shell/modalKeyboard';
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useEditorStore } from '../stores/editor';
 import { useImportSessionStore } from '../stores/session';
 
 const props = defineProps<{
@@ -12,6 +13,7 @@ const emit = defineEmits<{
 }>();
 
 const session = useImportSessionStore();
+const editor=useEditorStore();
 const dialogRef = ref<HTMLElement | null>(null);
 const newKeyInput = ref('');
 const diagnosticExported = ref(false);
@@ -37,6 +39,7 @@ function handleSaveKey() {
 }
 
 onMounted(() => {
+  void session.loadReceipts(editor.projectId);
   window.addEventListener('keydown', handleKeydown, true);
   dialogRef.value?.focus();
 });
@@ -60,7 +63,7 @@ onBeforeUnmount(() => {
       <header class="modal-header">
         <div>
           <h2 id="model-settings-title" class="modal-title">模型与系统设置</h2>
-          <p class="modal-sub">仅做本机核对，不连接模型服务。更换地址、模型或预算后需重新确认范围。</p>
+          <p class="modal-sub">设置不会连接模型服务。更换地址、模型或预算后需重新确认范围。</p>
         </div>
         <button type="button" class="btn-ghost" aria-label="关闭设置" @click="closeAndRestoreFocus">
           关闭
@@ -112,11 +115,12 @@ onBeforeUnmount(() => {
                 autocomplete="off"
                 class="text-input"
                 :disabled="session.keyPending || session.scriptSource === 'local_notes'"
-                :placeholder="session.scriptSource === 'local_notes' ? '请先选择云端讲稿来源' : '仅本机核对，不保存 Key 原文'"
+                :placeholder="session.scriptSource === 'local_notes' ? '请先选择云端讲稿来源' : '保存到 Windows 当前用户凭据库'"
               />
               <button type="button" class="btn-secondary" :disabled="session.keyPending || !newKeyInput.trim()" @click="handleSaveKey">
-                核对 Key
+                保存 Key
               </button>
+              <button type="button" class="btn-secondary" :disabled="session.keyPending || session.scriptSource==='local_notes'" @click="session.useSavedKey()">使用此地址已存的 Key</button>
               <button type="button" class="btn-secondary" :disabled="session.keyPending" @click="session.testModelConnection()">
                 查看配置状态
               </button>
@@ -142,7 +146,12 @@ onBeforeUnmount(() => {
 
           <div class="field-group">
             <span class="field-label">外发记录（{{ session.sendRecords.length }}）</span>
-            <p class="muted">未启用外发。确认范围不会发送内容，也不会生成发送回执。</p>
+            <p v-if="session.receiptError" class="muted" role="alert">{{session.receiptError}}</p>
+            <ul v-if="session.sendRecords.length" class="audit-list"><li v-for="r in session.sendRecords" :key="r.request_id">
+              {{r.created_at}} UTC · {{r.provider}} / {{r.model}} · {{r.state==='completed'?'已返回':r.state==='error'?'未完成':'待核账'}} ·
+              {{r.actual===null?'用量未知，预留 USD '+(r.held/100).toFixed(2):'估算 USD '+(r.actual/100).toFixed(2)}} · 范围 {{r.scope_sha.slice(0,8)}}
+            </li></ul>
+            <p class="muted">确认范围不会发送内容。在编排讲稿页可单独确认并发送；预算按项目累计。</p>
             <p v-if="session.lastScopeSha && !session.requiresCloudAuth" class="muted">
               已在本机确认本次范围 · {{ session.scriptSource }} · {{ session.modelName }} · {{ session.lastScopeSha.slice(0, 12) }}
             </p>

@@ -1,3 +1,4 @@
+import { local as modelIpc } from '../ipc/modelDispatch';
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import { buildScope, scopeProblem, scopeSha, serviceHost, type ScopeDraft } from '../ipc/scope';
@@ -21,7 +22,7 @@ import {
 
 import type { ProjectSummary } from '../ipc/types';
 
-export type ScriptSourceProvider = 'local_notes' | 'deepseek' | 'openai_compatible';
+export type ScriptSourceProvider = 'local_notes' | 'deepseek' | 'qwen' | 'openai_compatible';
 
 export interface DuplicateConflict {
   fileName: string;
@@ -87,11 +88,19 @@ export const useImportSessionStore = defineStore('importSession', () => {
   const keyPending = ref(false);
   let keyEpoch = 0;
 
-  // A scope grant is volatile and never a send receipt. No dispatch exists in this build.
+  // A scope grant is volatile and never a send receipt. Dispatch requires a separate, single-use native ticket.
   const pageScopes = ref<PageScopeOption[]>([]);
   const authorizedProvider = ref<ScriptSourceProvider | null>(null);
   const lastScopeSha = ref<string | null>(null);
-  const sendRecords: readonly never[] = Object.freeze([]);
+  const sendRecords=ref<Array<{request_id:string;created_at:string;provider:string;model:string;held:number;actual:number|null;state:string;scope_sha:string}>>([]);
+  const receiptError=ref('');
+  let historyEpoch=0;
+  async function loadReceipts(project:string) {
+    const n=++historyEpoch; sendRecords.value=[]; receiptError.value='';
+    if (!isTauriRuntime()||demoMode.value||!project)return;
+    try {const rows=await modelIpc<typeof sendRecords.value>('model_receipts',{project}); if(n===historyEpoch)sendRecords.value=rows;}
+    catch{if(n===historyEpoch)receiptError.value='无法读取本课外发回执。';}
+  }
   const scopePending = ref(false);
   const scopeError = ref<string | null>(null);
   const confirmedSha = ref<string | null>(null);
@@ -164,6 +173,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     pendingImport = null;
     parsing.value = false;
     duplicateConflict.value = null;
+    historyEpoch++;sendRecords.value=[];receiptError.value='';
     demoMode.value = voiceOnlyMode.value = deckLoaded.value = false;
     parsedPages.value = 0;
     deckFileName.value = deckTitle.value = deckSha256.value = deckSnapshotPath.value = '';
@@ -457,6 +467,9 @@ export const useImportSessionStore = defineStore('importSession', () => {
       if (provider === 'deepseek') {
         modelBaseUrl.value = 'https://api.deepseek.com/v1';
         modelName.value = 'deepseek-chat';
+      } else if (provider === 'qwen') {
+        modelBaseUrl.value = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+        modelName.value = 'qwen-plus';
       } else if (provider === 'openai_compatible') {
         modelBaseUrl.value = 'https://api.openai.com/v1';
         modelName.value = 'gpt-4o-mini';
@@ -492,7 +505,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
       if (ticket !== keyEpoch) return false;
       if (res.ok === true && res.data.profile_id === scriptSource.value && res.data.bound_host === host) {
         hasApiKey.value = true;
-        maskedKeyHint.value = '已核对配置 · ' + host + '（仅本次会话）';
+        maskedKeyHint.value = (isTauriRuntime() ? '已绑定 · ' : '仅预览 · ') + host;
         return true;
       }
     } catch {
@@ -504,6 +517,15 @@ export const useImportSessionStore = defineStore('importSession', () => {
       }
     }
     return false;
+  }
+
+  async function useSavedKey() {
+    if (offlineMode.value||keyPending.value||scriptSource.value==='local_notes'||!serviceHost(modelBaseUrl.value))return;
+    const n=++keyEpoch; keyPending.value=true;
+    try{const saved=await modelIpc<boolean>('model_saved_key',{profile:scriptSource.value,base_url:modelBaseUrl.value});
+      if(n===keyEpoch){hasApiKey.value=saved;maskedKeyHint.value=saved?'Windows 用户凭据库已绑定':'未配置';}}
+    catch {if(n===keyEpoch){hasApiKey.value=false;maskedKeyHint.value='未找到已存密钥';}}
+    finally{if(n===keyEpoch)keyPending.value=false;}
   }
 
   function testModelConnection() {
@@ -664,12 +686,13 @@ export const useImportSessionStore = defineStore('importSession', () => {
     scopePending,
     scopeError,
     scopeIssue,
+    scopeDraft,
     revokeScope,
     pageScopes,
     authorizedProvider,
     lastScopeSha,
     requiresCloudAuth,
-    sendRecords,
+    sendRecords,receiptError,loadReceipts,useSavedKey,
     lastBackendError,
     reducedMotion,
     missingImagePages,

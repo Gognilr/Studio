@@ -7,6 +7,7 @@ import { useImportSessionStore } from '../stores/session';
 import SlideRail from '../components/SlideRail/SlideRail.vue';
 import PreviewPlayer from '../components/PreviewPlayer/PreviewPlayer.vue';
 import WaveRail from '../components/WaveRail/WaveRail.vue';
+import ModelAssistant from '../components/ModelAssistant.vue';
 import CueEditor from '../components/CueEditor/CueEditor.vue';
 
 const props = defineProps<{
@@ -299,6 +300,7 @@ onBeforeUnmount(() => {
     />
 
     <div class="center-stage">
+      <ModelAssistant v-if="props.mode === 'script' && !session.demoMode && session.scriptSource !== 'local_notes' && !session.offlineMode" />
       <div v-if="props.mode === 'sample'" class="sample-guide-bar" role="region" aria-label="样片生成与试听操作栏">
         <div class="sample-guide-info">
           <strong>样片试听与确认（已生成 {{ generatedSampleCount }} / {{ session.slides.length }} 页）</strong>

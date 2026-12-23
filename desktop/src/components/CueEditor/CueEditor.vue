@@ -312,7 +312,7 @@ function triggerSegmentRedub() {
           <div class="diff-reason">AI 改稿建议：{{ unit.ai_suggestion.reason }}</div>
           <div class="diff-preview">{{ unit.ai_suggestion.narration }}</div>
           <div class="diff-actions">
-            <button type="button" class="btn-secondary" @click.stop="editor.acceptAiSuggestion(unit.id)">
+            <button type="button" class="btn-secondary" :disabled="unit.locked || editor.readOnly" @click.stop="editor.acceptAiSuggestion(unit.id)">
               采纳建议
             </button>
             <button type="button" class="btn-ghost" @click.stop="editor.dismissAiSuggestion(unit.id)">

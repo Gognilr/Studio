@@ -80,7 +80,7 @@ onBeforeUnmount(() => {
             {{ session.scriptSource }} · {{ session.modelName }} · {{ serviceHost(session.modelBaseUrl) ? session.modelBaseUrl : '地址不符合要求' }}
           </p>
           <p class="modal-sub">
-            预算上限 {{ Number.isFinite(session.budgetUsd) ? '$' + session.budgetUsd.toFixed(2) : '未设置' }} · 最多调用 {{ session.maxCalls }} 次（每次至多重试 1 次，计入总数）
+            预算上限 {{ Number.isFinite(session.budgetUsd) ? '$' + session.budgetUsd.toFixed(2) : '未设置' }} · 最多调用 {{ session.maxCalls }} 次（实际发送不自动重试）
           </p>
         </div>
         <button type="button" class="btn-ghost" aria-label="关闭范围预览" @click="closeAndRestoreFocus">
@@ -91,7 +91,7 @@ onBeforeUnmount(() => {
       <div class="modal-body">
         <div class="scope-summary">
           <span>{{ session.deckFileName }} · 文字及备注 {{ includedTextCount }} 页 · 图片 {{ includedImagesCount }} 页</span>
-          <span class="status-pill demo">仅在本机确认范围，未启用外发</span>
+          <span class="status-pill demo">仅在本机确认范围，不会发送</span>
           <details>
             <summary>查看附加内容</summary>
             <p>授课对象：{{ session.audience || '未填写' }} · 方式：{{ session.teachingStyle }}</p>
