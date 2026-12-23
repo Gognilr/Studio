@@ -173,6 +173,7 @@ impl Render {
         })
         .ok()?;
         Some(ExportDeliverResult {
+            history_recorded:false,
             target_dir: target_dir.to_string_lossy().into_owned(),
             index,
         })

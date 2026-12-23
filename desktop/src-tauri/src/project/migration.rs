@@ -60,3 +60,9 @@ pub(super) async fn rebind(store:&StudioStore,req:IpcRequest<Rebind>,office:impl
  let seq=match store.save_draft(&id,r,s,&draft).await{Ok(v)=>v,Err(e)=>return error(e)};
  finish(store,&id,r,seq,w).await
 }
+
+#[tauri::command]
+pub(crate) async fn project_delivery_history(state:State<'_,Arc<AppState>>,req:IpcRequest<ForkBody>)->Result<IpcResponse<Vec<studio_store::delivery_history::DeliveryRecord>>,String>{
+ let Some((id,r,s))=delivery::scope(&req) else{return Ok(delivery::stale())};
+ Ok(match state.store.project_delivery_records(id,r,s).await{Ok(v)=>IpcResponse::success(v,Some(r),Some(s)),Err(e)=>err(&e)})
+}

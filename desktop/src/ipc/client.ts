@@ -107,6 +107,7 @@ export interface ProductionLock {
 }
 
 export interface ExportDeliverResult {
+  history_recorded?: boolean;
   target_dir: string;
   index: {
     bundle_name: string;

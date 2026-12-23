@@ -4,6 +4,7 @@
 mod backup;
 pub mod legacy;
 pub mod migration;
+pub mod delivery_history;
 mod snapshot;
 pub mod voice_draft;
 use chrono::Utc;

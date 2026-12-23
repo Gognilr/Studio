@@ -187,6 +187,7 @@ pub struct ExportDeliverBody {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExportDeliverResult {
+    pub history_recorded:bool,
     pub target_dir: String,
     pub index: DeliveryIndex,
 }
@@ -994,7 +995,17 @@ async fn export_deliver_bundle(
     if !review_delivery::matches_inputs(&state, &receipts, &req, &req.body.job_id).await {
         return Ok(delivery::unavailable());
     }
-    Ok(delivery::export(&state.jobs, &receipts, &state.tokens, req).await)
+    let id=req.project_id.clone().unwrap_or_default();
+    let mut result=delivery::export(&state.jobs, &receipts, &state.tokens, req).await;
+    if let IpcResponse::Ok{data,revision:Some(rev),draft_seq:Some(seq),..}=&mut result {
+        let i=&data.index;
+        use studio_store::delivery_history::DeliveryRecord;
+        data.history_recorded=state.store.record_native_delivery(&id,&i.media_bundle_sha256,DeliveryRecord{
+            delivered_at:i.exported_at.clone(),version:*rev,seq:*seq,files:i.files.iter().map(|f|f.relative_path.clone()).collect(),
+            delivery_name:std::path::Path::new(&data.target_dir).file_name().and_then(|x|x.to_str()).unwrap_or(&i.bundle_name).to_owned()
+        }).await.is_ok();
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1207,6 +1218,7 @@ pub fn run() {
             legacy_commands::legacy_list_copies,
             legacy_commands::legacy_fork_copy,
             project::migration::project_rebind_source,
+            project::migration::project_delivery_history,
             project::migration::project_fork_revision
         ])
         .run(tauri::generate_context!())
