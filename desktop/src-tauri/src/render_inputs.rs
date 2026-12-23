@@ -11,7 +11,7 @@ use studio_engine::voice::{
     production_media_tools, synthesize_course_unit, CourseVoiceControls, VoiceMode, VoiceOutput,
     VoiceRequest,
 };
-use studio_media::native_render::RenderScene;
+use studio_media::native_render::{RelativeCue, RenderScene};
 
 pub(crate) struct PreparedCourse {
     pub draft: DraftCourse,
@@ -196,6 +196,7 @@ pub(crate) async fn prepare(
                     mode: VoiceMode::Preview,
                 },
                 CourseVoiceControls {
+                    subtitle_text: &u.narration,
                     temperature: u.temperature,
                     seed: u.seed,
                     critical_phrases: &draft.critical_phrases,
@@ -204,10 +205,10 @@ pub(crate) async fn prepare(
             )
             .await
             .map_err(|e| format!("第 {} 页语段 {}：{e}", u.page, u.id))?;
-            let VoiceOutput::Preview {
+            let VoiceOutput::Course {
                 wav,
-                needs_review: false,
-                ..
+                wav_sha256,
+                cues,
             } = rendered
             else {
                 return Err(format!(
@@ -215,6 +216,12 @@ pub(crate) async fn prepare(
                     u.page, u.id
                 ));
             };
+            if sha256_hex(&wav) != wav_sha256 {
+                return Err(format!(
+                    "第 {} 页语段 {} 的 ASR 回执对应音频已变化",
+                    u.page, u.id
+                ));
+            }
             let path = work.join(format!("unit-{i:04}.wav"));
             studio_store::atomic_write(&path, &wav).map_err(|e| e.to_string())?;
             scenes.push(RenderScene {
@@ -225,6 +232,14 @@ pub(crate) async fn prepare(
                 narration: u.narration.clone(),
                 pause_ms: u.pause_after_ms,
                 thinking_ms: u.thinking_ms,
+                cues: cues
+                    .into_iter()
+                    .map(|c| RelativeCue {
+                        start_ms: c.start_ms,
+                        end_ms: c.end_ms,
+                        text: c.text,
+                    })
+                    .collect(),
             });
         }
         on_boundary(scenes.len())?;

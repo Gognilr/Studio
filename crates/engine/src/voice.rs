@@ -116,7 +116,21 @@ pub struct PublishedAudio {
     verified: bool,
 }
 
+/// Timing supplied only by the checked offline ASR receipt, relative to the
+/// exact reassembled course WAV. Never accepted from an IPC caller.
+#[derive(Debug, Clone)]
+pub struct AlignedCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
 pub enum VoiceOutput {
+    Course {
+        wav: Vec<u8>,
+        wav_sha256: String,
+        cues: Vec<AlignedCue>,
+    },
     Preview {
         wav: Vec<u8>,
         duration_ms: u64,
@@ -302,6 +316,85 @@ struct CheckedUnits {
     rate: u32,
     needs_review: bool,
     export_frames: u64,
+    cues: Vec<AlignedCue>,
+}
+
+/// Validate ASR timing against the original PCM samples (not a reported
+/// duration). Python's aligned cue text may insert line wraps only; exact
+/// source characters, boundaries and ordered timestamps must survive.
+fn aligned_cues(
+    subtitle: &Value,
+    narration: &str,
+    pcm: &studio_media::audio_export::Pcm16<'_>,
+    offset_frames: u64,
+) -> Result<Vec<AlignedCue>, String> {
+    let duration = pcm.frames as f64 / f64::from(pcm.rate);
+    let claimed = subtitle["seconds"].as_f64().ok_or(BAD_RECEIPT)?;
+    if (claimed - duration).abs() > 0.001 || !claimed.is_finite() {
+        return Err(BAD_RECEIPT.into());
+    }
+    let checked_time = |v: &Value| -> Result<f64, String> {
+        let t = v.as_f64().ok_or(BAD_RECEIPT)?;
+        if !t.is_finite() || t < 0.0 || t > duration + 0.000_001 {
+            return Err(BAD_RECEIPT.into());
+        }
+        Ok(t.min(duration))
+    };
+    let char_times = subtitle["char_times"].as_array().ok_or(BAD_RECEIPT)?;
+    if char_times.len() != narration.chars().count() + 1 {
+        return Err(BAD_RECEIPT.into());
+    }
+    let mut last = 0.0;
+    for t in char_times {
+        let t = checked_time(t)?;
+        if t < last {
+            return Err(BAD_RECEIPT.into());
+        }
+        last = t;
+    }
+    if last < duration - 0.001 {
+        return Err(BAD_RECEIPT.into());
+    }
+    let mut result = Vec::new();
+    let mut combined = String::new();
+    let to_ms = |t: f64| ((offset_frames as f64 / f64::from(pcm.rate) + t) * 1000.0).floor() as u64;
+    let mut previous = 0.0;
+    let mut position = 0usize;
+    for raw in subtitle["cues"].as_array().ok_or(BAD_RECEIPT)? {
+        let start = checked_time(&raw["start"])?;
+        let end = checked_time(&raw["end"])?;
+        let text = raw["text"].as_str().ok_or(BAD_RECEIPT)?;
+        let source = text.replace('\n', "");
+        let next = position + source.chars().count();
+        if next >= char_times.len()
+            || source.trim().is_empty()
+            || text.contains('\r')
+            || text.contains("-->")
+            || text.lines().count() > 2
+            || text
+                .lines()
+                .any(|l| l.trim().is_empty() || l.chars().count() > 28)
+            || start < previous
+            || end <= start
+            || (checked_time(&char_times[position])? - start).abs() > 0.001
+            || (checked_time(&char_times[next])? - end).abs() > 0.001
+            || to_ms(end) <= to_ms(start)
+        {
+            return Err(BAD_RECEIPT.into());
+        }
+        position = next;
+        previous = end;
+        combined.push_str(&source);
+        result.push(AlignedCue {
+            start_ms: to_ms(start),
+            end_ms: to_ms(end),
+            text: text.to_owned(),
+        });
+    }
+    if result.is_empty() || combined != narration || previous < duration - 0.001 {
+        return Err(BAD_RECEIPT.into());
+    }
+    Ok(result)
 }
 
 fn check_units(
@@ -309,12 +402,14 @@ fn check_units(
     units: &[OfflineUnit],
     speaker_id: &str,
     preview: bool,
+    precise: bool,
 ) -> Result<CheckedUnits, String> {
     let mut checked = CheckedUnits {
         samples: Vec::new(),
         rate: 0,
         needs_review: false,
         export_frames: 0,
+        cues: Vec::new(),
     };
     for u in units {
         let id = &u.id;
@@ -341,7 +436,7 @@ fn check_units(
         let needs_review = subtitle["needs_speech_review"]
             .as_bool()
             .ok_or(BAD_RECEIPT)?;
-        if needs_review && !preview {
+        if needs_review && (!preview || precise) {
             return Err(format!(
                 "第 {id} 段转写与读音不一致，需核对讲稿或词表后重新生成，未导出。"
             ));
@@ -351,6 +446,12 @@ fn check_units(
         // scipy.signal.resample_poly produces ceil(in_frames * up / down) frames.
         checked.export_frames += (pcm.frames * 48_000).div_ceil(u64::from(pcm.rate))
             + (u.pause_after * 48_000.0).round() as u64;
+        if precise {
+            let offset_frames = checked.samples.len() as u64 / 2;
+            let cues = aligned_cues(&subtitle, &u.narration, &pcm, offset_frames)
+                .map_err(|_| format!("第 {id} 段 ASR 字幕文本或时间与真实 PCM 不一致"))?;
+            checked.cues.extend(cues);
+        }
         if preview {
             let gap = (u.pause_after * f64::from(pcm.rate)).round() as usize * 2;
             if checked.samples.len() + pcm.data.len() + gap > 32 * MIB {
@@ -436,6 +537,7 @@ pub async fn synthesize(
 }
 
 pub struct CourseVoiceControls<'a> {
+    pub subtitle_text: &'a str,
     pub temperature: f64,
     pub seed: u32,
     pub critical_phrases: &'a [String],
@@ -471,7 +573,24 @@ async fn synthesize_controlled(
     let _guard = VOICE_BUSY
         .try_lock()
         .map_err(|_| "本机已有配音任务运行，请稍后重试。")?;
-    let units = plan_offline_units(request.script, request.glossary, request.speed)?;
+    let mut units = plan_offline_units(request.script, request.glossary, request.speed)?;
+    let precise = controls.is_some();
+    if let Some(controls) = controls.as_ref() {
+        if controls.subtitle_text.trim().is_empty()
+            || controls.subtitle_text.contains(['\n', '\r', '\0'])
+        {
+            return Err("原稿字幕包含空文本或换行，请拆成独立课程语段".into());
+        }
+        if controls.subtitle_text != request.script {
+            // One spoken block can safely retain the one authored subtitle
+            // string. Multiple custom-reading blocks need an explicit mapping,
+            // not guessed proportional splitting.
+            if units.len() != 1 || controls.subtitle_text.chars().count() > 120 {
+                return Err("自定义读音与原稿不同且超过单块限制，请拆分语段后重试".into());
+            }
+            units[0].narration = controls.subtitle_text.to_owned();
+        }
+    }
     let preview = matches!(request.mode, VoiceMode::Preview);
     if preview && request.script.chars().count() > 1800 {
         return Err("本段试听超过 1800 字，请先拆分。".into());
@@ -528,14 +647,25 @@ async fn synthesize_controlled(
     }
     check_enrolment(work, &voice)?;
     let out = work.join("session");
-    let checked = check_units(&out, &units, request.speaker_id, preview)?;
+    let checked = check_units(&out, &units, request.speaker_id, preview, precise)?;
     let result = if preview {
         let wav = mono_wave(checked.rate, &checked.samples).map_err(|e| e.to_string())?;
         let duration_ms = decode_pcm16(&wav).map_err(|e| e.to_string())?.duration_ms();
-        VoiceOutput::Preview {
-            wav,
-            duration_ms,
-            needs_review: checked.needs_review,
+        if precise {
+            if checked.needs_review || checked.cues.last().is_none_or(|c| c.end_ms > duration_ms) {
+                return Err(BAD_RECEIPT.into());
+            }
+            VoiceOutput::Course {
+                wav_sha256: sha256_hex(&wav),
+                wav,
+                cues: checked.cues,
+            }
+        } else {
+            VoiceOutput::Preview {
+                wav,
+                duration_ms,
+                needs_review: checked.needs_review,
+            }
         }
     } else {
         if checked.export_frames > 384 * MIB as u64 {
@@ -675,6 +805,29 @@ mod tests {
     }
 
     #[test]
+    fn course_asr_cues_bind_exact_text_and_sample_duration() {
+        let wav = synthetic_wav(32000, 1);
+        let pcm = decode_pcm16(&wav).unwrap();
+        let mut receipt = json!({
+            "seconds":1.0, "char_times":[0.0,0.25,0.5,0.75,1.0],
+            "cues":[{"start":0.0,"end":0.5,"text":"甲乙"}, {"start":0.5,"end":1.0,"text":"丙丁"}]
+        });
+        let cues = aligned_cues(&receipt, "甲乙丙丁", &pcm, 32000).unwrap();
+        assert_eq!(
+            (cues[0].start_ms, cues[0].end_ms, cues[1].end_ms),
+            (1000, 1500, 2000)
+        );
+        receipt["cues"][1]["text"] = json!("错误");
+        assert!(aligned_cues(&receipt, "甲乙丙丁", &pcm, 0).is_err());
+        receipt["cues"][1]["text"] = json!("丙丁");
+        receipt["cues"][1]["start"] = json!(0.4);
+        assert!(aligned_cues(&receipt, "甲乙丙丁", &pcm, 0).is_err());
+        receipt["cues"][1]["start"] = json!(0.5);
+        receipt["char_times"][4] = json!(1.01);
+        assert!(aligned_cues(&receipt, "甲乙丙丁", &pcm, 0).is_err());
+    }
+
+    #[test]
     fn synthetic_units_are_limited_to_the_requested_voice_text_and_review_status() {
         let base = tempdir().unwrap();
         let dir = base.path();
@@ -691,17 +844,17 @@ mod tests {
         let mut subtitle = json!({"audio_sha256":sha,"narration":u.narration,"signal_ok":true,"needs_speech_review":true});
         let sub_path = dir.join("subtitle/u0001.json");
         write_json(&sub_path, &subtitle).unwrap();
-        assert!(check_units(dir, &units, "test", false).is_err());
-        assert!(check_units(dir, &units, "different", true).is_err());
-        let preview = check_units(dir, &units, "test", true).unwrap();
+        assert!(check_units(dir, &units, "test", false, false).is_err());
+        assert!(check_units(dir, &units, "different", true, false).is_err());
+        let preview = check_units(dir, &units, "test", true, false).unwrap();
         assert!(preview.needs_review);
         assert_eq!(preview.export_frames, 48000);
         assert_eq!(mono_wave(preview.rate, &preview.samples).unwrap(), wav);
         subtitle["signal_ok"] = json!(false);
         write_json(&sub_path, &subtitle).unwrap();
-        assert!(check_units(dir, &units, "test", true).is_err());
+        assert!(check_units(dir, &units, "test", true, false).is_err());
         fs::write(dir.join("voice/u0001.wav"), b"RIFF$\0\0\0").unwrap();
-        assert!(check_units(dir, &units, "test", true).is_err());
+        assert!(check_units(dir, &units, "test", true, false).is_err());
     }
 
     #[test]
