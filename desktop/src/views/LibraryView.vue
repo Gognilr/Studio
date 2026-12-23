@@ -6,11 +6,14 @@ import type { ProjectSummary } from '../ipc/types';
 const props = defineProps<{
   projects: ProjectSummary[];
   opening?: boolean;
+  readOnly?: boolean;
+  archiveNotice?: string;
   openError?: string;
 }>();
 
 const emit = defineEmits<{
   resume: [project: ProjectSummary];
+  changeArchive: [project: ProjectSummary, archived: boolean];
 }>();
 
 const query = ref('');
@@ -88,18 +91,24 @@ async function handleInspectLegacy() {
       </div>
     </div>
 
-    <div v-if="openError" class="legacy-result" role="alert">项目未打开：{{ openError }}</div>
-    <div v-if="filtered.length === 0" class="empty studio-panel">暂无匹配项目。旧版课程请通过上方只读检查导入副本并重绑本机资源。</div>
+    <p v-if="archiveNotice" role="status" class="meta">{{ archiveNotice }}</p>
+    <div v-if="openError" class="legacy-result" role="alert">{{ openError }}</div>
+    <div v-if="filtered.length === 0" class="empty studio-panel">{{ query.trim() ? '没有符合条件的课程。' : '没有可显示的课程。可勾选「显示已归档」查找历史项目。' }}</div>
 
     <ul v-else class="list studio-panel">
       <li v-for="proj in filtered" :key="proj.id" class="row">
         <div class="info">
-          <strong>{{ proj.title }}</strong>
+          <strong>{{ proj.title }} <small v-if="proj.archived_at" class="archive-badge">已归档</small></strong>
           <span class="meta tabular-nums">
             Rev {{ proj.active_rev }} · 更新于 {{ proj.updated_at.slice(0, 16) }}
           </span>
         </div>
-        <button type="button" class="btn-secondary" :disabled="opening" @click="emit('resume', proj)">打开</button>
+        <div class="row-actions">
+          <button v-if="!proj.archived_at" type="button" class="btn-secondary" :disabled="opening" @click="emit('resume', proj)">打开</button>
+          <button type="button" class="btn-secondary" :disabled="opening || readOnly"
+            :title="readOnly ? '当前项目库只读' : proj.archived_at ? '恢复到最近项目' : '仅从最近项目移出，不删除文件'"
+            @click="emit('changeArchive', proj, !proj.archived_at)">{{ proj.archived_at ? '恢复' : '归档' }}</button>
+        </div>
       </li>
     </ul>
   </section>
@@ -122,7 +131,8 @@ async function handleInspectLegacy() {
 .list { list-style: none; margin: 0; padding: 6px 16px; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 12px 0; }
 .row + .row { border-top: 1px solid var(--border-subtle); }
-.row > button { flex-shrink: 0; }
+.row-actions { display: flex; gap: 8px; flex-shrink: 0; }
+.archive-badge { color: var(--text-secondary); font-size: var(--text-aux); font-weight: 500; }
 .info, .meta { min-width: 0; overflow-wrap: anywhere; }
 .info { display: grid; gap: 4px; }
 .meta { font-size: var(--text-aux); color: var(--text-secondary); }

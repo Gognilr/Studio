@@ -97,6 +97,44 @@ describe('Project entry points and receipt-driven persistence', () => {
     vi.restoreAllMocks();
   });
 
+  it('archives, finds and restores the same course from Library, and removes archived rows from Home', async () => {
+    const listCalls = invokeMock.mock.calls.filter(([cmd]) => cmd === 'project_list');
+    expect(listCalls[0]?.[1]).toEqual({ includeArchived: true });
+    await wrapper.get('.footer-left button').trigger('click');
+    invokeMock.mockResolvedValueOnce(ok('2026-12-23T12:00:00Z'));
+    await wrapper.get('.row-actions button:last-child').trigger('click');
+    await flushPromises();
+    expect(requests('project_set_archived')[0]).toMatchObject({ v: 1, project_id: 'course-A',
+      body: { archived: true, expected_update: opened.project.updated_at } });
+    expect(wrapper.find('.row').exists()).toBe(false);
+    expect(useStudioStore().projects).toHaveLength(0);
+    await wrapper.get('.chk input').setValue(true);
+    expect(wrapper.get('.archive-badge').text()).toBe('已归档');
+    expect(wrapper.get('.row-actions').text()).toBe('恢复');
+    invokeMock.mockResolvedValueOnce(ok('2026-12-23T12:01:00Z'));
+    await wrapper.get('.row-actions button').trigger('click');
+    await flushPromises();
+    expect(requests('project_set_archived')[1]).toMatchObject({ project_id: 'course-A',
+      body: { archived: false, expected_update: '2026-12-23T12:00:00Z' } });
+    expect(useStudioStore().projects.map(p => p.id)).toEqual(['course-A']);
+    expect(wrapper.get('.row-actions button').text()).toBe('打开');
+    expect(requests('project_open')).toHaveLength(0);
+  });
+
+  it('keeps the row active on a rejected archive and disables writes for a read-only library', async () => {
+    await wrapper.get('.footer-left button').trigger('click');
+    invokeMock.mockResolvedValueOnce(fail('PROJECT_BUSY'));
+    await wrapper.get('.row-actions button:last-child').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('.library-view [role="alert"]').text()).toContain('模拟写入失败');
+    expect(wrapper.find('.row').exists()).toBe(true);
+    expect(wrapper.find('.archive-badge').exists()).toBe(false);
+    const studio = useStudioStore();
+    studio.probe = { ...studio.probe!, read_only_store: true };
+    await flushPromises();
+    expect(wrapper.get('.row-actions button:last-child').attributes('disabled')).toBeDefined();
+  });
+
   async function openRecent() {
     await wrapper.get('.resume-row button').trigger('click');
     await flushPromises();

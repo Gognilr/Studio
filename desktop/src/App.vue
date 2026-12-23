@@ -79,7 +79,7 @@ function stepToIndex(step: CourseStage): number {
 }
 
 const leaving = ref(false);
-const opening = computed(() => session.parsing || studio.opening || leaving.value);
+const opening = computed(() => session.parsing || studio.opening || studio.updatingArchive || leaving.value);
 
 function resetProgress() {
   maxUnlockedIndex.value = 1;
@@ -167,6 +167,7 @@ async function handleEnterVoiceOnly() {
 function handleOpenLibrary() {
   if (opening.value) return;
   studio.openError = '';
+  studio.archiveNotice = '';
   session.dismissDuplicate();
   activeSurface.value = 'library';
 }
@@ -248,11 +249,11 @@ const footerConfig = computed(() => {
 
   if (activeSurface.value === 'library') {
     return {
-      statusText: `项目库共 ${studio.projects.length} 个项目（支持旧课白名单只读导入）`,
+      statusText: `${studio.projects.length} 个活动项目 · ${studio.libraryRows.length - studio.projects.length} 个已归档`,
       statusTone: 'normal' as const,
       backLabel: '返回起点',
       primaryLabel: '新建演示课程',
-      primaryDisabled: false,
+      primaryDisabled: opening.value,
       secondaryHint: null,
     };
   }
@@ -443,7 +444,10 @@ onMounted(async () => {
 
       <LibraryView
         v-else-if="activeSurface === 'library'"
-        :projects="studio.projects"
+        :projects="studio.libraryRows"
+        :read-only="Boolean(studio.probe?.read_only_store)"
+        :archive-notice="studio.archiveNotice"
+        @change-archive="studio.changeArchive"
         :opening="opening"
         :open-error="studio.openError"
         @resume="handleResumeProject"

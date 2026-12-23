@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
-import { isTauriRuntime, listProjects, openProject, probeRuntime } from '../ipc/client';
+import { computed, ref } from 'vue';
+import { isTauriRuntime, listProjects, openProject, probeRuntime, setProjectArchived } from '../ipc/client';
 import type {
   CourseStage,
   IpcErrorBody,
@@ -27,7 +27,10 @@ export const useStudioStore = defineStore('studio', () => {
     isTauriRuntime() ? 'tauri_webview' : 'browser_preview'
   );
   const probe = ref<RuntimeProbeResult | null>(null);
-  const projects = ref<ProjectSummary[]>([]);
+  const libraryRows = ref<ProjectSummary[]>([]);
+  const projects = computed(() => libraryRows.value.filter((p) => !p.archived_at));
+  const updatingArchive = ref(false);
+  const archiveNotice = ref('');
   const lastError = ref<IpcErrorBody | null>(null);
   const jobStreams = ref<Record<string, JobStreamState>>({});
 
@@ -37,7 +40,7 @@ export const useStudioStore = defineStore('studio', () => {
 
   function rememberProject(project: ProjectSummary) {
     listGeneration++;
-    projects.value = [project, ...projects.value.filter((p) => p.id !== project.id)];
+    libraryRows.value = [project, ...libraryRows.value.filter((p) => p.id !== project.id)];
   }
 
   async function loadProject(id: string) {
@@ -84,12 +87,36 @@ export const useStudioStore = defineStore('studio', () => {
   async function refreshProjects() {
     const ticket = ++listGeneration;
     try {
-      const res = await listProjects();
+      const res = await listProjects(true);
       if (ticket !== listGeneration) return;
-      if (res.ok) projects.value = res.data;
+      if (res.ok) libraryRows.value = res.data;
       else lastError.value = res.error;
     } catch (err) {
       if (ticket === listGeneration) openError.value = `读取项目库失败：${String(err)}`;
+    }
+  }
+
+  async function changeArchive(row: ProjectSummary, archive: boolean) {
+    if (updatingArchive.value || opening.value || probe.value?.read_only_store) return false;
+    updatingArchive.value = true;
+    archiveNotice.value = '';
+    openError.value = '';
+    try {
+      const res = await setProjectArchived(row, archive);
+      if (!res.ok) {
+        openError.value = res.error.message;
+        if (res.error.code === 'LIBRARY_CONFLICT') await refreshProjects();
+        return false;
+      }
+      archiveNotice.value = archive ? `已归档「${row.title}」。课程文件保留，可在「显示已归档」中恢复。` : `已恢复「${row.title}」到最近项目。`;
+      rememberProject({ ...row, updated_at: res.data, archived_at: archive ? res.data : null });
+      return true;
+    } catch {
+      openError.value = '无法确认归档状态，请刷新项目库后重试。';
+      await refreshProjects();
+      return false;
+    } finally {
+      updatingArchive.value = false;
     }
   }
 
@@ -128,6 +155,10 @@ export const useStudioStore = defineStore('studio', () => {
     runtimeMode,
     probe,
     projects,
+    libraryRows,
+    updatingArchive,
+    changeArchive,
+    archiveNotice,
     rememberProject,
     loadProject,
     opening,

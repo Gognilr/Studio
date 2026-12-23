@@ -3,8 +3,8 @@
 
 mod backup;
 pub mod legacy;
-pub mod voice_draft;
 mod snapshot;
+pub mod voice_draft;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use snapshot::{Access, Snapshot};
@@ -35,6 +35,10 @@ pub enum StoreError {
     ReadOnlyHigherSchema { found: i64, supported: i64 },
     #[error("FROZEN_REVISION: revision {0} is immutable; fork a new draft revision")]
     FrozenRevision(u32),
+    #[error("项目状态已经改变，请刷新项目库后重试。")]
+    LibraryConflict,
+    #[error("项目仍有未结束的任务，不能归档。")]
+    ProjectBusy,
     #[error("NOT_FOUND: {0}")]
     NotFound(String),
     #[error("IO error: {0}")]
@@ -544,6 +548,7 @@ impl StudioStore {
     pub async fn freeze_revision(&self, project_id: &str, rev: u32) -> Result<String, StoreError> {
         self.ensure_writable()?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::require_active(&mut tx, project_id).await?;
         let source = self
             .verified_snapshot(&mut tx, project_id, rev, Access::Recover)
             .await?;
@@ -567,6 +572,7 @@ impl StudioStore {
     pub async fn fork_revision(&self, project_id: &str, from_rev: u32) -> Result<u32, StoreError> {
         self.ensure_writable()?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::require_active(&mut tx, project_id).await?;
         let source = self
             .verified_snapshot(&mut tx, project_id, from_rev, Access::Recover)
             .await?;
@@ -660,14 +666,61 @@ impl StudioStore {
         Ok((draft, snapshot.receipt.draft_seq))
     }
 
-    pub async fn archive_project(&self, project_id: &str) -> Result<(), StoreError> {
+    async fn require_active(conn: &mut SqliteConnection, id: &str) -> Result<(), StoreError> {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND archived_at IS NULL)",
+        )
+        .bind(id)
+        .fetch_one(conn)
+        .await?;
+        if !active {
+            return Err(StoreError::LibraryConflict);
+        }
+        Ok(())
+    }
+
+    /// A reversible library flag, never a file move, deletion, or revision change.
+    /// The desktop passes the row timestamp it displayed, so a stale list cannot
+    /// archive a course that has since been edited or restored in another window.
+    pub async fn set_project_archived(
+        &self,
+        id: &str,
+        expected_update: Option<&str>,
+        archive: bool,
+    ) -> Result<String, StoreError> {
         self.ensure_writable()?;
-        let now = Utc::now().to_rfc3339();
-        sqlx::query("UPDATE projects SET archived_at = ?1, updated_at = ?1 WHERE id = ?2")
-            .bind(&now)
-            .bind(project_id)
-            .execute(&self.pool)
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if archive {
+            let busy: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE project_id=? AND ended_at IS NULL)",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
             .await?;
+            if busy {
+                return Err(StoreError::ProjectBusy);
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE projects SET archived_at=CASE WHEN ?1 THEN ?2 ELSE NULL END, updated_at=?2
+             WHERE id=?3 AND (archived_at IS NULL)=?1 AND (?4 IS NULL OR updated_at=?4)",
+        )
+        .bind(archive)
+        .bind(&now)
+        .bind(id)
+        .bind(expected_update)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() != 1 {
+            return Err(StoreError::LibraryConflict);
+        }
+        tx.commit().await?;
+        Ok(now)
+    }
+
+    pub async fn archive_project(&self, project_id: &str) -> Result<(), StoreError> {
+        self.set_project_archived(project_id, None, true).await?;
         Ok(())
     }
 }

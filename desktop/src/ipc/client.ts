@@ -234,11 +234,18 @@ export async function probeRuntime(options?: {
   };
 }
 
-export async function listProjects(): Promise<IpcResponse<ProjectSummary[]>> {
+export async function listProjects(includeArchived = false): Promise<IpcResponse<ProjectSummary[]>> {
   if (isTauriRuntime()) {
-    return invoke<IpcResponse<ProjectSummary[]>>('project_list');
+    return invoke<IpcResponse<ProjectSummary[]>>('project_list', { includeArchived });
   }
   return { ok: true, data: [], revision: null, draft_seq: null };
+}
+
+export async function setProjectArchived(row: ProjectSummary, archived: boolean): Promise<IpcResponse<string>> {
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke<IpcResponse<string>>('project_set_archived', {
+    req: makeRequest({ archived, expected_update: row.updated_at }, { project_id: row.id }),
+  });
 }
 
 export interface OpenProjectResult {

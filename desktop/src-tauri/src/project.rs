@@ -71,6 +71,8 @@ pub fn error<T>(err: StoreError) -> IpcResponse<T> {
         StoreError::ReadOnlyHigherSchema { .. } => "READ_ONLY_STORE",
         StoreError::FrozenRevision(_) => "FROZEN_REVISION",
         StoreError::NotFound(_) => "NOT_FOUND",
+        StoreError::LibraryConflict => "LIBRARY_CONFLICT",
+        StoreError::ProjectBusy => "PROJECT_BUSY",
         _ => "STORE_ERROR",
     };
     IpcResponse::failure(code, err.to_string(), code == "STORE_ERROR", None)

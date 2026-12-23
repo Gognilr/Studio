@@ -145,6 +145,13 @@ async fn higher_schema_version_opens_read_only_and_refuses_writes() {
     let reopened = StudioStore::open(dir.path()).await.unwrap();
     assert!(reopened.read_only);
     assert_eq!(reopened.schema_version, 99);
+    assert!(matches!(
+        reopened
+            .store
+            .set_project_archived("unused", Some("before"), true)
+            .await,
+        Err(StoreError::ReadOnlyHigherSchema { .. })
+    ));
 
     let initial = sample_draft("只读拒绝写入");
     let err = reopened
@@ -584,4 +591,59 @@ async fn migration_failure_rolls_back_all_ddl_and_preserves_existing_records() {
         "before-migration"
     );
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_restore_preserves_course_bytes_history_and_checks_stale_or_busy_rows() {
+    let (_dir, store, id, draft) = setup_project().await;
+    let orig = store.list_projects(false).await.unwrap().remove(0);
+    let dir = rev_dir(&store, &id);
+    let saved = fs::read(dir.join("draft.json")).unwrap();
+    let receipt = fs::read(dir.join("draft.receipt.json")).unwrap();
+
+    sqlx::query("INSERT INTO jobs (id,project_id,rev,kind,state,dedup_key,started_at) VALUES ('j',?,1,'render','queued','d','now')")
+        .bind(&id).execute(store.pool()).await.unwrap();
+    assert!(matches!(
+        store
+            .set_project_archived(&id, Some(&orig.updated_at), true)
+            .await,
+        Err(StoreError::ProjectBusy)
+    ));
+    sqlx::query("UPDATE jobs SET state='succeeded',ended_at='later' WHERE id='j'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let at = store
+        .set_project_archived(&id, Some(&orig.updated_at), true)
+        .await
+        .unwrap();
+    assert!(store.list_projects(false).await.unwrap().is_empty());
+    assert_eq!(
+        store.list_projects(true).await.unwrap()[0]
+            .archived_at
+            .as_deref(),
+        Some(at.as_str())
+    );
+    assert!(store.save_draft(&id, 1, 1, &draft).await.is_err());
+    assert!(store.freeze_revision(&id, 1).await.is_err());
+    assert!(store.fork_revision(&id, 1).await.is_err());
+    assert!(matches!(
+        store
+            .set_project_archived(&id, Some(&orig.updated_at), false)
+            .await,
+        Err(StoreError::LibraryConflict)
+    ));
+    store
+        .set_project_archived(&id, Some(&at), false)
+        .await
+        .unwrap();
+    let restored = store.list_projects(false).await.unwrap().remove(0);
+    assert_eq!(
+        (restored.id, restored.active_rev, restored.source_sha),
+        (id.clone(), orig.active_rev, orig.source_sha)
+    );
+    assert_eq!(store.load_verified_draft(&id, 1).await.unwrap(), (draft, 1));
+    assert_eq!(fs::read(dir.join("draft.json")).unwrap(), saved);
+    assert_eq!(fs::read(dir.join("draft.receipt.json")).unwrap(), receipt);
 }

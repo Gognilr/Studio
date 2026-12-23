@@ -346,8 +346,13 @@ async fn runtime_probe(
 #[tauri::command]
 async fn project_list(
     state: State<'_, Arc<AppState>>,
+    include_archived: Option<bool>,
 ) -> Result<IpcResponse<Vec<ProjectSummary>>, String> {
-    match state.store.list_projects(false).await {
+    match state
+        .store
+        .list_projects(include_archived.unwrap_or(false))
+        .await
+    {
         Ok(list) => Ok(IpcResponse::success(list, None, None)),
         Err(e) => Ok(IpcResponse::failure(
             "STORE_ERROR",
@@ -356,6 +361,42 @@ async fn project_list(
             Some("重试加载项目列表"),
         )),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveBody {
+    archived: bool,
+    expected_update: String,
+}
+
+#[tauri::command]
+async fn project_set_archived(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<ArchiveBody>,
+) -> Result<IpcResponse<String>, String> {
+    let Some(id) = req.project_id.as_deref().filter(|id| {
+        req.v == IPC_PROTOCOL_VERSION
+            && project::valid_id(id)
+            && !req.body.expected_update.is_empty()
+    }) else {
+        return Ok(IpcResponse::failure(
+            "INVALID_PROJECT",
+            "项目或列表版本无效",
+            false,
+            None,
+        ));
+    };
+    Ok(
+        match state
+            .store
+            .set_project_archived(id, Some(&req.body.expected_update), req.body.archived)
+            .await
+        {
+            Ok(at) => IpcResponse::success(at, None, None),
+            Err(e) => project::error(e),
+        },
+    )
 }
 
 #[tauri::command]
@@ -1080,6 +1121,7 @@ pub fn run() {
             voice_draft::voice_draft_save,
             runtime_probe,
             project_list,
+            project_set_archived,
             project_open,
             project_save_workspace,
             project_create,
