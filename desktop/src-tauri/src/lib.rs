@@ -2,6 +2,9 @@
 //! all 8 core Studio crates (domain, store, jobs, engine, models, director, media, export).
 
 mod delivery;
+mod render_inputs;
+mod render_worker;
+mod review_delivery;
 mod project;
 mod voice_draft;
 
@@ -532,11 +535,7 @@ async fn job_start(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<JobStartBody>,
 ) -> Result<IpcResponse<JobSnapshot>, String> {
-    let (response, event) = delivery::start(&state.jobs, req).await;
-    if let Some(ev) = event {
-        let _ = app.emit("studio://job", &ev);
-    }
-    Ok(response)
+    Ok(render_worker::start(&app, state.inner().clone(), req).await)
 }
 
 #[tauri::command]
@@ -732,6 +731,9 @@ fn import_deck(
                 return IpcResponse::failure("DECK_INDEX_FAILED", err, true, None);
             }
             render(&snapshot_dir, &parsed);
+            if let Err(err) = project::images::record_native_images(&snapshot_dir, &parsed) {
+                return IpcResponse::failure("DECK_IMAGE_INDEX_FAILED", err, true, None);
+            }
             project::images::attach(&snapshot_dir, &mut parsed, &Default::default());
             IpcResponse::success(parsed, None, None)
         }
@@ -936,6 +938,9 @@ async fn media_run_qc(
     receipts: State<'_, delivery::NativeReceipts>,
     req: IpcRequest<MachineQcBody>,
 ) -> Result<IpcResponse<QcReport>, String> {
+    if !review_delivery::matches_inputs(&state, &receipts, &req, &req.body.job_id).await {
+        return Ok(delivery::unavailable());
+    }
     Ok(delivery::recheck(&state.jobs, &receipts, req).await)
 }
 
@@ -945,6 +950,9 @@ async fn export_deliver_bundle(
     receipts: State<'_, delivery::NativeReceipts>,
     req: IpcRequest<ExportDeliverBody>,
 ) -> Result<IpcResponse<ExportDeliverResult>, String> {
+    if !review_delivery::matches_inputs(&state, &receipts, &req, &req.body.job_id).await {
+        return Ok(delivery::unavailable());
+    }
     Ok(delivery::export(&state.jobs, &receipts, &state.tokens, req).await)
 }
 
@@ -1104,6 +1112,7 @@ pub fn run() {
                 .expect("failed to open studio local SQLite store");
             let store = opened.store;
             let jobs = JobManager::new(store.clone());
+            app.manage(render_worker::WorkerState::initialize(&data_dir, &jobs, store.is_read_only()));
             app.manage(delivery::NativeReceipts::default());
             app.manage(Arc::new(AppState {
                 store,
@@ -1128,6 +1137,11 @@ pub fn run() {
             draft_save,
             job_start,
             job_events,
+            render_worker::job_control,
+            review_delivery::media_review_info,
+            review_delivery::media_open_candidate,
+            review_delivery::media_primary_review,
+            review_delivery::export_pick_dir,
             deck_snapshot,
             deck_import_bytes,
             deck_stage_image,

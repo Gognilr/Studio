@@ -12,19 +12,30 @@ impl JobManager {
         revision: u32,
         draft_seq: u32,
     ) -> Result<(JobSnapshot, Option<JobEvent>), JobError> {
-        self.claim_production(request_id, project_id, revision, draft_seq, false).await
+        self.claim_production(request_id, project_id, revision, draft_seq, false)
+            .await
     }
 
     /// Only the native executor calls this. An initial event is returned to exactly one
     /// caller; polling, double-clicks and replay never launch a second worker.
     pub async fn queue_production(
-        &self, request_id: &str, project_id: &str, revision: u32, draft_seq: u32
+        &self,
+        request_id: &str,
+        project_id: &str,
+        revision: u32,
+        draft_seq: u32,
     ) -> Result<(JobSnapshot, Option<JobEvent>), JobError> {
-        self.claim_production(request_id, project_id, revision, draft_seq, true).await
+        self.claim_production(request_id, project_id, revision, draft_seq, true)
+            .await
     }
 
     async fn claim_production(
-        &self, request_id: &str, project_id: &str, revision: u32, draft_seq: u32, worker: bool,
+        &self,
+        request_id: &str,
+        project_id: &str,
+        revision: u32,
+        draft_seq: u32,
+        worker: bool,
     ) -> Result<(JobSnapshot, Option<JobEvent>), JobError> {
         if self.store.is_read_only()
             || request_id.trim().is_empty()
@@ -90,9 +101,14 @@ impl JobManager {
                 "SELECT j.id FROM jobs j JOIN job_units u ON j.id=u.job_id AND u.stage='preflight'
                  AND u.unit_id='course' AND j.attempt=u.attempt
                  WHERE j.kind='full_render' AND j.project_id=?1 AND j.rev=?2 AND u.input_sha=?3
-                 AND j.ended_at IS NULL ORDER BY j.started_at DESC LIMIT 1")
-                .bind(project_id).bind(i64::from(revision)).bind(&input)
-                .fetch_optional(&mut *tx).await? {
+                 AND j.ended_at IS NULL ORDER BY j.started_at DESC LIMIT 1",
+            )
+            .bind(project_id)
+            .bind(i64::from(revision))
+            .bind(&input)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
                 tx.commit().await?;
                 return Ok((self.snapshot(&existing).await?, None));
             }
@@ -162,15 +178,27 @@ impl JobManager {
     /// a native child or retain a human signature. Close interrupted jobs with a real
     /// terminal event before accepting new work (inputs and completed units survive).
     pub async fn recover_orphaned_production(&self) -> Result<usize, JobError> {
-        if self.store.is_read_only() { return Ok(0); }
-        let ids = sqlx::query_scalar::<_,String>(
-            "SELECT id FROM jobs WHERE kind='full_render' AND ended_at IS NULL")
-            .fetch_all(self.store.pool()).await?;
+        if self.store.is_read_only() {
+            return Ok(0);
+        }
+        let ids = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM jobs WHERE kind='full_render' AND ended_at IS NULL",
+        )
+        .fetch_all(self.store.pool())
+        .await?;
         for id in &ids {
-            let events = self.events_after(id,0).await?;
-            let last=events.last();
-            self.record_event(id, "recovery", "failed", None, last.map_or(0,|e|e.done),
-                last.and_then(|e|e.total), "PRODUCTION_INTERRUPTED").await?;
+            let events = self.events_after(id, 0).await?;
+            let last = events.last();
+            self.record_event(
+                id,
+                "recovery",
+                "failed",
+                None,
+                last.map_or(0, |e| e.done),
+                last.and_then(|e| e.total),
+                "PRODUCTION_INTERRUPTED",
+            )
+            .await?;
         }
         Ok(ids.len())
     }

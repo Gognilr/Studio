@@ -1,11 +1,14 @@
-//! Native-only production boundary. A JS caller may request a preflight, fetch
+//! Native-only production boundary. A JS caller may request a worker, fetch
 //! persisted events, recheck a native result or select an authorized output
 //! token. It cannot supply file paths, hashes, decoder flags or signatures.
 use super::*;
+use std::collections::HashMap;
 use studio_export::{media_bundle_sha256, MachineReview, MediaPlan};
-use studio_jobs::{FileTokenPurpose, JobError};
+use studio_jobs::FileTokenPurpose;
+#[cfg(test)]
+use studio_jobs::JobError;
 
-fn scope<T>(req: &IpcRequest<T>) -> Option<(&str, u32, u32)> {
+pub(crate) fn scope<T>(req: &IpcRequest<T>) -> Option<(&str, u32, u32)> {
     let project = req.project_id.as_deref()?;
     let rev = req.base_revision?;
     let seq = req.draft_seq?;
@@ -16,7 +19,7 @@ fn scope<T>(req: &IpcRequest<T>) -> Option<(&str, u32, u32)> {
         && project::valid_id(&req.request_id))
     .then_some((project, rev, seq))
 }
-fn stale<T>() -> IpcResponse<T> {
+pub(crate) fn stale<T>() -> IpcResponse<T> {
     IpcResponse::failure(
         "REVISION_CONFLICT",
         "项目版本、草稿或任务不匹配，请重新检查制作条件。",
@@ -24,15 +27,16 @@ fn stale<T>() -> IpcResponse<T> {
         None,
     )
 }
-fn unavailable<T>() -> IpcResponse<T> {
+pub(crate) fn unavailable<T>() -> IpcResponse<T> {
     IpcResponse::failure(
         "FULL_RENDER_UNAVAILABLE",
-        "全课渲染尚未接入，没有可核验的成片及机器检查回执。",
+        "没有当前版本可核验的成片及机器检查回执，请先完成制作。",
         false,
         None,
     )
 }
 
+#[cfg(test)]
 pub async fn start(
     jobs: &JobManager,
     req: IpcRequest<JobStartBody>,
@@ -85,7 +89,7 @@ pub async fn events(
     }
     match jobs.events_after(job, after).await {
         Ok(events)
-            if events.len() as u64 == snapshot.last_seq - after
+            if events.len() as u64 >= snapshot.last_seq - after
                 && events.iter().enumerate().all(|(i, e)| {
                     e.v == IPC_PROTOCOL_VERSION
                         && e.project_id == id
@@ -100,22 +104,21 @@ pub async fn events(
     }
 }
 
-// This build has no trusted end-to-end producer. The registry starts empty on
-// every open. Neither a legacy sidecar nor any IPC can insert a candidate.
-// Until a native worker supplies a verified render AND a separate human review,
-// these commands must not infer a pass from the UI or from an old project.
+// Only the native worker may publish renders; a fresh process must rebuild or
+// verify actual candidates. Project data or a webview cannot restore approvals.
 #[derive(Default)]
-pub struct NativeReceipts(Mutex<Option<Render>>);
+pub struct NativeReceipts(pub(crate) Mutex<HashMap<String, Render>>);
 
-struct Render {
-    plan: MediaPlan,
-    files: Vec<(String, PathBuf)>,
-    probes: QcCheckInput,
-    machine: MachineReview,
-    primary: Option<PrimaryReviewAttestation>,
+pub(crate) struct Render {
+    pub plan: MediaPlan,
+    pub files: Vec<(String, PathBuf)>,
+    pub probes: QcCheckInput,
+    pub machine: MachineReview,
+    pub primary: Option<PrimaryReviewAttestation>,
+    pub opened: bool,
 }
 impl Render {
-    fn check(&self, id: &str, rev: u32, seq: u32, job: &str) -> Option<QcReport> {
+    pub(crate) fn check(&self, id: &str, rev: u32, seq: u32, job: &str) -> Option<QcReport> {
         let p = &self.plan;
         let q = &self.machine;
         if p.project_id != id
@@ -175,7 +178,7 @@ impl Render {
     }
 }
 
-async fn current<'a, T>(
+pub(crate) async fn current<'a, T>(
     jobs: &JobManager,
     req: &'a IpcRequest<T>,
     job: &str,
@@ -197,10 +200,17 @@ pub async fn recheck(
     let Ok(mut guard) = receipts.0.lock() else {
         return unavailable();
     };
-    let Some(render) = guard.as_mut().filter(|r| r.plan.job_id == *job) else {
+    let Some(render) = guard.get_mut(job) else {
         return unavailable();
     };
-    render.primary = None; // no previous sign-off survives an explicit recheck
+    render.primary = None;
+    render.opened = false;
+    render.machine.receipt_id = format!(
+        "qc-{}-{}",
+        job,
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    );
+    // Previous playback and sign-off cannot satisfy this explicit recheck.
     match render.check(id, rev, seq, job) {
         Some(report) => IpcResponse::success(report, Some(rev), Some(seq)),
         None => IpcResponse::failure(
@@ -225,7 +235,7 @@ pub async fn export(
     let Ok(mut guard) = receipts.0.lock() else {
         return unavailable();
     };
-    let Some(render) = guard.as_mut().filter(|r| r.plan.job_id == *job) else {
+    let Some(render) = guard.get_mut(job) else {
         return unavailable();
     };
     if render.check(id, rev, seq, job).is_none() {
