@@ -101,6 +101,26 @@ fn real_media_must_match_a_separate_review_before_export() {
         chapter_ids: vec![1, 2],
         scene_ids: units.iter().map(|s| s.id.clone()).collect(),
     };
+    let cues = studio_media::sample_stream::timeline(
+        &output.srt_content,
+        &plan.scene_ids,
+        &output.review_points,
+        output.duration_ms,
+    )
+    .unwrap();
+    assert_eq!(
+        cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        vec!["合成字幕甲", "合成字幕乙"]
+    );
+    assert_eq!(cues[1].scene_id, "u2");
+    assert!(cues[1].start_ms >= 500 && cues[1].end_ms <= output.duration_ms);
+    let peaks = studio_media::sample_stream::peaks(&bin, course, output.duration_ms).unwrap();
+    assert!((20..=720).contains(&peaks.len()) && peaks.iter().all(|v| (0.0..=1.0).contains(v)));
+    assert!(peaks.iter().any(|v| *v >= 0.95));
+    assert!(
+        peaks.iter().any(|v| *v < 0.05),
+        "the real silence between the tones should survive decoding"
+    );
     let q = run_machine_qc(&QcCheckInput {
         expected_plan_sha256: plan.course_plan_sha256.clone(),
         actual_plan_sha256: plan.course_plan_sha256.clone(),

@@ -43,7 +43,7 @@ pub enum CollisionPolicy {
 }
 
 /// Taken from the frozen course, never inferred from the number of selected files.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaPlan {
     pub project_id: String,
     pub revision: u32,
@@ -54,7 +54,7 @@ pub struct MediaPlan {
     pub scene_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MachineReview {
     pub receipt_id: String,
     pub media_bundle_sha256: String,

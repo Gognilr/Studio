@@ -620,6 +620,29 @@ export interface SampleRenderResult {
   scene_ids: string[];
   duration_ms: number;
 }
+export interface SampleCue { scene_id: string; text: string; start_ms: number; end_ms: number; }
+export interface SampleStreamInfo {
+  job_id: string;
+  bytes: number;
+  sha256: string;
+  duration_ms: number;
+  cues: SampleCue[];
+  peaks: number[];
+}
+export interface SampleStreamChunk { job_id: string; offset: number; bytes_base64: string; }
+export function fetchSampleStreamInfo(lock: ProductionLock, job_id: string) {
+  return mediaCommand<SampleStreamInfo>('media_sample_stream_info', lock, { job_id });
+}
+export function readSampleStreamChunk(lock: ProductionLock, job_id: string, offset: number) {
+  return mediaCommand<SampleStreamChunk>('media_sample_read_chunk', lock, { job_id, offset });
+}
+export interface ProjectResumeMedia {
+  sample: SampleRenderResult | null;
+  production: JobSnapshotResult | null;
+}
+export function resumeProjectMedia(lock: ProductionLock) {
+  return mediaCommand<ProjectResumeMedia>('project_resume_media', lock, {});
+}
 export function makeNativeSample(lock: ProductionLock, extra_ids: string[]) {
   return mediaCommand<SampleRenderResult>('media_make_sample', lock, { extra_ids });
 }

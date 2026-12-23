@@ -26,3 +26,5 @@ pub use speech::{
 };
 
 pub mod motion;
+pub mod protected_cache;
+pub mod sample_stream;

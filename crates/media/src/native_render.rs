@@ -45,7 +45,7 @@ pub struct RenderedCourse {
     pub srt_content: String,
     pub duration_ms: u64,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ReviewPoint {
     pub label: String,
     pub time_ms: u64,
@@ -97,6 +97,41 @@ type CacheIndex = BTreeMap<(PathBuf, String), (PathBuf, String)>;
 static TRUSTED_CACHE: OnceLock<Mutex<CacheIndex>> = OnceLock::new();
 fn cache_index() -> &'static Mutex<CacheIndex> {
     TRUSTED_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+const CLIP_SEAL_DOMAIN: &[u8] = b"Studio-native-clip-v1";
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProtectedClip {
+    key: String,
+    filename: String,
+    digest: String,
+}
+fn restored_clip(cache: &Path, key: &str) -> Option<(PathBuf, String)> {
+    for entry in fs::read_dir(cache).ok()?.flatten().take(10_000) {
+        let path = entry.path();
+        let name = path.file_name()?.to_str()?;
+        if !name.starts_with(key) || !name.ends_with(".protected") {
+            continue;
+        }
+        let Some(data) = crate::protected_cache::read_bounded(&path, 1024 * 1024)
+            .and_then(|b| crate::protected_cache::open(CLIP_SEAL_DOMAIN, &b))
+        else {
+            continue;
+        };
+        let Ok(r) = serde_json::from_slice::<ProtectedClip>(&data) else {
+            continue;
+        };
+        if r.key != key
+            || r.filename != name.trim_end_matches(".protected").to_owned() + ".mkv"
+            || r.digest.len() != 64
+        {
+            continue;
+        }
+        let p = cache.join(&r.filename);
+        if p.canonicalize().ok().as_ref() == Some(&p) && sha(&p).ok().as_ref() == Some(&r.digest) {
+            return Some((p, r.digest));
+        }
+    }
+    None
 }
 struct RunDir {
     path: PathBuf,
@@ -629,7 +664,12 @@ pub fn render_course(
         ));
         let clip = dir.join(format!("unit-{i:06}.mkv"));
         let cache_id = (cache.clone(), key.clone());
-        let remembered = cache_index().lock().map_err(err)?.get(&cache_id).cloned();
+        let remembered = cache_index()
+            .lock()
+            .map_err(err)?
+            .get(&cache_id)
+            .cloned()
+            .or_else(|| restored_clip(&cache, &key));
         let reuse = if let Some((entry, digest)) = remembered {
             if sha(&entry).ok().as_ref() == Some(&digest) {
                 fs::copy(&entry, &clip).map_err(err)?;
@@ -727,6 +767,18 @@ pub fn render_course(
                 return Err("cache write verification failed".into());
             }
             write_new(&receipt, digest.as_bytes())?;
+            // Legacy SHA sidecar remains diagnostic only, never grants authority.
+            let record = ProtectedClip {
+                key: key.clone(),
+                filename: format!("{cache_name}.mkv"),
+                digest: digest.clone(),
+            };
+            if let Some(sealed) = crate::protected_cache::seal(
+                CLIP_SEAL_DOMAIN,
+                &serde_json::to_vec(&record).map_err(err)?,
+            ) {
+                let _ = write_new(&cache.join(format!("{cache_name}.protected")), &sealed);
+            }
             cache_index()
                 .lock()
                 .map_err(err)?
@@ -933,6 +985,31 @@ mod tests {
         s.cues.clear();
         assert!(validate_cues(&s, None).is_err());
     }
+    #[test]
+    fn cross_process_lookup_requires_os_protection_and_exact_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().canonicalize().unwrap();
+        let name = "test-count";
+        let path = cache.join(format!("{name}.mkv"));
+        fs::write(&path, b"synthetic artifact").unwrap();
+        let record = ProtectedClip {
+            key: "test".into(),
+            filename: format!("{name}.mkv"),
+            digest: sha(&path).unwrap(),
+        };
+        let payload = serde_json::to_vec(&record).unwrap();
+        let tag = cache.join(format!("{name}.protected"));
+        fs::write(&tag, &payload).unwrap();
+        assert!(restored_clip(&cache, "test").is_none());
+        if let Some(sealed) = crate::protected_cache::seal(CLIP_SEAL_DOMAIN, &payload) {
+            fs::write(&tag, sealed).unwrap();
+            assert_eq!(restored_clip(&cache, "test").unwrap().0, path);
+            assert!(restored_clip(&cache, "other").is_none());
+            fs::write(&path, b"modified valid file").unwrap();
+            fs::write(path.with_extension("sha256"), sha(&path).unwrap()).unwrap();
+            assert!(restored_clip(&cache, "test").is_none());
+        }
+    }
     // Run with installed native binaries (no mock). Linux default is used by cloud CI;
     // Windows can supply absolute pinned paths through STUDIO_TEST_FFMPEG/FFPROBE.
     #[test]
@@ -963,7 +1040,12 @@ mod tests {
         let info = probe(&p, full).unwrap();
         assert_eq!(info["chapters"].as_array().unwrap().len(), 2);
         let cache = root.join("work/native-unit-cache");
-        assert_eq!(fs::read_dir(&cache).unwrap().count(), 4);
+        let files_per_clip = if crate::protected_cache::seal(CLIP_SEAL_DOMAIN, b"test").is_some() {
+            3
+        } else {
+            2
+        };
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 2 * files_per_clip);
         // Cancel before second scene; verified first clip cache remains unchanged.
         let e = render_course(&root.join("work"), &f, &p, &[a.clone(), b.clone()], |i| {
             if i == 1 {
@@ -974,7 +1056,7 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(e, "cancelled");
-        assert_eq!(fs::read_dir(&cache).unwrap().count(), 4);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 2 * files_per_clip);
         assert_eq!(fs::read_dir(root.join("work")).unwrap().count(), 2); // cache + successful run; cancelled dir removed
                                                                          // Fabricating a sidecar hash cannot authorize a locally modified clip.
         let forged = cache_index()
@@ -997,11 +1079,11 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(fs::read_dir(&cache).unwrap().count(), 6);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 3 * files_per_clip);
         a.narration = "新讲稿。".into();
         a.cues[0].text = "新讲稿。".into();
         let _ = render_course(&root.join("work"), &f, &p, &[a, b], |_| Ok(())).unwrap();
-        assert_eq!(fs::read_dir(&cache).unwrap().count(), 8);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 4 * files_per_clip);
         fs::remove_dir_all(root).unwrap();
     }
 }

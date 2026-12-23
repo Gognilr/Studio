@@ -2,10 +2,12 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { fetchReviewScene, type ReviewSceneFrame } from '../ipc/client';
 import { useEditorStore } from '../stores/editor';
+import { useImportSessionStore } from '../stores/session';
 import { useProductionStore } from '../stores/production';
 
 const prod = useProductionStore();
 const editor = useEditorStore();
+const session = useImportSessionStore();
 function sceneLabel(id: string) {
   const unit = editor.units.find(u => u.id === id);
   return unit ? `第 ${unit.page} 页 · ${id} · ${unit.narration}` : id;
@@ -102,6 +104,7 @@ function sceneKindLabel(kind: string): string {
         <div>
           <h1 id="review-heading" class="step-title">检查与交付复核</h1>
           <p class="review-sub">当前候选机检已通过。请在系统播放器连续观看、聆听完整成片，并按场景逐项复核。提交后还需在本机弹出的独立确认框中签署。</p>
+          <p v-if="!session.canSynthesizeVoice" class="review-sub">本机已核验原有成片的查看和复核权限；这不代表当前已授权新配音。重新制作须另行导入讲师录音。</p>
         </div>
         <div class="review-header-actions">
           <button type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.playNativeCandidate()">打开候选成片</button>

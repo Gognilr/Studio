@@ -3522,6 +3522,7 @@ dependencies = [
  "studio-store",
  "tauri",
  "tauri-build",
+ "tempfile",
  "tokio",
  "uuid",
 ]

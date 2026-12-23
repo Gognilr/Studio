@@ -38,7 +38,7 @@ pub(crate) async fn matches_inputs<T>(
         .ok()
         .and_then(|m| m.get(job).map(|x| x.plan.course_plan_sha256.clone()));
     if let Some(d) = binding {
-        render_inputs::validate_source(state, p, r, s, &d)
+        render_inputs::validate_playback_source(state, p, r, s, &d)
             .await
             .is_ok()
     } else {

@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ReviewView from '../views/ReviewView.vue';
+import { useImportSessionStore } from '../stores/session';
 import { useEditorStore } from '../stores/editor';
 import { useProductionStore } from '../stores/production';
 
@@ -16,6 +17,10 @@ const frames = [
 async function fixture(){
   const editor=useEditorStore(),prod=useProductionStore();
   editor.loadStressFixture(3);
+  const session=useImportSessionStore();
+  session.speakers=[{id:'fixture-speaker',name:'虚构讲师',role:'虚构',authorized:true,referenceText:'虚构参考句',noiseWarning:false,sampleDurationMs:4000,speakerRev:1}];
+  session.selectedSpeakerId='fixture-speaker';
+  editor.saveState='saved';
   for(const u of editor.units)u.reviewed=true;
   editor.projectId=lock.project_id;
   editor.activeRevision=lock.base_revision;

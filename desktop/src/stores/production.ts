@@ -12,7 +12,7 @@ import {
   fetchJobEvents, controlJob, runMachineQc, fetchMediaReview, openMediaCandidate, submitMediaReview, pickExportDir, deliverExportBundle,
   type MediaReviewInfo, type ExportDeliverResult,
   startJob,
-  type ProductionLock,
+  type ProductionLock, type JobSnapshotResult,
 } from '../ipc/client';
 
 export type ProductionRunState =
@@ -101,7 +101,8 @@ export const useProductionStore = defineStore('production', () => {
     exportCompleted.value = false;
     lastExportTargetDir.value = null;
   }
-  const canStartNative = computed(() => !isDemo.value && !isActiveJob.value && (!activeJobId.value || nativeTerminal.value));
+  const canAdoptNative = computed(() => !isDemo.value && !isActiveJob.value && (!activeJobId.value || nativeTerminal.value));
+  const canStartNative = computed(() => canAdoptNative.value && session.canSynthesizeVoice);
   function stopPolling() { if (timer !== undefined) clearTimeout(timer); timer = undefined; }
   watch(currentLock, (valid) => {
     if (!valid && nativeLock.value) {
@@ -263,6 +264,26 @@ export const useProductionStore = defineStore('production', () => {
     }
   }
 
+  async function restoreBackendJob(lock: ProductionLock, job: JobSnapshotResult): Promise<boolean> {
+    if (session.demoMode || demoProject.value || !canAdoptNative.value ||
+        editor.hasUnsavedChanges || editor.readOnly || session.sourceMissing || editor.unreviewedCount > 0 ||
+        lock.project_id !== editor.projectId || lock.base_revision !== editor.activeRevision || lock.draft_seq !== editor.draftSeq ||
+        job.project_id !== lock.project_id || job.revision !== lock.base_revision || job.kind !== 'full_render' ||
+        !job.job_id || !Number.isSafeInteger(job.last_seq) || job.last_seq < 1 ||
+        !['queued','running','pausing','paused','interrupted','low_disk','succeeded'].includes(job.state)) return false;
+    // Never start a new production or trust stale list-stage labels while reopening.
+    resetForProject(false);
+    const epoch = projectEpoch;
+    nativeLock.value = { ...lock };
+    activeJobId.value = job.job_id;
+    state.value = 'checking';
+    currentStage.value = '正在恢复当前版本的本机制作任务';
+    // Read the entire validated event prefix. Completed jobs re-run native QC
+    // to invalidate the old sign-off, then require a fresh independent review.
+    await pollJob(epoch, job.job_id, job);
+    return current(epoch, job.job_id);
+  }
+
   async function verifyNativeCandidate(epoch = projectEpoch, jobId = activeJobId.value ?? ''): Promise<boolean> {
     if (!jobId || !current(epoch, jobId) || !nativeSucceeded.value || nativeBusy.value) return false;
     const lock = nativeLock.value!;
@@ -280,7 +301,7 @@ export const useProductionStore = defineStore('production', () => {
       if (!info.ok) throw new Error(info.error.message);
       const r = info.data;
       if (!validAck(info, lock) || r.job_id !== jobId || !r.qc_receipt_id ||
-          typeof r.reviewed !== 'boolean' || !Array.isArray(r.scene_ids) || !r.scene_ids.length ||
+          r.reviewed !== false || !Array.isArray(r.scene_ids) || !r.scene_ids.length ||
           r.scene_ids.some(id => typeof id !== 'string' || !id) || new Set(r.scene_ids).size !== r.scene_ids.length) {
         throw new Error('未取得当前成片的机检与场景回执。');
       }
@@ -636,7 +657,7 @@ export const useProductionStore = defineStore('production', () => {
     exportedFileName,
     lastExportTargetDir,
     isActiveJob,
-    startBackendJob,
+    startBackendJob, restoreBackendJob,
     startSimulation,
     advanceSimulatedStep,
     requestSafePause,

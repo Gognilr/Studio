@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { useProductionStore } from '../stores/production';
+import { useImportSessionStore } from '../stores/session';
 
 const prod = useProductionStore();
+const session = useImportSessionStore();
 const showDetails = ref(false);
 const nativeStateLabel = computed(() => ({
   idle:'待制作', checking:'准备中', blocked:'待处理', running:'制作中', pausing:'暂停中',
@@ -38,6 +40,7 @@ const progressPercent = computed(() => {
       </div>
       <p v-if="prod.nativeBusy" role="status">正在等待本机核验回执…</p>
       <p v-if="prod.lastBackendError" class="backend-alert" role="alert">{{ prod.lastBackendError }}</p>
+      <p v-if="!session.canSynthesizeVoice" class="muted">当前没有新制配音授权。已核验的原有成片仍可复核；如需重新制作，请在声音中心另行导入并授权讲师录音。</p>
       <div class="control-row">
         <button v-if="['idle','blocked','cancelled'].includes(prod.state) && prod.canStartNative" type="button" class="btn-primary" :disabled="prod.isActiveJob" @click="prod.startBackendJob()">
           {{ prod.state === 'idle' ? '开始全课制作' : '重新制作' }}

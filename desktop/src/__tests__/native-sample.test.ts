@@ -49,6 +49,70 @@ describe('native representative sample',()=>{
    expect(await sample.prepare([])).toBe(false);
    expect(invoke).toHaveBeenCalledTimes(1);
  });
+ it('restores only scoped saved native sample and finished job after fresh QC, never starts new job or restores old sign-off',async()=>{
+   const {editor,sample,session,ids}=fixture();
+   const prod=useProductionStore();
+   const lock={project_id:'project-1',base_revision:3,draft_seq:9};
+   expect(sample.restore({...lock,draft_seq:8},{job_id:'old-sample',scene_ids:ids,duration_ms:5000})).toBe(false);
+   expect(sample.restore(lock,{job_id:'sample1',scene_ids:ids,duration_ms:5000})).toBe(true);
+   const job={job_id:'render1',project_id:lock.project_id,revision:3,kind:'full_render',state:'succeeded',attempt:1,last_seq:1,error_code:null};
+   invoke.mockResolvedValueOnce(ack([{v:1,job_id:'render1',project_id:lock.project_id,revision:3,seq:1,stage:'completion',status:'succeeded',done:3,total:3}]))
+     .mockResolvedValueOnce(ack({passed:true,checked_units:3,next_state:'review'}))
+     .mockResolvedValueOnce(ack({job_id:'render1',qc_receipt_id:'new-qc',scene_ids:ids,reviewed:false}));
+   expect(await prod.restoreBackendJob(lock,job)).toBe(true);
+   expect(invoke.mock.calls.map(call=>call[0])).toEqual(['job_events','media_run_qc','media_review_info']);
+   expect(prod.canReview).toBe(true);
+   expect(prod.canExportNative).toBe(false);
+   expect(prod.nativeSceneChecks).toEqual([]);
+   editor.draftSeq=10;
+   expect(sample.playable).toBe(false);
+   expect(prod.canReview).toBe(false);
+   session.selectedSpeakerId=null;
+   expect(await prod.restoreBackendJob({...lock,draft_seq:10},job)).toBe(false);
+ });
+ it('restores existing media after restart with no synthesis authorization, but cannot produce; stale draft and missing source still deny',async()=>{
+   const {editor,session,sample,ids}=fixture();
+   const prod=useProductionStore();
+   session.selectedSpeakerId=null;
+   editor.saveState='saved';
+   const lock={project_id:'project-1',base_revision:3,draft_seq:9};
+   const saved={job_id:'sample-existing',scene_ids:ids,duration_ms:5000};
+   expect(session.canSynthesizeVoice).toBe(false);
+   expect(sample.eligible).toBe(false);
+   expect(sample.restore(lock,saved)).toBe(true);
+   expect(sample.playable).toBe(true);
+   expect(await sample.prepare([])).toBe(false);
+   expect(await prod.startBackendJob()).toBe(false);
+   expect(invoke).not.toHaveBeenCalled();
+   invoke.mockResolvedValueOnce(ack(true));
+   expect(await sample.replay()).toBe(true);
+   const job={job_id:'render-existing',project_id:lock.project_id,revision:3,kind:'full_render',state:'succeeded',attempt:1,last_seq:1,error_code:null};
+   invoke.mockResolvedValueOnce(ack([{v:1,job_id:job.job_id,project_id:lock.project_id,revision:3,seq:1,stage:'completion',status:'succeeded',done:3,total:3}]))
+     .mockResolvedValueOnce(ack({passed:true,checked_units:3,next_state:'review'}))
+     .mockResolvedValueOnce(ack({job_id:job.job_id,qc_receipt_id:'new-qc',scene_ids:ids,reviewed:false}));
+   expect(await prod.restoreBackendJob(lock,job)).toBe(true);
+   expect(prod.canReview).toBe(true);
+   expect(prod.canStartNative).toBe(false);
+   expect(prod.canExportNative).toBe(false);
+   invoke.mockResolvedValueOnce(ack(true));
+   await prod.playNativeCandidate();
+   expect(prod.candidateOpened).toBe(true);
+   for(const id of ids) prod.toggleNativeScene(id);
+   invoke.mockResolvedValueOnce(ack(true)).mockResolvedValueOnce(ack({job_id:job.job_id,qc_receipt_id:'new-qc',scene_ids:ids,reviewed:true}));
+   expect(await prod.confirmNativeReview('测试审核人',true,true)).toBe(true);
+   expect(prod.canExportNative).toBe(true);
+   expect(session.canSynthesizeVoice).toBe(false);
+   expect(await prod.startBackendJob()).toBe(false);
+   session.sourceMissing=true;
+   expect(sample.playable).toBe(false);
+   expect(prod.canReview).toBe(false);
+   expect(sample.restore(lock,saved)).toBe(false);
+   expect(await prod.restoreBackendJob(lock,job)).toBe(false);
+   session.sourceMissing=false;
+   editor.draftSeq=10;
+   expect(sample.restore(lock,saved)).toBe(false);
+   expect(await prod.restoreBackendJob(lock,job)).toBe(false);
+ });
  it('explicitly switches only selected nonneutral segment to authorized neutral and invalidates audio and review',()=>{
    const {editor,session}=fixture();
    const first=editor.units[0]!,second=editor.units[1]!;
