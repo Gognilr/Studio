@@ -6,6 +6,7 @@ pub mod audio_export;
 pub mod layout;
 pub mod native_render;
 pub mod qc;
+pub mod quiz_card;
 pub mod sample;
 pub mod speech;
 
