@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import type { DemoSlideMeta } from '../../fixtures/demoCourse';
 
 const props = defineProps<{
@@ -7,6 +7,7 @@ const props = defineProps<{
   selectedPage: number;
   mode: 'script' | 'sample';
   unitCountByPage: Record<number, number>;
+  reviewedCountByPage?: Record<number, number>;
 }>();
 
 const emit = defineEmits<{
@@ -14,7 +15,28 @@ const emit = defineEmits<{
   generateSampleForPage: [page: number];
 }>();
 
+const listRef = ref<HTMLElement | null>(null);
 const totalPages = computed(() => props.slides.length);
+
+function pageReviewState(page: number) {
+  const total = props.unitCountByPage[page] ?? 0;
+  const reviewed = props.reviewedCountByPage?.[page] ?? 0;
+  const done = total > 0 && reviewed >= total;
+  const partial = total > 0 && reviewed > 0 && reviewed < total;
+  return { total, reviewed, done, partial };
+}
+
+watch(
+  () => props.selectedPage,
+  async () => {
+    await nextTick();
+    const active = listRef.value?.querySelector<HTMLElement>('.slide-item.active');
+    if (active && typeof active.scrollIntoView === 'function') {
+      active.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  },
+  { flush: 'post' }
+);
 </script>
 
 <template>
@@ -24,12 +46,15 @@ const totalPages = computed(() => props.slides.length);
       <span class="rail-count tabular-nums">{{ selectedPage }} / {{ totalPages }}</span>
     </div>
 
-    <ul class="slide-list" role="listbox" aria-label="选择幻灯片页码">
+    <ul ref="listRef" class="slide-list" role="listbox" aria-label="选择幻灯片页码">
       <li
         v-for="slide in slides"
         :key="slide.page"
         class="slide-item"
-        :class="{ active: slide.page === selectedPage }"
+        :class="{
+          active: slide.page === selectedPage,
+          'is-reviewed': pageReviewState(slide.page).done,
+        }"
       >
         <button
           type="button"
@@ -57,7 +82,20 @@ const totalPages = computed(() => props.slides.length);
           </div>
           <div class="thumb-caption" :title="slide.title">{{ slide.title }}</div>
           <div class="thumb-meta tabular-nums">
-            {{ unitCountByPage[slide.page] ?? 0 }} 句
+            <template v-if="mode === 'script' && pageReviewState(slide.page).done">
+              <span class="meta-done">✓ 已核完（{{ pageReviewState(slide.page).total }} 句）</span>
+            </template>
+            <template v-else-if="mode === 'script' && pageReviewState(slide.page).partial">
+              <span class="meta-partial">
+                已核 {{ pageReviewState(slide.page).reviewed }}/{{ pageReviewState(slide.page).total }} 句
+              </span>
+            </template>
+            <template v-else-if="mode === 'script' && pageReviewState(slide.page).total > 0">
+              <span>{{ pageReviewState(slide.page).total }} 句 · 待核</span>
+            </template>
+            <template v-else>
+              {{ unitCountByPage[slide.page] ?? 0 }} 句
+            </template>
           </div>
         </button>
 
@@ -170,6 +208,20 @@ const totalPages = computed(() => props.slides.length);
 .thumb-meta {
   font-size: 11px;
   color: var(--text-secondary);
+}
+
+.meta-done {
+  color: var(--status-ok);
+  font-weight: 600;
+}
+
+.meta-partial {
+  color: var(--accent-primary);
+  font-weight: 500;
+}
+
+.slide-item.is-reviewed:not(.active) {
+  opacity: 0.85;
 }
 
 .regen-btn {

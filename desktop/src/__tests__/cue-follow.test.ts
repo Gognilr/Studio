@@ -62,21 +62,58 @@ describe('cue list follows current page without taking focus', () => {
     expect(wrapper.get('.cue-card.active .cue-id').text()).toContain('P1 ');
   });
 
-  it('keyboard focus on a different cue selects it without stealing its caret or breaking IME', async () => {
+  it('expands clicked collapsed cue without breaking IME input', async () => {
     const { wrapper, editor } = setup();
-    const field = wrapper.findAll('textarea')[1]!;
-    const original = editor.units[0]!.narration;
-    const before = editor.units[1]!.narration;
-    field.element.focus();
+    // Only the active card renders a textarea; other cards are collapsed summaries
+    expect(wrapper.findAll('textarea')).toHaveLength(1);
+    const secondCard = wrapper.findAll('.cue-card')[1]!;
+    expect(secondCard.classes()).toContain('collapsed');
+    await secondCard.trigger('click');
     await nextTick();
     expect(editor.selectedUnitId).toBe(editor.units[1]!.id);
+    expect(editor.selectedPage).toBe(editor.units[1]!.page);
+
+    const field = wrapper.get('.cue-card.active textarea');
+    const original = editor.units[0]!.narration;
+    const before = editor.units[1]!.narration;
+    (field.element as HTMLTextAreaElement).focus();
     await field.trigger('compositionstart');
-    field.element.value = '输入';
+    (field.element as HTMLTextAreaElement).value = '输入';
     await field.trigger('input');
     expect(editor.units[1]!.narration).toBe(before);
     await field.trigger('compositionend');
     expect(editor.units[1]!.narration).toBe('输入');
     expect(editor.units[0]!.narration).toBe(original);
     expect(document.activeElement).toBe(field.element);
+  });
+
+  it('collapses reviewed cue, auto-advances to next unreviewed cue and syncs page', async () => {
+    const { wrapper, editor } = setup();
+    const first = editor.units[0]!;
+    const second = editor.units[1]!;
+    first.reviewed = false;
+    second.reviewed = false;
+    editor.selectUnit(first.id);
+    await nextTick();
+
+    const reviewBtn = wrapper.get('.cue-card.active .review-btn');
+    await reviewBtn.trigger('click');
+    await nextTick();
+
+    expect(first.reviewed).toBe(true);
+    expect(editor.selectedUnitId).toBe(second.id);
+    expect(editor.selectedPage).toBe(second.page);
+    expect(wrapper.findAll('.cue-card')[0]!.classes()).toContain('collapsed');
+    expect(wrapper.findAll('.cue-card')[0]!.classes()).toContain('reviewed');
+    expect(wrapper.findAll('.cue-card')[1]!.classes()).toContain('active');
+
+    // Selecting a page with mixed review states focuses its first unreviewed unit
+    const samePageUnit = editor.units.find((u) => u.page === first.page && u.id !== first.id);
+    if (samePageUnit) {
+      samePageUnit.reviewed = false;
+      editor.selectPage(first.page);
+      await nextTick();
+      expect(editor.selectedUnitId).toBe(samePageUnit.id);
+    }
   });
 });

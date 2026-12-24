@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import type { DemoSlideMeta } from '../../fixtures/demoCourse';
+import type { DemoSlideMeta, DemoUnitExtended } from '../../fixtures/demoCourse';
 import { useEditorStore } from '../../stores/editor';
 import { useImportSessionStore } from '../../stores/session';
 
@@ -22,18 +22,24 @@ const listScrollRef = ref<HTMLElement | null>(null);
 const scrollTop = ref(0);
 const isComposing = ref(false);
 const showSourceNotes = ref(false);
+const hideReviewed = ref(false);
 
 // Simple windowing for long lessons (155+ units) while keeping selected unit always reachable
-const rowEstimate = ref(128);
+const rowEstimate = ref(64);
 const VIEWPORT_ROWS = 14;
 
+const displayUnits = computed(() => {
+  if (!hideReviewed.value) return editor.units;
+  return editor.units.filter((u) => !u.reviewed || u.id === editor.selectedUnitId);
+});
+
 const activeUnitIndex = computed(() =>
-  editor.units.findIndex((u) => u.id === editor.selectedUnitId)
+  displayUnits.value.findIndex((u) => u.id === editor.selectedUnitId)
 );
 
 const visibleRange = computed(() => {
-  const total = editor.units.length;
-  if (total <= 30) {
+  const total = displayUnits.value.length;
+  if (total <= 20) {
     return { start: 0, end: total };
   }
   const first = Math.floor(scrollTop.value / rowEstimate.value) - 3;
@@ -42,27 +48,77 @@ const visibleRange = computed(() => {
   return { start, end };
 });
 
-const visibleUnits = computed(() =>
-  editor.units.slice(visibleRange.value.start, visibleRange.value.end)
-);
+const visibleItems = computed(() => {
+  const list = displayUnits.value;
+  const { start, end } = visibleRange.value;
+  const items: Array<{ unit: DemoUnitExtended; index: number; isFirstOfPage: boolean }> = [];
+  for (let idx = start; idx < end; idx += 1) {
+    const unit = list[idx]!;
+    const prev = idx > 0 ? list[idx - 1] : null;
+    items.push({
+      unit,
+      index: idx,
+      isFirstOfPage: !prev || prev.page !== unit.page,
+    });
+  }
+  return items;
+});
+
+const pageTotals = computed(() => {
+  const totals: Record<number, number> = {};
+  for (const u of editor.units) {
+    totals[u.page] = (totals[u.page] ?? 0) + 1;
+  }
+  return totals;
+});
+
+function pageProgressLabel(page: number): { text: string; done: boolean } {
+  const total = pageTotals.value[page] ?? 0;
+  const reviewed = editor.reviewedCountByPage[page] ?? 0;
+  if (total > 0 && reviewed >= total) {
+    return { text: `✓ 本页已核完 (${total})`, done: true };
+  }
+  return { text: `已核 ${reviewed}/${total}`, done: false };
+}
+
+function hasOtherUnreviewed(unitId: string): boolean {
+  return editor.units.some((u) => u.id !== unitId && !u.reviewed);
+}
 
 const topSpacerHeight = computed(() => visibleRange.value.start * rowEstimate.value);
 const bottomSpacerHeight = computed(
-  () => Math.max(0, editor.units.length - visibleRange.value.end) * rowEstimate.value
+  () => Math.max(0, displayUnits.value.length - visibleRange.value.end) * rowEstimate.value
 );
 
 // Sample-mode segment tuning controls
 const adjustSpeed = ref(1.0);
 const adjustPauseMs = ref(500);
-watch(() => editor.selectedUnit, unit => {
+watch(() => editor.selectedUnit, (unit) => {
   editor.discardPendingRedub();
   adjustSpeed.value = unit?.speed ?? 1;
   adjustPauseMs.value = unit?.pause_after_ms ?? 500;
 }, { immediate: true });
 const comparisonAudio = ref<HTMLAudioElement | null>(null);
-watch(() => editor.isPlaying, playing => { if (playing) comparisonAudio.value?.pause(); });
+watch(() => editor.isPlaying, (playing) => { if (playing) comparisonAudio.value?.pause(); });
 const comparisonSrc = computed(() => editor.pendingRedub?.activeTrack === 'A'
   ? editor.selectedUnit?.audioDataUrl : editor.pendingRedub?.audioDataUrl);
+
+function autoResizeTextarea(el: HTMLTextAreaElement | null) {
+  if (!el) return;
+  el.style.height = 'auto';
+  const measured = el.scrollHeight;
+  if (measured > 0) {
+    const maxHeight = Math.min(320, Math.max(180, Math.round((window.innerHeight || 800) * 0.38)));
+    el.style.height = `${Math.min(Math.max(measured + 2, 88), maxHeight)}px`;
+  }
+}
+
+function syncActiveTextareaHeight() {
+  const list = listScrollRef.value;
+  if (!list) return;
+  const ta = list.querySelector<HTMLTextAreaElement>('.cue-card.active .cue-textarea');
+  autoResizeTextarea(ta);
+}
 
 // Scroll only this list, never the page or its preview. A programmatic jump
 // emits a scroll event too, but must not turn off following or remount the row.
@@ -80,21 +136,24 @@ function handleListScroll(e: Event) {
 async function revealSelected() {
   const list = listScrollRef.value;
   const index = activeUnitIndex.value;
-  if (!list || index < 0 || editor.units[index]?.page !== editor.selectedPage) return;
+  if (!list || index < 0 || displayUnits.value[index]?.page !== editor.selectedPage) return;
   const editing = () => isComposing.value || list.querySelector('textarea:focus, input:focus');
   if (editing()) return;
 
   // Virtualization needs a coarse window before the active card exists.
-  // Its true height depends on wrapping, pronunciation, and suggestions.
   if (index < visibleRange.value.start || index >= visibleRange.value.end) {
-    scrollTop.value = index * rowEstimate.value;
+    scrollTop.value = Math.max(0, (index - 2) * rowEstimate.value);
     await nextTick();
   }
   if (list !== listScrollRef.value || index !== activeUnitIndex.value || editing()) return;
   const card = list.querySelector<HTMLElement>('.cue-card.active');
   if (!card) return;
+  syncActiveTextareaHeight();
   const delta = card.getBoundingClientRect().top - list.getBoundingClientRect().top - list.clientTop;
-  list.scrollTop += delta;
+  // In real layout (clientHeight > 0), keep a compact top breathing room so the
+  // just-reviewed collapsed strip stays visible above the active card.
+  const topAnchorOffset = list.clientHeight > 0 ? Math.min(58, Math.round(list.clientHeight * 0.14)) : 0;
+  list.scrollTop = Math.max(0, list.scrollTop + delta - topAnchorOffset);
   jumpTop = list.scrollTop;
 }
 
@@ -108,13 +167,14 @@ let resize: ResizeObserver | undefined;
 onMounted(() => {
   const list = listScrollRef.value;
   if (!list) return;
-  const first = list.querySelector<HTMLElement>('.cue-card');
-  if (first?.offsetHeight) {
-    rowEstimate.value = first.offsetHeight + (parseFloat(getComputedStyle(list).rowGap) || 0);
+  const collapsed = list.querySelector<HTMLElement>('.cue-card.collapsed');
+  if (collapsed?.offsetHeight) {
+    rowEstimate.value = collapsed.offsetHeight + (parseFloat(getComputedStyle(list).rowGap) || 0);
   }
   void revealSelected();
   if (typeof ResizeObserver !== 'undefined') {
     resize = new ResizeObserver(() => {
+      syncActiveTextareaHeight();
       if (editor.autoFollow) void revealSelected();
     });
     resize.observe(list);
@@ -122,12 +182,30 @@ onMounted(() => {
 });
 onBeforeUnmount(() => resize?.disconnect());
 watch([() => editor.selectedUnitId, pageRequest], ([, request], [, prior]) => {
+  syncActiveTextareaHeight();
   if (editor.autoFollow || request !== prior) void revealSelected();
 }, { flush: 'post' });
 
 function scrollBackToSelected() {
   editor.autoFollow = true;
   void revealSelected();
+}
+
+function selectAndRevealUnit(id: string) {
+  editor.autoFollow = true;
+  editor.selectUnit(id);
+}
+
+function selectAdjacentUnit(delta: -1 | 1) {
+  const list = displayUnits.value;
+  const idx = activeUnitIndex.value;
+  if (idx < 0) return;
+  const next = list[idx + delta];
+  if (!next) return;
+  if (document.activeElement instanceof HTMLElement && listScrollRef.value?.contains(document.activeElement)) {
+    document.activeElement.blur();
+  }
+  selectAndRevealUnit(next.id);
 }
 
 function selectFocusedUnit(id: string, e: FocusEvent) {
@@ -137,16 +215,56 @@ function selectFocusedUnit(id: string, e: FocusEvent) {
   }
 }
 
+function handleReviewButton(unit: DemoUnitExtended) {
+  if (editor.readOnly) return;
+  if (unit.reviewed) {
+    editor.markUnitReviewed(unit.id, false);
+    return;
+  }
+  // Blur active input inside the current card so revealSelected can scroll to the next expanded card.
+  if (document.activeElement instanceof HTMLElement && listScrollRef.value?.contains(document.activeElement)) {
+    document.activeElement.blur();
+  }
+  editor.reviewAndAdvance(unit.id);
+}
+
+function onActiveCardKeydown(unit: DemoUnitExtended, e: KeyboardEvent) {
+  if (isComposing.value || e.isComposing || e.keyCode === 229) return;
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !editor.readOnly) {
+    e.preventDefault();
+    handleReviewButton(unit);
+    return;
+  }
+  if (e.altKey && e.key === 'ArrowUp') {
+    e.preventDefault();
+    selectAdjacentUnit(-1);
+    return;
+  }
+  if (e.altKey && e.key === 'ArrowDown') {
+    e.preventDefault();
+    selectAdjacentUnit(1);
+  }
+}
+
+function onCollapsedCardKeydown(unit: DemoUnitExtended, e: KeyboardEvent) {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    selectAndRevealUnit(unit.id);
+  }
+}
+
 function onNarrationInput(unitId: string, event: Event) {
   if (isComposing.value) return;
-  const val = (event.target as HTMLTextAreaElement).value;
-  editor.updateUnitNarration(unitId, val);
+  const el = event.target as HTMLTextAreaElement;
+  editor.updateUnitNarration(unitId, el.value);
+  autoResizeTextarea(el);
 }
 
 function onCompositionEnd(unitId: string, event: CompositionEvent) {
   isComposing.value = false;
-  const val = (event.target as HTMLTextAreaElement).value;
-  editor.updateUnitNarration(unitId, val);
+  const el = event.target as HTMLTextAreaElement;
+  editor.updateUnitNarration(unitId, el.value);
+  autoResizeTextarea(el);
 }
 
 function onTtsInput(unitId: string, event: Event) {
@@ -199,7 +317,7 @@ function triggerSegmentRedub() {
       {{ editor.impactNotice }}
     </div>
 
-    <!-- Toolbar: Jump back to active cue & undo -->
+    <!-- Toolbar: Jump back to active cue, filter reviewed & undo -->
     <div class="cue-toolbar">
       <div v-if="mode === 'script'" class="editor-heading">
         <h2>讲稿</h2>
@@ -209,6 +327,15 @@ function triggerSegmentRedub() {
         共 {{ editor.units.length }} 句 · 待核 {{ editor.unreviewedCount }}
       </span>
       <div class="toolbar-actions">
+        <button
+          v-if="mode === 'script' && editor.units.length > editor.unreviewedCount"
+          type="button"
+          class="btn-ghost filter-btn"
+          :aria-pressed="hideReviewed"
+          @click="hideReviewed = !hideReviewed"
+        >
+          {{ hideReviewed ? '显示全部' : '隐藏已核' }}
+        </button>
         <button
           v-if="editor.unreviewedCount > 0 && session.demoMode"
           type="button"
@@ -236,7 +363,7 @@ function triggerSegmentRedub() {
       </div>
     </div>
 
-    <!-- Virtualized Cue List -->
+    <!-- Virtualized Focus Accordion Cue List -->
     <div
       ref="listScrollRef"
       class="cue-list-scroll"
@@ -245,88 +372,164 @@ function triggerSegmentRedub() {
       @scroll="handleListScroll"
     >
       <div :style="{ height: `${topSpacerHeight}px` }" aria-hidden="true" />
-      <article
-        v-for="unit in visibleUnits"
-        :key="unit.id"
-        role="listitem"
-        class="cue-card"
-        :class="{ active: unit.id === editor.selectedUnitId, locked: unit.locked }"
-        @focusin="selectFocusedUnit(unit.id, $event)"
-        @click="editor.selectUnit(unit.id)"
-      >
-        <div class="cue-head">
-          <span class="tabular-nums cue-id">P{{ unit.page }} · {{ unit.id }}</span>
-          <div class="cue-badges">
-            <span class="tabular-nums dur-pill">{{ (unit.duration_ms / 1000).toFixed(1) }}s</span>
-            <button
-              type="button"
-              class="mini-btn"
-              :disabled="editor.readOnly"
-              :aria-pressed="unit.locked"
-              @click.stop="editor.toggleUnitLock(unit.id)"
+      <template v-for="item in visibleItems" :key="item.unit.id">
+        <div
+          v-if="item.isFirstOfPage"
+          class="cue-page-divider"
+          :class="{ active: item.unit.page === editor.selectedPage, done: pageProgressLabel(item.unit.page).done }"
+        >
+          <span class="page-divider-title tabular-nums">第 {{ item.unit.page }} 页</span>
+          <span class="page-divider-progress tabular-nums">{{ pageProgressLabel(item.unit.page).text }}</span>
+        </div>
+
+        <article
+          role="listitem"
+          class="cue-card"
+          :class="{
+            active: item.unit.id === editor.selectedUnitId,
+            collapsed: item.unit.id !== editor.selectedUnitId,
+            reviewed: item.unit.reviewed,
+            pending: !item.unit.reviewed,
+            locked: item.unit.locked,
+          }"
+          :tabindex="item.unit.id === editor.selectedUnitId ? undefined : 0"
+          :aria-expanded="item.unit.id === editor.selectedUnitId"
+          @focusin="selectFocusedUnit(item.unit.id, $event)"
+          @click="item.unit.id !== editor.selectedUnitId ? selectAndRevealUnit(item.unit.id) : undefined"
+          @keydown="item.unit.id === editor.selectedUnitId
+            ? onActiveCardKeydown(item.unit, $event)
+            : onCollapsedCardKeydown(item.unit, $event)"
+        >
+          <!-- Collapsed summary strip (reviewed above / pending below) -->
+          <template v-if="item.unit.id !== editor.selectedUnitId">
+            <div class="cue-collapsed-head">
+              <span
+                class="cue-state-dot"
+                :class="item.unit.reviewed ? 'is-reviewed' : 'is-pending'"
+                :title="item.unit.reviewed ? '已核对' : '待核对'"
+                aria-hidden="true"
+              >
+                {{ item.unit.reviewed ? '✓' : '' }}
+              </span>
+              <span class="tabular-nums cue-id">P{{ item.unit.page }} · {{ item.unit.id }}</span>
+              <div class="cue-collapsed-meta">
+                <span v-if="item.unit.locked" class="micro-tag">已锁</span>
+                <span v-if="item.unit.ai_suggestion" class="micro-tag ai">AI建议</span>
+                <span v-if="item.unit.tts_input" class="micro-tag">发音</span>
+                <span class="tabular-nums dur-pill">{{ (item.unit.duration_ms / 1000).toFixed(1) }}s</span>
+              </div>
+            </div>
+            <p class="cue-preview" :class="item.unit.reviewed ? 'is-reviewed' : 'is-pending'">
+              {{ item.unit.narration || '（空讲稿）' }}
+            </p>
+          </template>
+
+          <!-- Expanded active card -->
+          <template v-else>
+            <div class="cue-head">
+              <span class="tabular-nums cue-id">P{{ item.unit.page }} · {{ item.unit.id }}</span>
+              <div class="cue-badges">
+                <span class="tabular-nums dur-pill">{{ (item.unit.duration_ms / 1000).toFixed(1) }}s</span>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  :disabled="editor.readOnly"
+                  :aria-pressed="item.unit.locked"
+                  @click.stop="editor.toggleUnitLock(item.unit.id)"
+                >
+                  {{ item.unit.locked ? '已锁定' : '锁定' }}
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn review-btn"
+                  :class="{ ok: item.unit.reviewed, primary: !item.unit.reviewed }"
+                  :disabled="editor.readOnly"
+                  :aria-pressed="item.unit.reviewed"
+                  @click.stop="handleReviewButton(item.unit)"
+                >
+                  {{
+                    item.unit.reviewed
+                      ? '✓ 已核对'
+                      : hasOtherUnreviewed(item.unit.id)
+                        ? '已核 · 下一句'
+                        : '标为已核'
+                  }}
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="!session.demoMode && item.unit.reference !== 'neutral'"
+              class="impact-banner"
             >
-              {{ unit.locked ? '已锁定' : '锁定' }}
-            </button>
-            <button
-              type="button"
-              class="mini-btn"
-              :class="{ ok: unit.reviewed }"
-              :disabled="editor.readOnly"
-              :aria-pressed="unit.reviewed"
-              @click.stop="editor.markUnitReviewed(unit.id, !unit.reviewed)"
-            >
-              {{ unit.reviewed ? '已核对' : '标为已核' }}
-            </button>
-          </div>
-        </div>
+              <p>当前语段使用 {{ item.unit.reference }} 参考音色。仅有一份授权原声时，其他音色不能自动替换。</p>
+              <button
+                type="button"
+                class="btn-secondary"
+                :disabled="!session.canSynthesizeVoice || editor.readOnly || item.unit.locked"
+                @click.stop="editor.useAuthorizedNeutralReference(item.unit.id)"
+              >
+                用当前已授权录音（原声）并重新核对
+              </button>
+            </div>
 
-        <div v-if="!session.demoMode && unit.id === editor.selectedUnitId && unit.reference !== 'neutral'" class="impact-banner">
-          <p>当前语段使用 {{ unit.reference }} 参考音色。仅有一份授权原声时，其他音色不能自动替换。</p>
-          <button type="button" class="btn-secondary" :disabled="!session.canSynthesizeVoice || editor.readOnly || unit.locked"
-            @click.stop="editor.useAuthorizedNeutralReference(unit.id)">用当前已授权录音（原声）并重新核对</button>
-        </div>
+            <textarea
+              :value="item.unit.narration"
+              rows="4"
+              class="cue-textarea"
+              :disabled="editor.readOnly || item.unit.locked"
+              :aria-label="`第 ${item.unit.page} 页 ${item.unit.id} 讲稿正文`"
+              @compositionstart="isComposing = true"
+              @compositionend="onCompositionEnd(item.unit.id, $event)"
+              @input="onNarrationInput(item.unit.id, $event)"
+            />
 
-        <textarea
-          :value="unit.narration"
-          rows="5"
-          class="cue-textarea"
-          :disabled="editor.readOnly || unit.locked"
-          :aria-label="`第 ${unit.page} 页 ${unit.id} 讲稿正文`"
-          @compositionstart="isComposing = true"
-          @compositionend="onCompositionEnd(unit.id, $event)"
-          @input="onNarrationInput(unit.id, $event)"
-        />
+            <!-- Separate pronunciation field (narration vs tts_input) -->
+            <div class="tts-row">
+              <label class="tts-label" :for="`tts-${item.unit.id}`">发音</label>
+              <input
+                :id="`tts-${item.unit.id}`"
+                type="text"
+                class="tts-input"
+                :value="item.unit.tts_input ?? ''"
+                :disabled="editor.readOnly || item.unit.locked"
+                placeholder="留空则按正文朗读（例如：AI 写作 => A-I 写作）"
+                @compositionstart="isComposing = true"
+                @compositionend="isComposing = false; onTtsInput(item.unit.id, $event)"
+                @input="onTtsInput(item.unit.id, $event)"
+              />
+            </div>
 
-        <!-- Separate pronunciation field (narration vs tts_input) -->
-        <div class="tts-row">
-          <label class="tts-label" :for="`tts-${unit.id}`">发音</label>
-          <input
-            :id="`tts-${unit.id}`"
-            type="text"
-            class="tts-input"
-            :value="unit.tts_input ?? ''"
-            :disabled="editor.readOnly || unit.locked"
-            placeholder="留空则按正文朗读（例如：AI 写作 => A-I 写作）"
-            @compositionstart="isComposing = true"
-            @compositionend="isComposing = false; onTtsInput(unit.id, $event)"
-            @input="onTtsInput(unit.id, $event)"
-          />
-        </div>
+            <!-- AI diff suggestion (never overwrites user text automatically) -->
+            <div v-if="item.unit.ai_suggestion" class="diff-box">
+              <div class="diff-reason">AI 改稿建议：{{ item.unit.ai_suggestion.reason }}</div>
+              <div class="diff-preview">{{ item.unit.ai_suggestion.narration }}</div>
+              <div class="diff-actions">
+                <button
+                  type="button"
+                  class="btn-secondary"
+                  :disabled="item.unit.locked || editor.readOnly"
+                  @click.stop="editor.acceptAiSuggestion(item.unit.id)"
+                >
+                  采纳建议
+                </button>
+                <button
+                  type="button"
+                  class="btn-ghost"
+                  @click.stop="editor.dismissAiSuggestion(item.unit.id)"
+                >
+                  忽略
+                </button>
+              </div>
+            </div>
 
-        <!-- AI diff suggestion (never overwrites user text automatically) -->
-        <div v-if="unit.ai_suggestion" class="diff-box">
-          <div class="diff-reason">AI 改稿建议：{{ unit.ai_suggestion.reason }}</div>
-          <div class="diff-preview">{{ unit.ai_suggestion.narration }}</div>
-          <div class="diff-actions">
-            <button type="button" class="btn-secondary" :disabled="unit.locked || editor.readOnly" @click.stop="editor.acceptAiSuggestion(unit.id)">
-              采纳建议
-            </button>
-            <button type="button" class="btn-ghost" @click.stop="editor.dismissAiSuggestion(unit.id)">
-              忽略
-            </button>
-          </div>
-        </div>
-      </article>
+            <div v-if="mode === 'script' && !editor.readOnly" class="cue-shortcut-hint">
+              <span>Ctrl+Enter 已核并下一句</span>
+              <span>Alt+↑/↓ 切换语段</span>
+            </div>
+          </template>
+        </article>
+      </template>
       <div :style="{ height: `${bottomSpacerHeight}px` }" aria-hidden="true" />
     </div>
 
@@ -409,7 +612,7 @@ function triggerSegmentRedub() {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-  padding: var(--space-4);
+  padding: clamp(12px, 1.4vw, 20px);
   min-height: 0;
 }
 
@@ -486,7 +689,13 @@ function triggerSegmentRedub() {
 
 .toolbar-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
+}
+
+.filter-btn {
+  font-size: 12px;
+  padding: 2px 8px;
 }
 
 .cue-list-scroll > * {
@@ -500,27 +709,156 @@ function triggerSegmentRedub() {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: 6px;
   padding-right: 4px;
+}
+
+.cue-page-divider {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 4px 2px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.cue-page-divider:first-of-type {
+  margin-top: 0;
+  border-top: none;
+  padding-top: 2px;
+}
+
+.cue-page-divider.active .page-divider-title {
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+
+.cue-page-divider.done .page-divider-progress {
+  color: var(--status-ok);
 }
 
 .cue-card {
   padding: var(--space-3);
-  border-radius: var(--radius-input);
+  border-radius: 10px;
   background: var(--surface-track);
   border: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+  transition: border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard);
+}
+
+.cue-card.collapsed {
+  padding: 8px 10px;
+  gap: 4px;
+  cursor: pointer;
+  background: var(--surface-panel);
+}
+
+.cue-card.collapsed:hover {
+  border-color: var(--accent-border);
+  background: var(--surface-track);
+}
+
+.cue-card.collapsed.reviewed {
+  opacity: 0.78;
+  background: var(--surface-track);
+  border-inline-start: 3px solid var(--status-ok-border);
+}
+
+.cue-card.collapsed.pending {
+  border-inline-start: 3px solid var(--border-subtle);
 }
 
 .cue-card.active {
   background: var(--surface-active-cue);
   border-color: var(--accent-primary);
+  border-inline-start: 3px solid var(--accent-primary);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
 }
 
 .cue-card.locked {
-  opacity: 0.78;
+  opacity: 0.84;
+}
+
+.cue-collapsed-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cue-state-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.cue-state-dot.is-reviewed {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+  border: 1px solid var(--status-ok-border);
+}
+
+.cue-state-dot.is-pending {
+  border: 1.5px solid var(--text-secondary);
+  opacity: 0.55;
+}
+
+.cue-collapsed-meta {
+  margin-inline-start: auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.micro-tag {
+  font-size: 10px;
+  line-height: 1.2;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  background: var(--surface-shell);
+}
+
+.micro-tag.ai {
+  border-color: var(--status-ok-border);
+  color: var(--status-ok);
+  background: var(--status-ok-bg);
+}
+
+.cue-preview {
+  margin: 0;
+  padding-inline-start: 22px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.cue-preview.is-reviewed {
+  -webkit-line-clamp: 1;
+}
+
+.cue-preview.is-pending {
+  -webkit-line-clamp: 2;
+  color: var(--text-primary);
+  opacity: 0.86;
 }
 
 .cue-head {
@@ -528,17 +866,25 @@ function triggerSegmentRedub() {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
+  min-width: 0;
 }
 
 .cue-id {
   font-size: 12px;
   color: var(--accent-primary);
   font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.cue-card.collapsed.reviewed .cue-id {
+  color: var(--text-secondary);
 }
 
 .cue-badges {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
 }
 
@@ -549,27 +895,45 @@ function triggerSegmentRedub() {
 
 .mini-btn {
   padding: 2px 8px;
+  min-height: 30px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
   background: var(--control-bg);
   color: var(--text-primary);
-  font-size: 11px;
+  font-size: 11.5px;
 }
 
 .mini-btn.ok {
   border-color: var(--status-ok-border);
+  background: var(--status-ok-bg);
   color: var(--status-ok);
+  font-weight: 600;
+}
+
+.mini-btn.primary {
+  border-color: var(--accent-primary);
+  background: var(--accent-primary);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.mini-btn.primary:disabled {
+  opacity: 0.5;
 }
 
 .cue-textarea {
   width: 100%;
+  min-width: 0;
+  min-height: 88px;
   padding: 8px 10px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
-  background: var(--surface-shell);
-  font-size: var(--text-script);
-  line-height: 1.75;
+  background: var(--surface-panel);
+  color: var(--text-primary);
+  font-size: 15px;
+  line-height: 1.65;
   resize: vertical;
+  display: block;
 }
 
 .tts-row {
@@ -586,11 +950,23 @@ function triggerSegmentRedub() {
 
 .tts-input {
   flex: 1;
+  min-width: 0;
+  min-height: 30px;
   padding: 4px 8px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
-  background: var(--surface-shell);
+  background: var(--surface-panel);
+  color: var(--text-primary);
   font-size: 12px;
+}
+
+.cue-shortcut-hint {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  opacity: 0.8;
 }
 
 .diff-box {
@@ -611,7 +987,8 @@ function triggerSegmentRedub() {
 
 .diff-actions {
   display: flex;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .sample-tune-box {
@@ -661,7 +1038,7 @@ function triggerSegmentRedub() {
 .ab-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 
 .muted {
@@ -669,83 +1046,105 @@ function triggerSegmentRedub() {
   margin: 0;
 }
 
-@media (max-width: 760px) {
-  .cue-editor {
-    width: 100%;
-    border-left: none;
-    border-top: 1px solid var(--border-subtle);
-  }
-}
 .note-toggle-btn {
   padding: 2px 8px;
-  min-height: 26px;
+  min-height: 28px;
   font-size: 12px;
   font-weight: 600;
 }
-.cue-textarea,
-textarea {
-  min-height: 112px;
-  line-height: 1.65;
+
+.cue-editor--script {
+  gap: 10px;
 }
 
-.cue-editor { padding: clamp(12px, 1.4vw, 20px); }
-.toolbar-actions, .cue-badges, .diff-actions, .ab-actions { flex-wrap: wrap; gap: 8px; }
-.mini-btn, .note-toggle-btn { min-height: 34px; }
-.cue-card { border-radius: 12px; }
-@media (max-width: 990px) {
-  .cue-editor { width: 100%; flex: none; }
-  .cue-list-scroll { height: min(56vh, 460px); }
+.cue-editor--script .source-note-box {
+  padding: 7px 10px;
 }
 
-@media (max-width: 1160px) {
-  .cue-toolbar { flex-wrap: wrap; gap: 8px; }
-  .cue-toolbar > :first-child { flex-basis: 100%; }
-  .toolbar-actions { justify-content: flex-start; }
+.cue-editor--script .box-head {
+  margin-bottom: 0;
 }
 
-.cue-editor--script { gap: 10px; padding: clamp(12px, 1.4vw, 20px); }
-.cue-editor--script .source-note-box { padding: 7px 10px; }
-.cue-editor--script .box-head { margin-bottom: 0; }
-.cue-editor--script .source-note-text { margin-top: 6px; max-height: min(12vh, 96px); overflow-y: auto; overflow-wrap: anywhere; }
-.cue-editor--script .source-note-empty { margin-top: 6px; }
-.cue-editor--script .cue-toolbar { flex-wrap: wrap; column-gap: 12px; row-gap: 4px; }
-.editor-heading { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-.editor-heading h2 { color: var(--text-primary); font-size: 16px; font-weight: 650; margin: 0; }
-.editor-heading span { color: var(--text-secondary); font-size: 12px; white-space: nowrap; }
-.cue-editor--script .cue-stats { margin-inline-start: auto; }
-.cue-editor--script .toolbar-actions { flex-basis: 100%; justify-content: flex-end; }
-.cue-editor--script .cue-list-scroll { padding: 1px 5px 1px 1px; }
-.cue-editor--script .cue-card {
-  padding: 12px;
-  border-radius: 10px;
-  border-inline-start: 3px solid var(--border-subtle);
-  background: var(--surface-panel);
+.cue-editor--script .source-note-text {
+  margin-top: 6px;
+  max-height: min(12vh, 96px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
 }
-.cue-editor--script .cue-card.active {
-  background: var(--surface-active-cue);
-  border-color: var(--accent-border);
-  border-inline-start-color: var(--accent-primary);
+
+.cue-editor--script .source-note-empty {
+  margin-top: 6px;
 }
-.cue-editor--script .cue-head { min-width: 0; }
-.cue-editor--script .cue-id { overflow-wrap: anywhere; }
-.cue-editor--script .cue-badges { justify-content: flex-end; flex: 0 1 auto; }
-.cue-editor--script .cue-textarea,
-.cue-editor--script .tts-input {
+
+.cue-editor--script .cue-toolbar {
+  flex-wrap: wrap;
+  column-gap: 12px;
+  row-gap: 4px;
+}
+
+.editor-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
   min-width: 0;
-  background: var(--surface-panel);
-  color: var(--text-primary);
 }
-.cue-editor--script .cue-textarea { font-size: 15px; line-height: 1.6; display: block; }
-.cue-editor--script .tts-input { min-height: 30px; }
-.cue-editor--script :is(button, textarea, input):focus-visible {
+
+.editor-heading h2 {
+  color: var(--text-primary);
+  font-size: 16px;
+  font-weight: 650;
+  margin: 0;
+}
+
+.editor-heading span {
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.cue-editor--script .cue-stats {
+  margin-inline-start: auto;
+}
+
+.cue-editor--script .toolbar-actions {
+  flex-basis: 100%;
+  justify-content: flex-end;
+}
+
+.cue-editor--script .cue-list-scroll {
+  padding: 1px 5px 1px 1px;
+}
+
+.cue-editor--script :is(button, textarea, input, .cue-card.collapsed):focus-visible {
   outline: 2px solid var(--accent-primary);
   outline-offset: 2px;
 }
-@media (max-height: 740px) {
-  .cue-editor--script .cue-textarea { height: 112px; min-height: 88px; }
-  .cue-editor--script .cue-card { padding: 8px 10px; }
-}
+
 @media (max-width: 1160px) {
-  .cue-editor--script .cue-toolbar > :first-child { flex-basis: auto; }
+  .cue-toolbar {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .cue-toolbar > :first-child {
+    flex-basis: 100%;
+  }
+  .cue-editor--script .cue-toolbar > :first-child {
+    flex-basis: auto;
+  }
+  .toolbar-actions {
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 990px) {
+  .cue-editor {
+    width: 100%;
+    flex: none;
+    border-left: none;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .cue-list-scroll {
+    height: min(56vh, 460px);
+  }
 }
 </style>

@@ -252,7 +252,14 @@ function handleAuditionCurrentPage() {
   }
   if (!canAuditionCurrentPage.value || isSynthesizing.value) return;
   playingPage = editor.selectedPage;
-  if (pausedUnit !== editor.selectedUnitId) editor.selectPage(playingPage);
+  if (pausedUnit !== editor.selectedUnitId) {
+    const firstOnPage = editor.units.find((u) => u.page === playingPage);
+    if (firstOnPage) {
+      editor.selectUnit(firstOnPage.id);
+    } else {
+      editor.selectPage(playingPage);
+    }
+  }
   pausedUnit = null;
   editor.isPlaying = true;
 }
@@ -296,6 +303,7 @@ onBeforeUnmount(() => {
       :selected-page="editor.selectedPage"
       :mode="props.mode"
       :unit-count-by-page="unitCountByPage"
+      :reviewed-count-by-page="editor.reviewedCountByPage"
       @select-page="editor.selectPage"
       @generate-sample-for-page="handleGenerateSamplePage"
     />

@@ -68,6 +68,24 @@ function handleStepClick(step: StepItem) {
       </button>
     </div>
 
+    <nav class="step-nav" aria-label="五步制作进度">
+      <ol class="step-list">
+        <li v-for="step in STUDIO_STEPS" :key="step.id" class="step-item">
+          <button
+            type="button"
+            class="step-btn"
+            :class="stepStatus(step)"
+            :disabled="inStartView || step.index > maxUnlockedIndex"
+            :aria-current="!inStartView && activeStep === step.id ? 'step' : undefined"
+            @click="handleStepClick(step)"
+          >
+            <span class="step-circle tabular-nums">{{ step.index }}</span>
+            <span class="step-label">{{ step.label }}</span>
+          </button>
+        </li>
+      </ol>
+    </nav>
+
     <div class="header-right">
       <span v-if="demoMode" class="status-pill demo" title="当前使用类型化演示数据，不产生真实成片">
         演示模式
@@ -92,23 +110,6 @@ function handleStepClick(step: StepItem) {
         设置
       </button>
     </div>
-    <nav class="step-nav" aria-label="五步制作进度">
-      <ol class="step-list">
-        <li v-for="step in STUDIO_STEPS" :key="step.id" class="step-item">
-          <button
-            type="button"
-            class="step-btn"
-            :class="stepStatus(step)"
-            :disabled="inStartView || step.index > maxUnlockedIndex"
-            :aria-current="!inStartView && activeStep === step.id ? 'step' : undefined"
-            @click="handleStepClick(step)"
-          >
-            <span class="step-circle tabular-nums">{{ step.index }}</span>
-            <span class="step-label">{{ step.label }}</span>
-          </button>
-        </li>
-      </ol>
-    </nav>
   </header>
 </template>
 
@@ -116,106 +117,160 @@ function handleStepClick(step: StepItem) {
 .step-header {
   flex-shrink: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(180px, 1fr) auto minmax(180px, 1fr);
   align-items: center;
-  column-gap: 24px;
-  padding: 0 var(--window-gutter);
+  column-gap: 16px;
+  min-height: 60px;
+  padding: 6px var(--window-gutter);
   background: var(--surface-chrome);
   border-bottom: 1px solid var(--border-subtle);
 }
-.header-left, .brand-home-btn, .brand-text { min-width: 0; }
+.header-left {
+  justify-self: start;
+  min-width: 0;
+  max-width: 100%;
+}
+.brand-home-btn,
+.brand-text {
+  min-width: 0;
+}
 .brand-home-btn {
   display: inline-flex;
   align-items: center;
-  gap: 14px;
-  height: 52px;
+  gap: 12px;
+  height: 46px;
   max-width: 100%;
-  margin: 9px 0;
-  padding: 0 14px 0 4px;
+  margin: 0;
+  padding: 0 10px 0 4px;
   border: 1px solid transparent;
   border-radius: var(--radius-btn);
   background: transparent;
   text-align: left;
+  transition: background var(--motion-fast) var(--ease-standard);
 }
 .brand-home-btn:hover { background: var(--surface-track); }
 .brand-home-btn svg { flex: none; }
-.brand-text { display: flex; flex-direction: column; gap: 3px; }
-.brand-name { font-size: 18px; font-weight: 700; color: var(--text-primary); line-height: 1.25; }
+.brand-text { display: flex; flex-direction: column; gap: 2px; }
+.brand-name { font-size: 17px; font-weight: 700; color: var(--text-primary); line-height: 1.2; }
 .project-crumb {
   color: var(--text-secondary);
   font-size: 12px;
+  line-height: 1.25;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.header-right { display: flex; align-items: center; gap: 12px; }
-.header-right > button, .header-right > .status-pill { white-space: nowrap; }
-.step-nav { grid-column: 1 / -1; min-width: 0; border-top: 1px solid var(--border-subtle); }
+.step-nav {
+  justify-self: center;
+  min-width: 0;
+  max-width: 100%;
+}
 .step-list {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  align-items: stretch;
+  display: inline-flex;
+  align-items: center;
   list-style: none;
-  gap: 12px;
-  margin: 0 auto;
-  padding: 9px 2px 11px;
+  gap: 4px;
+  margin: 0;
+  padding: 3px;
+  border-radius: 12px;
+  background: var(--surface-track);
+  border: 1px solid var(--border-subtle);
 }
 .step-item { min-width: 0; }
 .step-btn {
   position: relative;
-  display: flex;
+  display: inline-flex;
   width: 100%;
-  min-height: 45px;
-  padding-bottom: 3px;
+  min-height: 36px;
   align-items: center;
-  gap: 11px;
-  padding: 0 clamp(8px, 1.2vw, 18px);
+  justify-content: center;
+  gap: 7px;
+  padding: 0 11px;
   border: 1px solid transparent;
-  border-radius: 10px;
+  border-radius: 9px;
   background: transparent;
   color: var(--text-secondary);
   text-align: left;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
+  transition: background var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
 }
-/* Segment markers show progression without motion or changing step availability. */
-.step-btn::after {
-  content: '';
-  position: absolute;
-  inset: auto 10px 3px;
-  height: 2px;
-  border-radius: 1px;
-  background: var(--border-subtle);
+.step-btn:disabled { opacity: 0.72; color: var(--text-secondary); cursor: default; }
+.step-btn:hover:not(:disabled) { background: var(--surface-panel); color: var(--text-primary); }
+.step-btn.active {
+  background: var(--surface-active-cue);
+  border-color: var(--accent-border);
+  color: var(--accent-primary);
+  box-shadow: var(--shadow-control);
 }
-.step-btn.active::after,
-.step-btn.done::after { background: var(--accent-primary); }
-.step-btn:disabled { opacity: 1; color: var(--text-secondary); }
-.step-btn:hover:not(:disabled) { background: var(--surface-track); color: var(--text-primary); }
-.step-btn.active { background: var(--surface-active-cue); border-color: var(--accent-border); color: var(--accent-primary); }
-.step-btn.active .step-circle { background: var(--accent-primary); color: var(--accent-primary-ink); border-color: transparent; }
-.step-btn.done .step-circle { background: var(--surface-active-cue); border-color: var(--accent-border); color: var(--accent-primary); }
+.step-btn.active .step-circle {
+  background: var(--accent-primary);
+  color: var(--accent-primary-ink);
+  border-color: transparent;
+}
+.step-btn.done { color: var(--text-primary); }
+.step-btn.done .step-circle {
+  background: var(--surface-active-cue);
+  border-color: var(--accent-border);
+  color: var(--accent-primary);
+}
 .step-label { white-space: nowrap; }
 .step-circle {
-  width: 25px;
-  height: 25px;
+  width: 22px;
+  height: 22px;
   flex: none;
-  border-radius: 7px;
+  border-radius: 6px;
   border: 1px solid var(--border-subtle);
   background: var(--surface-panel);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 700;
 }
-@media (max-height: 730px) {
-  .brand-home-btn { height: 42px; margin-block: 5px; }
-  .step-list { padding-block: 6px 7px; }
-  .step-btn { min-height: 39px; }
+.header-right {
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
-@media (max-width: 790px) {
-  .step-nav { overflow-x: auto; padding-inline: 2px; }
-  .step-list { min-width: 560px; }
+.header-right > button, .header-right > .status-pill { white-space: nowrap; }
+
+@media (max-width: 1150px) {
+  .step-header {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 0;
+    padding-bottom: 0;
+  }
+  .header-right {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .step-nav {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: stretch;
+    margin-top: 6px;
+    margin-inline: calc(var(--window-gutter) * -1);
+    padding: 7px var(--window-gutter) 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .step-list {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    width: 100%;
+  }
+}
+@media (max-height: 730px) {
+  .step-header { min-height: 52px; padding-block: 4px; }
+  .brand-home-btn { height: 40px; }
+  .step-btn { min-height: 32px; }
+}
+@media (max-width: 720px) {
+  .step-nav { overflow-x: auto; }
+  .step-list { min-width: 520px; }
   .header-right { gap: 6px; }
 }
 </style>

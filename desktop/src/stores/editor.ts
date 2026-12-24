@@ -182,6 +182,16 @@ export const useEditorStore = defineStore('editor', () => {
 
   const unreviewedCount = computed(() => units.value.filter((u) => !u.reviewed).length);
 
+  const reviewedCountByPage = computed(() => {
+    const counts: Record<number, number> = {};
+    for (const u of units.value) {
+      if (u.reviewed) {
+        counts[u.page] = (counts[u.page] ?? 0) + 1;
+      }
+    }
+    return counts;
+  });
+
   function buildDraftCoursePayload(
     title: string,
     audience: string,
@@ -532,10 +542,14 @@ export const useEditorStore = defineStore('editor', () => {
 
   function selectPage(page: number) {
     selectedPage.value = page;
-    const firstOnPage = timeline.value.find((s) => s.page === page);
-    if (firstOnPage) {
-      selectedUnitId.value = firstOnPage.unitId;
-      timeMs.value = firstOnPage.startMs;
+    const firstUnreviewedOnPage = units.value.find((u) => u.page === page && !u.reviewed);
+    const targetSpan =
+      (firstUnreviewedOnPage
+        ? timeline.value.find((s) => s.unitId === firstUnreviewedOnPage.id)
+        : undefined) ?? timeline.value.find((s) => s.page === page);
+    if (targetSpan) {
+      selectedUnitId.value = targetSpan.unitId;
+      timeMs.value = targetSpan.startMs;
     }
   }
 
@@ -637,12 +651,44 @@ export const useEditorStore = defineStore('editor', () => {
     }
   }
 
+  function findNextUnreviewedUnit(afterUnitId?: string): DemoUnitExtended | null {
+    const list = units.value;
+    if (!list.length) return null;
+    const currentIdx = afterUnitId ? list.findIndex((u) => u.id === afterUnitId) : -1;
+    if (currentIdx >= 0) {
+      for (let i = currentIdx + 1; i < list.length; i += 1) {
+        if (!list[i]!.reviewed) return list[i]!;
+      }
+      for (let i = 0; i < currentIdx; i += 1) {
+        if (!list[i]!.reviewed) return list[i]!;
+      }
+      return null;
+    }
+    return list.find((u) => !u.reviewed) ?? null;
+  }
+
   function markUnitReviewed(unitId: string, reviewed: boolean) {
     const unit = units.value.find((u) => u.id === unitId);
     if (unit && !readOnly.value && unit.reviewed !== reviewed) {
       unit.reviewed = reviewed;
       markDirty();
     }
+  }
+
+  function reviewAndAdvance(unitId: string): string | null {
+    const unit = units.value.find((u) => u.id === unitId);
+    if (!unit || readOnly.value) return null;
+    if (!unit.reviewed) {
+      unit.reviewed = true;
+      markDirty();
+    }
+    const next = findNextUnreviewedUnit(unitId);
+    if (next) {
+      autoFollow.value = true;
+      selectUnit(next.id);
+      return next.id;
+    }
+    return null;
   }
 
   function markAllUnitsReviewed() {
@@ -760,8 +806,9 @@ export const useEditorStore = defineStore('editor', () => {
   }
 
   function jumpToNextUnreviewed(): string | null {
-    const next = units.value.find((u) => !u.reviewed);
+    const next = findNextUnreviewedUnit(selectedUnitId.value);
     if (!next) return null;
+    autoFollow.value = true;
     selectUnit(next.id);
     return next.id;
   }
@@ -859,6 +906,7 @@ export const useEditorStore = defineStore('editor', () => {
     selectedUnit,
     unitsOnSelectedPage,
     unreviewedCount,
+    reviewedCountByPage,
     buildDraftCoursePayload,
     syncDraftToBackend,
     saveCurrentDraft,
@@ -882,6 +930,7 @@ export const useEditorStore = defineStore('editor', () => {
     undoLastEdit,
     toggleUnitLock,
     markUnitReviewed,
+    reviewAndAdvance,
     markAllUnitsReviewed,
     addAnnotation,
     addAnnotationAt,
