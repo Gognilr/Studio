@@ -1,0 +1,39 @@
+{
+  "presets": [
+    {
+      "id": "preset-li-rui",
+      "display_name": "李芮（预制讲师）",
+      "role": "预置讲师 · 个人标准音色",
+      "file": "li_rui_neutral.wav",
+      "reference_text": "今天我们聊一个和每个人工作都越来越有关系的话题。"
+    },
+    {
+      "id": "preset-std-xiaoxiao",
+      "display_name": "晓晓（标准普通话 · 知性女声）",
+      "role": "预置标准普通话 · 清晰柔和",
+      "file": "std_female_xiaoxiao.wav",
+      "reference_text": "大家好，欢迎来到今天的专题培训课程，接下来我们将结合实际案例，一步步带大家掌握核心操作要点。"
+    },
+    {
+      "id": "preset-std-yunxi",
+      "display_name": "云希（标准普通话 · 沉稳男声）",
+      "role": "预置标准普通话 · 培训讲师",
+      "file": "std_male_yunxi.wav",
+      "reference_text": "各位同事好，本节课程我们重点讲解标准化作业流程和关键注意事项，请大家结合屏幕内容仔细体会。"
+    },
+    {
+      "id": "preset-std-xiaoyi",
+      "display_name": "晓伊（标准普通话 · 活力女声）",
+      "role": "预置标准普通话 · 互动教学",
+      "file": "std_female_xiaoyi.wav",
+      "reference_text": "同学们注意看这里，这个步骤非常实用，只要记住这三个关键动作，日常工作效率就能明显提升。"
+    },
+    {
+      "id": "preset-std-yunyang",
+      "display_name": "云扬（标准普通话 · 播音男声）",
+      "role": "预置标准普通话 · 正式宣贯",
+      "file": "std_male_yunyang.wav",
+      "reference_text": "安全生产重于泰山，每一项规范制度的严格落实，都是保障团队高效协作与业务平稳运行的重要基石。"
+    }
+  ]
+}
