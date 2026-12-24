@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{decode_base64_std, encode_base64_std};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use studio_engine::deck::decoded_png_size;
@@ -216,6 +216,7 @@ pub(super) fn production_images(
     dir: &Path,
     deck: &ParsedDeckResult,
     manual: &BTreeMap<u32, String>,
+    selected_pages: Option<&BTreeSet<u32>>,
 ) -> Result<BTreeMap<u32, Vec<u8>>, String> {
     let images = child(dir, "slides").ok_or("课件缺少图片目录，请重新导入或补图")?;
     let native: Option<NativeImageIndex> =
@@ -224,12 +225,11 @@ pub(super) fn production_images(
     let mut budget = DECK_LIMIT;
     let mut result = BTreeMap::new();
     for slide in &deck.slides {
-        if slide.has_staticized_animation {
-            return Err(format!(
-                "第 {} 页有静态化动画，暂不支持完整动画生产",
-                slide.page
-            ));
+        if selected_pages.is_some_and(|pages| !pages.contains(&slide.page)) {
+            continue;
         }
+        // PowerPoint animation is deliberately not reproduced. A validated
+        // native or user-selected static image is the supported source frame.
         let bytes = if let Some(hash) = manual.get(&slide.page) {
             read_image(&images, slide.page, Some(hash), budget)
         } else {

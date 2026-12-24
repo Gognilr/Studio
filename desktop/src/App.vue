@@ -7,6 +7,7 @@ import { useStudioStore } from './stores/studio';
 import { useImportSessionStore } from './stores/session';
 import { useEditorStore } from './stores/editor';
 import { useNativeSampleStore } from './stores/sample';
+import { usePreviewAudioStore } from './stores/previewAudio';
 import { useProductionStore } from './stores/production';
 
 import StepHeader from './components/shell/StepHeader.vue';
@@ -29,6 +30,7 @@ const session = useImportSessionStore();
 const editor = useEditorStore();
 const prod = useProductionStore();
 const nativeSample = useNativeSampleStore();
+const previewAudio = usePreviewAudioStore();
 const voiceDraft = useVoiceDraftStore();
 
 const activeSurface = ref<'start' | 'workspace' | 'audio_only' | 'library'>('start');
@@ -137,7 +139,7 @@ function enterStep(step: CourseStage) {
   if (prod.isActiveJob && step !== 'produce') return;
   if (nativeSample.busy && step === 'produce') return;
   if (idx === 5 && !prod.canReview) return;
-  if (idx > 2 && (editor.readOnly || session.sourceMissing || editor.unreviewedCount > 0)) return;
+  if (idx > 2 && (editor.readOnly || session.sourceMissing || editor.unreviewedCount > 0 || (!session.demoMode && editor.annotationTriggerProblems.length > 0))) return;
   if (idx > maxUnlockedIndex.value) maxUnlockedIndex.value = idx;
   studio.activeStep = step;
   activeSurface.value = 'workspace';
@@ -316,33 +318,35 @@ const footerConfig = computed(() => {
     }
     case 'script': {
       const remaining = editor.unreviewedCount;
+      const invalidMark = !session.demoMode ? editor.annotationTriggerProblems[0] : undefined;
       return {
-        statusText:
-          remaining > 0
+        statusText: invalidMark
+          ? `第 ${invalidMark.page} 页有无效标注触发词：${invalidMark.reason}，请编辑或留空设为段首`
+          : remaining > 0
             ? `还有 ${remaining} 句未核对，可继续逐句检查或进入样片`
             : '全部讲稿已逐句核对完成',
-        statusTone: remaining > 0 ? ('warn' as const) : ('ok' as const),
+        statusTone: remaining > 0 || invalidMark ? ('warn' as const) : ('ok' as const),
         backLabel: '上一步：导入设置',
-        primaryLabel: remaining > 0 ? '查看下一处' : '核对并生成样片',
+        primaryLabel: invalidMark ? '查看无效标注' : remaining > 0 ? '查看下一处' : '核对并生成样片',
         primaryDisabled: editor.readOnly || (!remaining && session.sourceMissing),
         secondaryHint: !session.canSynthesizeVoice ? '生成样片和制作全课前需先授权讲师' : null,
       };
     }
     case 'sample': {
-      const sampledPages = session.slides.filter((s) => s.sampleGenerated).length;
-      const sampleSummaryParts: string[] = [];
-      if (sampledPages > 0) sampleSummaryParts.push(`已试听 ${sampledPages} 页`);
-      if (nativeSample.playable) sampleSummaryParts.push('本机代表片已确认');
+      const generated = previewAudio.generatedPages.length;
+      const played = previewAudio.auditionedPages.length;
+      const incomplete = Boolean(previewAudio.batchResult?.failed.length || previewAudio.batchResult?.pending.length);
+      const parts: string[] = [];
+      if (generated) parts.push(`试听语音已生成 ${generated} 页，已播放完整 ${played} 页`);
+      if (nativeSample.playable) parts.push('本机代表片可播放');
       const statusText = !session.canSynthesizeVoice
         ? (nativeSample.playable ? '已核验旧代表片可播放；制作新媒体需重新授权讲师' : '未选择已授权讲师，不能制作全课')
-        : session.demoMode
-          ? (sampledPages > 0 ? `已完成样片抽查（已试听 ${sampledPages} 页），可进入制作演示` : '可先抽查试听，也可直接进入制作演示')
-          : sampleSummaryParts.length > 0
-            ? `已完成样片验收（${sampleSummaryParts.join(' · ')}），可进入全课制作`
-            : '可先抽查试听或制作代表片，也可直接进入全课制作';
+        : parts.length
+          ? `${parts.join(' · ')}${incomplete ? ' · 抽查未全部完成' : ''}；可继续核对或进入制作`
+          : '可先抽查试听或制作代表片，也可直接进入全课制作';
       return {
         statusText,
-        statusTone: session.canSynthesizeVoice ? ('ok' as const) : ('warn' as const),
+        statusTone: session.canSynthesizeVoice && !incomplete ? ('ok' as const) : ('warn' as const),
         backLabel: '上一步：编排讲稿',
         primaryLabel: session.canSynthesizeVoice ? '进入全课制作' : '先授权讲师声音',
         primaryDisabled: nativeSample.busy,
@@ -419,7 +423,11 @@ function handleFooterPrimary() {
       }
       break;
     case 'script':
-      if (editor.unreviewedCount > 0) {
+      if (!session.demoMode && editor.annotationTriggerProblems.length) {
+        const mark = editor.annotationTriggerProblems[0]!;
+        editor.selectUnit(mark.unitId);
+        editor.selectedAnnotationId = mark.id;
+      } else if (editor.unreviewedCount > 0) {
         editor.jumpToNextUnreviewed();
       } else if (!session.canSynthesizeVoice) {
         openModal('speaker', null);

@@ -76,7 +76,7 @@ watch(
               v-if="mode === 'sample' && slide.sampleGenerated"
               class="status-pill ok ungen-tag"
             >
-              已试听
+              已生成
             </span>
             <span v-else-if="mode === 'script' && !slide.sourceNotes" class="status-pill warn ungen-tag">无备注</span>
           </div>

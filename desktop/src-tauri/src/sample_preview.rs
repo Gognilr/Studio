@@ -142,7 +142,7 @@ pub(crate) async fn media_make_sample(
         let chapters: BTreeSet<_>=prepared.scenes.iter().map(|s|s.chapter).collect();
         let work=render_worker::child(&parent,&prepared.plan_sha)?;
         let output=studio_media::native_render::render_course(&work,&prepared.ffmpeg,&prepared.ffprobe,&prepared.scenes,|_|Ok(()))?;
-        handle.block_on(render_inputs::validate_source(&state_copy,&rev_id,rev,seq,&prepared.plan_sha))?;
+        handle.block_on(render_inputs::validate_sample_source(&state_copy,&rev_id,rev,seq,&prepared.plan_sha,&ids,false))?;
         let plan=MediaPlan{project_id:rev_id,revision:rev,draft_seq:seq,job_id:job_id.clone(),course_plan_sha256:prepared.plan_sha,chapter_ids:chapters.into_iter().collect(),scene_ids:ids.clone()};
         let sha=media_bundle_sha256(&plan,&output.files).map_err(|_|"样片媒体校验失败")?;
         let cues=studio_media::sample_stream::timeline(&output.srt_content,&ids,&output.review_points,output.duration_ms)?;
@@ -184,15 +184,15 @@ pub(crate) async fn media_open_sample(
         return Ok(delivery::stale());
     };
     let job = &req.body.job_id;
-    let sha = samples
+    let binding = samples
         .entries
         .lock()
         .ok()
-        .and_then(|m| m.get(job).map(|e| e.plan.course_plan_sha256.clone()));
-    let Some(sha) = sha else {
+        .and_then(|m| m.get(job).map(|e| (e.plan.course_plan_sha256.clone(), e.plan.scene_ids.clone())));
+    let Some((sha, scene_ids)) = binding else {
         return Ok(delivery::stale());
     };
-    if render_inputs::validate_playback_source(&state, id, rev, seq, &sha)
+    if render_inputs::validate_sample_source(&state, id, rev, seq, &sha, &scene_ids, true)
         .await
         .is_err()
     {
@@ -278,7 +278,7 @@ pub(crate) async fn resume(
             cues: v.cues,
         }
     };
-    render_inputs::validate_playback_source(state, id, r, s, &entry.plan.course_plan_sha256)
+    render_inputs::validate_sample_source(state, id, r, s, &entry.plan.course_plan_sha256, &entry.plan.scene_ids, true)
         .await
         .ok()?;
     entry.path(id, r, s, &entry.plan.job_id).ok()?;
@@ -295,6 +295,7 @@ struct ReadLease {
     job: String,
     stamp: String,
     plan_sha: String,
+    scene_ids: Vec<String>,
     data: Arc<Vec<u8>>,
     expires: Instant,
 }
@@ -339,7 +340,7 @@ pub(crate) async fn media_sample_stream_info(
     else {
         return Ok(delivery::stale());
     };
-    if render_inputs::validate_playback_source(&state, id, r, s, &e.plan.course_plan_sha256)
+    if render_inputs::validate_sample_source(&state, id, r, s, &e.plan.course_plan_sha256, &e.plan.scene_ids, true)
         .await
         .is_err()
     {
@@ -349,6 +350,7 @@ pub(crate) async fn media_sample_stream_info(
     let own = id.to_owned();
     let j = job.clone();
     let plan = e.plan.course_plan_sha256.clone();
+    let scene_ids = e.plan.scene_ids.clone();
     let duration = e.result.duration_ms;
     let handle = tokio::task::spawn_blocking(
         move || -> Result<Option<(Arc<Vec<u8>>, String, Vec<f32>, Vec<Cue>)>, String> {
@@ -394,7 +396,7 @@ pub(crate) async fn media_sample_stream_info(
             ))
         }
     };
-    if render_inputs::validate_playback_source(&state, id, r, s, &plan)
+    if render_inputs::validate_sample_source(&state, id, r, s, &plan, &scene_ids, true)
         .await
         .is_err()
     {
@@ -417,6 +419,7 @@ pub(crate) async fn media_sample_stream_info(
         job: job.clone(),
         stamp,
         plan_sha: plan,
+        scene_ids,
         data,
         expires: Instant::now() + std::time::Duration::from_secs(60),
     });
@@ -447,7 +450,7 @@ pub(crate) async fn media_sample_read_chunk(
         Ok(v) => v,
         Err(_) => return Ok(delivery::stale()),
     };
-    let (data, plan) = {
+    let (data, plan, scene_ids) = {
         let mut v = samples.stream.lock().map_err(|_| "播放授权已失效")?;
         if v.as_ref().is_some_and(|x| x.expires <= Instant::now()) {
             v.take();
@@ -458,7 +461,7 @@ pub(crate) async fn media_sample_read_chunk(
             return Ok(delivery::stale());
         };
         l.expires = Instant::now() + std::time::Duration::from_secs(60);
-        (l.data.clone(), l.plan_sha.clone())
+        (l.data.clone(), l.plan_sha.clone(), l.scene_ids.clone())
     };
     let Ok(offset) = usize::try_from(req.body.offset) else {
         return Ok(delivery::stale());
@@ -468,7 +471,7 @@ pub(crate) async fn media_sample_read_chunk(
     }
     let end = (offset + CHUNK).min(data.len());
     if end == data.len() {
-        if render_inputs::validate_playback_source(&state, id, r, s, &plan)
+        if render_inputs::validate_sample_source(&state, id, r, s, &plan, &scene_ids, true)
             .await
             .is_err()
         {

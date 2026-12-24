@@ -143,6 +143,7 @@ export interface ProjectWorkspace {
     unitId: string;
     label: string;
     triggerWord: string;
+    coordinateSpace?: 'image-v1';
     x: number;
     y: number;
     w: number;

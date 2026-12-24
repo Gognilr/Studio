@@ -107,6 +107,7 @@ fn support(draft: &DraftCourse) -> Result<(), String> {
 struct MotionSpec {
     marks: Vec<MotionMark>,
     board: Option<MotionBoard>,
+    manual_mark_offset: usize,
 }
 impl MotionSpec {
     fn has_motion(&self) -> bool {
@@ -178,6 +179,7 @@ fn motion_spec(
             });
         }
     }
+    let manual_mark_offset = marks.len();
     for a in annotations.iter().filter(|a| a.unit_id == u.id) {
         if a.page != u.page
             || a.w <= 0.0
@@ -198,7 +200,16 @@ fn motion_spec(
         ) {
             return Err(format!("编排标注 {} 类型不支持", a.label));
         }
-        validate_anchor(&u.narration, Some(&a.trigger_word), None)?;
+        // Deliberately empty workspace trigger means the beginning of this
+        // segment, not a made-up textual match. AI-authored visual actions
+        // above retain their strict anchor/time contract.
+        let trigger = a.trigger_word.trim();
+        let (anchor, start_ms) = if trigger.is_empty() {
+            (None, Some(0))
+        } else {
+            (Some(trigger.to_owned()), None)
+        };
+        validate_anchor(&u.narration, anchor.as_deref(), start_ms)?;
         let color = match kind.as_str() {
             "highlight" => "d97706",
             "arrow" => "16794b",
@@ -208,8 +219,8 @@ fn motion_spec(
             kind,
             color: color.into(),
             box_norm: [a.x, a.y, a.w, a.h],
-            anchor: Some(a.trigger_word.clone()),
-            start_ms: None,
+            anchor,
+            start_ms,
             draw_ms: 1000,
             end_ms: None,
         });
@@ -219,7 +230,39 @@ fn motion_spec(
     {
         return Err("问答卡与原页标注或板书不能混用，请拆分语段".into());
     }
-    Ok(MotionSpec { marks, board })
+    Ok(MotionSpec { marks, board, manual_mark_offset })
+}
+
+/// Workspace marks have no editable draw duration. A default segment-head
+/// mark must fit even a short narration; use genuine ASR times rather than a
+/// fabricated anchor or silently dropping a mark. Explicit model-authored
+/// durations remain untouched and subject to the renderer's strict checks.
+fn fit_manual_marks(spec: &mut MotionSpec, narration: &str, times: &[u64], total: u64) -> Result<(), String> {
+    for mark in &mut spec.marks[spec.manual_mark_offset..] {
+        let start = match mark.start_ms {
+            Some(ms) => u64::from(ms),
+            None => {
+                let anchor = mark.anchor.as_deref().ok_or("标注缺少起点")?;
+                let byte = narration.find(anchor).ok_or("标注词不在当前语段")?;
+                *times.get(narration[..byte].chars().count()).ok_or("标注词缺少实际对齐")?
+            }
+        };
+        // course.scene caps retention at duration - 0.1s and requires the
+        // pen to finish strictly before that end. Finish by the last actual
+        // 25fps frame inside the interval, so even after ASS timestamp
+        // rounding there is a complete visible mark, not just a valid sum.
+        // Integer milliseconds avoid floating-point equality at the cutoff.
+        const SCENE_TAIL_MS: u64 = 100;
+        const FRAME_MS: u64 = 40;
+        let exclusive_end = total.saturating_sub(SCENE_TAIL_MS);
+        let last_frame = (exclusive_end.saturating_sub(1) / FRAME_MS) * FRAME_MS;
+        let remaining = last_frame.saturating_sub(start);
+        if remaining < FRAME_MS {
+            return Err("标注起点后不足一个绘制帧（另需保留场景尾部100毫秒），请选择更靠前的触发词或延长停顿".into());
+        }
+        mark.draw_ms = u64::from(mark.draw_ms).min(remaining) as u32;
+    }
+    Ok(())
 }
 
 fn voice_hash(state: &AppState, id: &str, rev: u32, playback_only: bool) -> Result<String, String> {
@@ -239,19 +282,31 @@ fn voice_hash(state: &AppState, id: &str, rev: u32, playback_only: bool) -> Resu
     Ok(super::native_checkpoint::voice_fingerprint(profile))
 }
 
+fn source_plan_digest<T: serde::Serialize>(binding: &T, selected: Option<&BTreeSet<String>>) -> Result<String, String> {
+    // Keep the established full-course digest unchanged. A representative
+    // artifact is bound both to its exact subset and the full saved revision.
+    let bytes = if let Some(ids) = selected {
+        serde_json::to_vec(&("representative-source/v1", ids, binding))
+    } else {
+        serde_json::to_vec(binding)
+    }.map_err(|e| e.to_string())?;
+    Ok(sha256_hex(&bytes))
+}
+
 async fn inputs(
     state: &AppState,
     id: &str,
     rev: u32,
     seq: u32,
     playback_only: bool,
+    selected: Option<&BTreeSet<String>>,
 ) -> Result<Inputs, String> {
     let (draft, workspace, snapshot_sha) =
         project::render_snapshot(&state.store, id, rev, seq).await?;
     support(&draft)?;
-    let motion = draft
-        .units
-        .iter()
+    let chosen = chosen_units(&draft, selected)?;
+    let pages: BTreeSet<_> = chosen.iter().map(|u| u.page).collect();
+    let motion = chosen.iter()
         .map(|u| {
             motion_spec(u, &workspace.annotations)
                 .map(|m| (u.id.clone(), m))
@@ -266,21 +321,12 @@ async fn inputs(
         .speaker_rev
         .ok_or("讲师授权版本缺失，请重新选择并保存")?;
     let voice = voice_hash(state, &speaker_id, speaker_rev, playback_only)?;
-    let images = project::render_images(&state.data_dir, &workspace, &draft)?;
+    let images = project::render_selected_images(
+        &state.data_dir, &workspace, &draft, selected.map(|_| &pages),
+    )?;
     let hashes: BTreeMap<_, _> = images.iter().map(|(&p, b)| (p, sha256_hex(b))).collect();
-    let plan_sha = sha256_hex(
-        &serde_json::to_vec(&(
-            id,
-            rev,
-            seq,
-            &snapshot_sha,
-            &speaker_id,
-            speaker_rev,
-            voice,
-            hashes,
-        ))
-        .map_err(|e| e.to_string())?,
-    );
+    let binding = (id, rev, seq, &snapshot_sha, &speaker_id, speaker_rev, voice, hashes);
+    let plan_sha = source_plan_digest(&binding, selected)?;
     Ok(Inputs {
         draft,
         images,
@@ -302,7 +348,7 @@ pub(crate) async fn validate_source(
     seq: u32,
     plan_sha: &str,
 ) -> Result<(), String> {
-    if inputs(state, id, rev, seq, false).await?.plan_sha != plan_sha {
+    if inputs(state, id, rev, seq, false, None).await?.plan_sha != plan_sha {
         return Err("当前课程、页图、审稿或讲师绑定已变化，请重新制作".into());
     }
     Ok(())
@@ -315,13 +361,40 @@ pub(crate) async fn validate_playback_source(
     seq: u32,
     plan_sha: &str,
 ) -> Result<(), String> {
-    if inputs(state, id, rev, seq, true).await?.plan_sha != plan_sha {
+    if inputs(state, id, rev, seq, true, None).await?.plan_sha != plan_sha {
         return Err("原片来源或回放许可已失效".into());
     }
     Ok(())
 }
+/// Every representative lifecycle operation revalidates the exact stored
+/// scene set; it must not fall back to full-course *requirements*. For old
+/// completed samples only, accept their original full-source digest if it
+/// still verifies exactly. New sample creation never uses that fallback.
+pub(crate) async fn validate_sample_source(
+    state: &AppState,
+    id: &str,
+    rev: u32,
+    seq: u32,
+    plan_sha: &str,
+    scene_ids: &[String],
+    playback_only: bool,
+) -> Result<(), String> {
+    let selected: BTreeSet<_> = scene_ids.iter().cloned().collect();
+    if selected.is_empty() || selected.len() != scene_ids.len() {
+        return Err("代表片语段范围无效".into());
+    }
+    let actual = inputs(state, id, rev, seq, playback_only, Some(&selected)).await?;
+    if actual.plan_sha == plan_sha {
+        return Ok(());
+    }
+    if playback_only && inputs(state, id, rev, seq, true, None).await?.plan_sha == plan_sha {
+        return Ok(());
+    }
+    Err("代表片来源、选中页图或回放许可已失效".into())
+}
+
 /// Cheap check during a single short in-memory streaming lease. The first and
-/// final calls also hash every source page and exact clean course revision.
+/// final calls also hash every required source page and exact clean course revision.
 pub(crate) async fn playback_stamp(
     state: &AppState,
     id: &str,
@@ -399,7 +472,7 @@ pub(crate) async fn prepare_selected(
     selected: Option<&BTreeSet<String>>,
     mut on_boundary: impl FnMut(usize) -> Result<(), String>,
 ) -> Result<PreparedCourse, String> {
-    let input = inputs(state, id, rev, seq, false).await?;
+    let input = inputs(state, id, rev, seq, false, selected).await?;
     let Inputs {
         draft,
         images,
@@ -523,7 +596,7 @@ pub(crate) async fn prepare_selected(
             }
             let path = work.join(format!("unit-{i:04}.wav"));
             studio_store::atomic_write(&path, &wav).map_err(|e| e.to_string())?;
-            let spec = motion.remove(&u.id).ok_or("动态编排绑定缺失")?;
+            let mut spec = motion.remove(&u.id).ok_or("动态编排绑定缺失")?;
             let mut review_points = match u.kind {
                 UnitKind::Question | UnitKind::Answer => {
                     vec![studio_media::native_render::ReviewPoint {
@@ -551,6 +624,7 @@ pub(crate) async fn prepare_selected(
                 let total = (duration_ms + u.pause_after_ms as u64 + u.thinking_ms as u64)
                     .div_ceil(40)
                     * 40;
+                fit_manual_marks(&mut spec, &u.narration, &char_times_ms, total)?;
                 let source = image.clone();
                 let output = work.join(format!("motion-{i:04}.mp4"));
                 let dst = output.clone();
@@ -598,7 +672,12 @@ pub(crate) async fn prepare_selected(
             });
         }
         on_boundary(scenes.len())?;
-        validate_source(state, id, rev, seq, &plan_sha).await?;
+        if let Some(ids) = selected {
+            let ids = ids.iter().cloned().collect::<Vec<_>>();
+            validate_sample_source(state, id, rev, seq, &plan_sha, &ids, false).await?;
+        } else {
+            validate_source(state, id, rev, seq, &plan_sha).await?;
+        }
         Ok(PreparedCourse {
             draft,
             scenes,
@@ -622,6 +701,24 @@ mod tests {
         serde_json::from_value(json!({"schema_version":1,"title":"测试","audience":"测试","source_sha256":"a".repeat(64),"page_count":1,
           "chapters":[{"id":1,"title":"测试"}],"core_items":[{"id":"k","page":1,"text":"讲稿"}],
           "units":[{"id":"u","page":1,"chapter":1,"kind":"lecture","narration":"讲稿","core_ids":["k"]}]})).unwrap()
+    }
+    #[test]
+    fn representative_binding_cannot_be_reused_as_full_or_different_scene_set() {
+        let images = BTreeMap::from([(1u32, "verified-page-one")]);
+        let binding = ("id", 1u32, 3u32, "saved-snapshot", "speaker", 1u32, "voice", images);
+        let legacy = sha256_hex(&serde_json::to_vec(&binding).unwrap());
+        assert_eq!(source_plan_digest(&binding, None).unwrap(), legacy);
+        let first = BTreeSet::from(["u1".to_owned()]);
+        let other = BTreeSet::from(["u2".to_owned()]);
+        let digest = source_plan_digest(&binding, Some(&first)).unwrap();
+        assert_ne!(digest, legacy);
+        assert_ne!(digest, source_plan_digest(&binding, Some(&other)).unwrap());
+        let mut altered = binding.clone();
+        altered.3 = "changed-workspace";
+        assert_ne!(digest, source_plan_digest(&altered, Some(&first)).unwrap());
+        altered.3 = binding.3;
+        altered.7.insert(1, "changed-page");
+        assert_ne!(digest, source_plan_digest(&altered, Some(&first)).unwrap());
     }
     #[test]
     fn representative_selection_only_uses_existing_ids_in_saved_order() {
@@ -680,6 +777,7 @@ mod tests {
             unit_id: "u".into(),
             label: "重点高亮".into(),
             trigger_word: "重点".into(),
+            coordinate_space: Some("image-v1".into()),
             x: 0.2,
             y: 0.3,
             w: 0.4,
@@ -689,6 +787,25 @@ mod tests {
         assert_eq!(spec.marks[0].kind, "highlight");
         assert_eq!(spec.marks[0].color, "d97706");
         assert_eq!(spec.marks[0].box_norm, [0.2, 0.3, 0.4, 0.1]);
+        ann.trigger_word = "   ".into();
+        let mut start = motion_spec(&d.units[0], &[ann.clone()]).unwrap();
+        assert_eq!(start.marks[0].start_ms, Some(0));
+        assert_eq!(start.marks[0].anchor, None);
+        fit_manual_marks(&mut start, &d.units[0].narration, &[], 360).unwrap();
+        assert_eq!(start.marks[0].draw_ms, 240);
+        assert!(u64::from(start.marks[0].draw_ms) < 360 - 100);
+        start.marks[0].start_ms = Some(200);
+        start.marks[0].draw_ms = 1000;
+        fit_manual_marks(&mut start, &d.units[0].narration, &[], 360).unwrap();
+        assert_eq!(start.marks[0].draw_ms, 40);
+        start.marks[0].start_ms = Some(201);
+        assert!(fit_manual_marks(&mut start, &d.units[0].narration, &[], 360)
+            .unwrap_err().contains("不足一个绘制帧"));
+        start.marks[0].start_ms = Some(0);
+        assert!(fit_manual_marks(&mut start, &d.units[0].narration, &[], 140).is_err());
+        ann.trigger_word = "不存在".into();
+        assert!(motion_spec(&d.units[0], &[ann.clone()]).is_err());
+        ann.trigger_word = "重点".into();
         d.units[0].narration = "重点再看重点".into();
         assert!(motion_spec(&d.units[0], &[ann.clone()]).is_err());
         ann.trigger_word = "再看重点".into();
@@ -696,6 +813,73 @@ mod tests {
         ann.w = 0.95;
         assert!(motion_spec(&d.units[0], &[ann]).is_err());
     }
+    #[test]
+    #[ignore = "requires real offline Python/Pillow/NumPy, libass, FFmpeg and FFprobe; no model or audio"]
+    fn manual_mark_short_scene_runs_real_motion_adapter() {
+        use std::process::Command;
+        fn tool(name: &str) -> PathBuf {
+            PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} required")))
+                .canonicalize().unwrap()
+        }
+        let python = tool("STUDIO_TEST_PYTHON");
+        let ffmpeg = tool("STUDIO_TEST_FFMPEG");
+        let ffprobe = tool("STUDIO_TEST_FFPROBE");
+        let font = tool("STUDIO_TEST_FONT");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let source = dir.join("source.png");
+        // A fictional 4:3 RGB page, no real teaching material or voice source.
+        let png = crate::decode_base64_std("iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAADElEQVR4nGNgIAoAAAAnAAHKRxGqAAAAAElFTkSuQmCC").unwrap();
+        fs::write(&source, png).unwrap();
+
+        let mut d = draft();
+        d.units[0].narration = "ABCD".into();
+        let ann = project::Annotation {
+            id: "test-mark".into(), kind: Some("circle".into()), page: 1,
+            unit_id: "u".into(), label: "虚构标注".into(), trigger_word: String::new(),
+            coordinate_space: Some("image-v1".into()), x: 0.1, y: 0.3, w: 0.2, h: 0.1,
+        };
+        let mut spec = motion_spec(&d.units[0], &[ann]).unwrap();
+        let times = vec![0, 80, 160, 200, 320];
+        let total = 360;
+        fit_manual_marks(&mut spec, &d.units[0].narration, &times, total).unwrap();
+        assert_eq!(spec.marks[0].draw_ms, 240);
+        let scene = MotionScene {
+            unit_id: "u".into(), narration: d.units[0].narration.clone(),
+            char_times_ms: times, speech_ms: 320, pause_ms: 40, thinking_ms: 0,
+            duration_ms: total, marks: spec.marks, board: spec.board,
+        };
+        let actual = dir.join("actual.mp4");
+        // Calls the REAL embedded motion_adapter.py / course.scene / pen.py
+        // and installed FFmpeg; nothing in the rendering path is mocked.
+        render_motion(&python, &font, &font, &ffmpeg, &source, &actual, &scene).unwrap();
+        let probe = Command::new(ffprobe).args([
+            "-v", "error", "-select_streams", "v:0", "-count_frames",
+            "-show_entries", "stream=width,height,nb_read_frames:format=duration",
+            "-of", "json",
+        ]).arg(&actual).output().unwrap();
+        assert!(probe.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert_eq!(json["streams"][0]["width"], 1920);
+        assert_eq!(json["streams"][0]["height"], 1080);
+        assert_eq!(json["streams"][0]["nb_read_frames"], "9");
+        let duration: f64 = json["format"]["duration"].as_str().unwrap().parse().unwrap();
+        assert!((duration - 0.36).abs() < 0.001, "{duration}");
+        // Old cap passed the Rust input gate but was rejected by course.scene.
+        let mut old = scene.clone();
+        old.marks[0].draw_ms = 359;
+        let old_out = dir.join("old-invalid.mp4");
+        assert!(render_motion(&python, &font, &font, &ffmpeg, &source, &old_out, &old).is_err());
+        assert!(!old_out.exists());
+        // Preserve the actual historic single-pen rule for simultaneous starts.
+        let mut overlap = scene;
+        overlap.marks.push(overlap.marks[0].clone());
+        let overlap_out = dir.join("overlap-invalid.mp4");
+        assert!(render_motion(&python, &font, &font, &ffmpeg, &source, &overlap_out, &overlap)
+            .unwrap_err().contains("时间重叠"));
+        assert!(!overlap_out.exists());
+    }
+
     #[test]
     fn supported_default_and_explicit_rejection_of_omissions() {
         let mut d = draft();

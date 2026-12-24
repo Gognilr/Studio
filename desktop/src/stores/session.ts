@@ -10,6 +10,7 @@ import {
 import {
   authorizeOutboundScope,
   importDeckBytes,
+  listProjects,
   importSpeaker,
   isTauriRuntime,
   listSpeakers,
@@ -59,7 +60,8 @@ export const useImportSessionStore = defineStore('importSession', () => {
   const workspaceMissing = ref(false);
   const readOnly = ref(false);
   let generation = 0;
-  let pendingImport: { deck: ParsedDeckResult; slug: string } | null = null;
+  let pendingImport: { file: File; sha256: string } | null = null;
+  const duplicateProject = ref<ProjectSummary | null>(null);
   const slides = ref<DemoSlideMeta[]>([]);
   const duplicateConflict = ref<DuplicateConflict | null>(null);
 
@@ -174,6 +176,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     pendingImport = null;
     parsing.value = false;
     duplicateConflict.value = null;
+    duplicateProject.value = null;
     historyEpoch++;sendRecords.value=[];receiptError.value='';
     demoMode.value = voiceOnlyMode.value = deckLoaded.value = false;
     parsedPages.value = 0;
@@ -320,7 +323,31 @@ export const useImportSessionStore = defineStore('importSession', () => {
     return btoa(binary);
   }
 
-  async function importDeckFile(file: File, projects: ProjectSummary[] = []): Promise<boolean> {
+  async function importPreparedDeck(file: File, buf: ArrayBuffer, sha: string, ticket: number, copy: boolean): Promise<boolean> {
+    const slug = `deck-${crypto.randomUUID()}`;
+    const res = await importDeckBytes(file.name, arrayBufferToBase64(buf), slug);
+    if (ticket !== generation) return false;
+    if (!res.ok) {
+      lastBackendError.value = res.error.message;
+      return false;
+    }
+    if (res.data.snapshot.sha256 !== sha || !res.data.slides.length ||
+        res.data.page_count !== res.data.slides.length ||
+        res.data.slides.some((slide, index) => slide.page !== index + 1)) {
+      lastBackendError.value = '未获得与所选文件一致的完整课件页面，未创建项目。';
+      return false;
+    }
+    setParsedDeck(res.data, slug, copy);
+    return true;
+  }
+
+  async function fileSha(buffer: ArrayBuffer): Promise<string> {
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', buffer));
+    return Array.from(hash, b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function importDeckFile(file: File): Promise<boolean> {
+    if (parsing.value) return false;
     const ticket = ++generation;
     parsing.value = true;
     lastBackendError.value = null;
@@ -335,32 +362,28 @@ export const useImportSessionStore = defineStore('importSession', () => {
         return false;
       }
       const buf = await file.arrayBuffer();
+      const sha = await fileSha(buf);
       if (ticket !== generation) return false;
-      const slug = `deck-${crypto.randomUUID()}`;
-      const res = await importDeckBytes(file.name, arrayBufferToBase64(buf), slug);
+      const library = await listProjects(false);
       if (ticket !== generation) return false;
-      if (!res.ok) {
-        lastBackendError.value = res.error.message;
+      if (!library.ok) {
+        lastBackendError.value = '无法核对项目库，未保存课件：' + library.error.message;
         return false;
       }
-      if (!res.data.slides.length || res.data.page_count !== res.data.slides.length ||
-          res.data.slides.some((slide, index) => slide.page !== index + 1)) {
-        lastBackendError.value = '未获得完整的课件页面，未创建项目。';
-        return false;
-      }
-      const existing = projects.find((p) => !p.archived_at && p.source_sha === res.data.snapshot.sha256);
+      const existing = library.data.find(p => !p.archived_at && p.source_sha === sha);
       if (existing) {
-        pendingImport = { deck: res.data, slug };
+        // No deck_import_bytes call before the user expressly chooses a copy.
+        // Opening the existing project or dismissing the dialog releases only
+        // this File reference; we never remove a deck directory by hash.
+        pendingImport = { file, sha256: sha };
+        duplicateProject.value = existing;
         duplicateConflict.value = {
-          fileName: file.name,
-          sha256: res.data.snapshot.sha256,
-          existingProjectId: existing.id,
-          existingTitle: existing.title,
+          fileName: file.name, sha256: sha,
+          existingProjectId: existing.id, existingTitle: existing.title,
         };
         return false;
       }
-      setParsedDeck(res.data, slug);
-      return true;
+      return await importPreparedDeck(file, buf, sha, ticket, false);
     } catch (err) {
       if (ticket === generation) lastBackendError.value = err instanceof Error ? err.message : '读取课件文件失败';
       return false;
@@ -398,10 +421,28 @@ export const useImportSessionStore = defineStore('importSession', () => {
     }
   }
 
-  function resolveDuplicateAsCopy(): boolean {
-    if (!duplicateConflict.value || !pendingImport) return false;
-    setParsedDeck(pendingImport.deck, pendingImport.slug, true);
-    return true;
+  async function resolveDuplicateAsCopy(): Promise<boolean> {
+    const pending = pendingImport;
+    if (parsing.value || !duplicateConflict.value || !pending) return false;
+    const ticket = ++generation;
+    parsing.value = true;
+    lastBackendError.value = null;
+    try {
+      const buf = await pending.file.arrayBuffer();
+      const sha = await fileSha(buf);
+      if (ticket !== generation) return false;
+      if (sha !== pending.sha256) {
+        dismissDuplicate();
+        lastBackendError.value = '所选课件已变化，请重新选择文件。';
+        return false;
+      }
+      return await importPreparedDeck(pending.file, buf, sha, ticket, true);
+    } catch (err) {
+      if (ticket === generation) lastBackendError.value = err instanceof Error ? err.message : '创建副本失败';
+      return false;
+    } finally {
+      if (ticket === generation) parsing.value = false;
+    }
   }
 
   function canStageImage(page: number) {
@@ -464,6 +505,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
   function dismissDuplicate() {
     pendingImport = null;
     duplicateConflict.value = null;
+    duplicateProject.value = null;
   }
 
   function setScriptSource(provider: ScriptSourceProvider) {
@@ -694,6 +736,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     readOnly,
     slides,
     duplicateConflict,
+    duplicateProject,
     audience,
     teachingStyle,
     scriptSource,

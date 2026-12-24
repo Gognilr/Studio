@@ -14,6 +14,22 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
   const isSynthesizing = ref(false);
   const synthStatus = ref('');
   const synthError = ref('');
+  const playedSources = ref<Record<string, string>>({});
+  const batchResult = ref<{ completed: number[]; failed: number[]; pending: number[] } | null>(null);
+  const generatedPages = computed(() => session.slides.filter(slide => {
+    const units = editor.units.filter(u => u.page === slide.page);
+    return slide.sampleGenerated && units.length > 0 && units.every(u => !!u.audioDataUrl);
+  }).map(slide => slide.page));
+  const auditionedPages = computed(() => generatedPages.value.filter(page =>
+    editor.units.filter(u => u.page === page).every(u => playedSources.value[u.id] === u.audioDataUrl),
+  ));
+  function recordPlayedUnit(id: string) {
+    const unit = editor.units.find(u => u.id === id);
+    if (unit?.audioDataUrl && generatedPages.value.includes(unit.page) &&
+        session.canSynthesizeVoice && editor.isPlaying && editor.selectedUnitId === id) {
+      playedSources.value[id] = unit.audioDataUrl;
+    }
+  }
 
   let epoch = 0;
   let activeRunId = 0;
@@ -33,6 +49,8 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
     ],
     () => {
       epoch++;
+      playedSources.value = {};
+      batchResult.value = null;
       synthError.value = '';
       if (isSynthesizing.value) {
         synthStatus.value = '正在等待上一轮试听合成结束…';
@@ -141,6 +159,7 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
       received.push(audio);
     }
     for (const audio of received) {
+      delete playedSources.value[audio.unit_id];
       editor.setUnitAudio(audio.unit_id, audio.audio_data_url, audio.duration_ms);
     }
     slide.sampleGenerated = true;
@@ -221,6 +240,14 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
     try {
       const res = await synthesizePageAudio(page, ticket, version);
       if (res.ok && ticket === epoch && version === editor.contentVersion) {
+        const batch = batchResult.value;
+        if (batch && (batch.failed.includes(page) || batch.pending.includes(page))) {
+          batchResult.value = {
+            completed: [...new Set([...batch.completed, page])].sort((a, b) => a - b),
+            failed: batch.failed.filter(p => p !== page),
+            pending: batch.pending.filter(p => p !== page),
+          };
+        }
         const sec = ((res.durationMs ?? 0) / 1000).toFixed(1);
         editor.impactNotice = `第 ${page} 页试听语音已生成（${res.engine || '本地语音'}，约 ${sec} 秒），点击「试听当前页」即可播放`;
         return true;
@@ -248,36 +275,44 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
     const runId = ++activeRunId;
     isSynthesizing.value = true;
     synthError.value = '';
+    const total = session.slides.length;
+    const targetPages = Array.from(new Set([0, Math.floor((total - 1) / 2), total - 1]))
+      .map(i => session.slides[i]!.page);
+    const completed: number[] = [];
+    const failed: number[] = [];
+    const reasons: string[] = [];
+    batchResult.value = { completed: [], failed: [], pending: [...targetPages] };
+    const current = () => ticket === epoch && version === editor.contentVersion;
     try {
-      const total = session.slides.length;
-      const targetPages = Array.from(
-        new Set([0, Math.floor((total - 1) / 2), total - 1]),
-      ).map((i) => session.slides[i]?.page);
-      const donePages: number[] = [];
-      for (let idx = 0; idx < targetPages.length; idx += 1) {
-        const p = targetPages[idx];
-        if (p === undefined) continue;
-        if (ticket !== epoch || version !== editor.contentVersion) return false;
-        synthStatus.value = `正在合成抽查页：第 ${p} 页 (${idx + 1}/${targetPages.length})...`;
-        const res = await synthesizePageAudio(p, ticket, version);
-        if (ticket !== epoch || version !== editor.contentVersion) return false;
-        if (!res.ok) break;
-        donePages.push(p);
-      }
-      const firstDone = donePages[0];
-      if (firstDone !== undefined && ticket === epoch && version === editor.contentVersion) {
-        if (studio.activeStep === 'sample') {
-          editor.selectPage(firstDone);
+      for (const [idx, page] of targetPages.entries()) {
+        if (!current()) return false;
+        synthStatus.value = `正在合成抽查页：第 ${page} 页 (${idx + 1}/${targetPages.length})...`;
+        synthError.value = '';
+        try {
+          const result = await synthesizePageAudio(page, ticket, version);
+          if (!current()) return false;
+          if (result.ok) completed.push(page);
+          else {
+            failed.push(page);
+            reasons.push(`第 ${page} 页：${synthError.value || '未获得有效试听'}`);
+          }
+        } catch (err) {
+          if (!current()) return false;
+          failed.push(page);
+          reasons.push(`第 ${page} 页：${err instanceof Error ? err.message : String(err)}`);
         }
-        editor.impactNotice = `已合成抽查试听页（第 ${donePages.join('、')} 页），可直接点击「试听当前页」听语音效果`;
-        return true;
+        batchResult.value = { completed: [...completed], failed: [...failed], pending: targetPages.slice(idx + 1) };
       }
-      return false;
-    } catch (err) {
-      if (ticket === epoch) {
-        synthError.value = `抽查页语音合成失败：${err instanceof Error ? err.message : String(err)}`;
+      if (!current()) return false;
+      const firstDone = completed[0];
+      if (firstDone !== undefined && studio.activeStep === 'sample') editor.selectPage(firstDone);
+      editor.impactNotice = `抽查语音已生成 ${completed.length}/${targetPages.length} 页；请点击试听，尚未进行人工验收。`;
+      if (failed.length) {
+        synthError.value = `抽查未全部生成：成功 ${completed.length}/${targetPages.length}，失败页 ${failed.join('、')}。请重试失败页。 ${reasons.join('；')}`;
+        return false;
       }
-      return false;
+      synthError.value = '抽查语音已生成，未做正式字幕对齐；请试听核对，正式制作仍会核验。';
+      return true;
     } finally {
       if (activeRunId === runId) {
         isSynthesizing.value = false;
@@ -291,6 +326,10 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
     synthStatus,
     synthError,
     canGenerate,
+    generatedPages,
+    auditionedPages,
+    batchResult,
+    recordPlayedUnit,
     redubUnit,
     generateSamplePage,
     generateRepresentativeSamples,

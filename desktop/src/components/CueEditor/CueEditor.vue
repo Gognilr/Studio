@@ -37,7 +37,8 @@ const boundPageAnnotations = computed(() =>
 const targetAnnotation = computed(() => {
   const list = activePageAnnotations.value;
   if (!list.length) return null;
-  return list.find((a) => a.id === editor.selectedAnnotationId) ?? list[list.length - 1] ?? null;
+  const current = list.filter(a => a.unitId === editor.selectedUnitId);
+  return current.find(a => a.id === editor.selectedAnnotationId) ?? current[current.length - 1] ?? null;
 });
 
 interface TextHighlightSeg {
@@ -47,10 +48,10 @@ interface TextHighlightSeg {
   label?: string;
 }
 
-function buildHighlightSegments(text: string, page: number): TextHighlightSeg[] {
+function buildHighlightSegments(text: string, unitId: string): TextHighlightSeg[] {
   if (!text) return [];
   const anns = editor.annotations
-    .filter((a) => a.page === page && a.triggerWord.trim().length > 0)
+    .filter((a) => a.unitId === unitId && a.triggerWord.trim().length > 0)
     .sort((a, b) => b.triggerWord.trim().length - a.triggerWord.trim().length);
   if (!anns.length) return [{ text }];
 
@@ -101,6 +102,12 @@ function syncTextareaBackdrop(ta: HTMLTextAreaElement | null) {
 
 function focusTriggerAnnotation(ann: AnnotationBox) {
   editor.selectedAnnotationId = ann.id;
+  if (editor.selectedUnitId !== ann.unitId) {
+    editor.selectUnit(ann.unitId);
+    selectedPhrase.value = '';
+    nextTick(() => focusTriggerAnnotation(ann));
+    return;
+  }
   const list = listScrollRef.value;
   const ta = list?.querySelector<HTMLTextAreaElement>('.cue-card.active .cue-textarea');
   const word = ann.triggerWord.trim();
@@ -131,9 +138,16 @@ function captureSelection(e: Event) {
 function bindSelectedPhraseToAnnotation() {
   const ann = targetAnnotation.value;
   const phrase = selectedPhrase.value.trim();
-  if (!ann || !phrase) return;
+  if (!ann || !phrase || ann.unitId !== editor.selectedUnitId) return;
+  const original = editor.units.find(u => u.id === ann.unitId)?.narration ?? '';
+  let count = 0, at = -1;
+  while ((at = original.indexOf(phrase, at + 1)) >= 0) count++;
+  if (count !== 1) {
+    editor.impactNotice = count ? '这段触发词重复出现，请划选更长的唯一语句。' : '讲稿已修改，请重新划选触发词。';
+    return;
+  }
   editor.updateAnnotationCoords(ann.id, { triggerWord: phrase });
-  editor.impactNotice = `已将「${phrase}」设为「${ann.label}」触发词（讲到此词提前 150ms 起笔）`;
+  editor.impactNotice = `已将「${phrase}」设为「${ann.label}」触发词（讲到此词时起笔）`;
   selectedPhrase.value = '';
   nextTick(() => {
     const ta = listScrollRef.value?.querySelector<HTMLTextAreaElement>('.cue-card.active .cue-textarea') ?? null;
@@ -550,7 +564,7 @@ function triggerSegmentRedub() {
             </div>
             <p class="cue-preview" :class="item.unit.reviewed ? 'is-reviewed' : 'is-pending'">
               <template v-if="item.unit.narration">
-                <template v-for="(seg, idx) in buildHighlightSegments(item.unit.narration, item.unit.page)" :key="idx">
+                <template v-for="(seg, idx) in buildHighlightSegments(item.unit.narration, item.unit.id)" :key="idx">
                   <mark v-if="seg.kind" class="trigger-mark-inline" :class="`mark-${seg.kind}`" :title="`${seg.label} 触发词`">{{ seg.text }}</mark>
                   <template v-else>{{ seg.text }}</template>
                 </template>
@@ -612,7 +626,7 @@ function triggerSegmentRedub() {
 
             <div class="cue-textarea-wrap">
               <div class="cue-highlight-backdrop" aria-hidden="true">
-                <template v-for="(seg, idx) in buildHighlightSegments(item.unit.narration, item.unit.page)" :key="idx">
+                <template v-for="(seg, idx) in buildHighlightSegments(item.unit.narration, item.unit.id)" :key="idx">
                   <mark
                     v-if="seg.kind"
                     class="trigger-mark"

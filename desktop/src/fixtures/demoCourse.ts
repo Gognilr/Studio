@@ -31,7 +31,9 @@ export interface AnnotationBox {
   unitId: string;
   label: string;
   triggerWord: string;
-  /** Normalized coordinates [0..1], invariant across window resizes. */
+  /** Absent on legacy marks; existing source-normalized values are not silently changed. */
+  coordinateSpace?: 'image-v1';
+  /** Normalized coordinates [0..1] on the actual page image. */
   x: number;
   y: number;
   w: number;

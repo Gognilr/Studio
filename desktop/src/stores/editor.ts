@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia';
+import { boundedAnnotation } from '../components/PreviewPlayer/imageGeometry';
 import { makeTeachingActions } from './teachingActions';
 import { computed, onScopeDispose, ref, watch } from 'vue';
 import {
@@ -31,6 +32,9 @@ export interface UndoSnapshot {
   unitId: string;
   narration: string;
   tts_input?: string;
+  model_source?: string;
+  afterNarration: string;
+  afterTtsInput?: string;
 }
 
 export interface PendingRedubCandidate {
@@ -182,6 +186,15 @@ export const useEditorStore = defineStore('editor', () => {
   );
 
   const unreviewedCount = computed(() => units.value.filter((u) => !u.reviewed).length);
+  const annotationTriggerProblems = computed(() => annotations.value.flatMap(a => {
+    const trigger = a.triggerWord.trim();
+    if (!trigger) return [];
+    const text = units.value.find(u => u.id === a.unitId && u.page === a.page)?.narration ?? '';
+    let hits = 0, at = -1;
+    while ((at = text.indexOf(trigger, at + 1)) >= 0) hits++;
+    return hits === 1 ? [] : [{ id: a.id, unitId: a.unitId, page: a.page,
+      reason: hits ? '触发词出现多次' : '当前语段没有该触发词' }];
+  }));
 
   const reviewedCountByPage = computed(() => {
     const counts: Record<number, number> = {};
@@ -608,6 +621,8 @@ export const useEditorStore = defineStore('editor', () => {
       unitId: unit.id,
       narration: unit.narration,
       tts_input: unit.tts_input,
+      model_source: unit.model_source,
+      afterNarration: narration,
     });
     unit.narration = narration;
     delete unit.model_source;
@@ -627,6 +642,9 @@ export const useEditorStore = defineStore('editor', () => {
       unitId: unit.id,
       narration: unit.narration,
       tts_input: unit.tts_input,
+      model_source: unit.model_source,
+      afterNarration: unit.narration,
+      afterTtsInput: next,
     });
     unit.tts_input = next;
     invalidateUnit(unit, { keepReviewed: options?.keepReviewed });
@@ -640,9 +658,14 @@ export const useEditorStore = defineStore('editor', () => {
     if (!snap || readOnly.value) return false;
     const unit = units.value.find((u) => u.id === snap.unitId);
     if (!unit || unit.locked) return false;
+    if (unit.narration !== snap.afterNarration || unit.tts_input !== snap.afterTtsInput) {
+      impactNotice.value = '此语段已经有新编排，不能用旧撤销记录覆盖。';
+      return false;
+    }
     undoStack.value.pop();
     unit.narration = snap.narration;
-    delete unit.model_source;
+    if (snap.model_source === undefined) delete unit.model_source;
+    else unit.model_source = snap.model_source;
     unit.tts_input = snap.tts_input;
     invalidateUnit(unit);
     return true;
@@ -721,7 +744,8 @@ export const useEditorStore = defineStore('editor', () => {
       page,
       unitId,
       label: `${labels[kind]} #${countOnPage + 1}`,
-      triggerWord: '重点',
+      triggerWord: '',
+      coordinateSpace: 'image-v1',
       x: Math.min(0.65, 0.16 + offset),
       y: Math.min(0.65, 0.24 + offset),
       w: kind === 'underline' ? 0.36 : 0.28,
@@ -753,10 +777,8 @@ export const useEditorStore = defineStore('editor', () => {
       unitId,
       label: `${labels[kind]} #${countOnPage + 1}`,
       triggerWord: '',
-      x: Number(Math.max(0, Math.min(0.95, rect.x)).toFixed(3)),
-      y: Number(Math.max(0, Math.min(0.95, rect.y)).toFixed(3)),
-      w: Number(Math.max(0.05, Math.min(1 - rect.x, rect.w)).toFixed(3)),
-      h: Number(Math.max(0.04, Math.min(1 - rect.y, rect.h)).toFixed(3)),
+      coordinateSpace: 'image-v1',
+      ...boundedAnnotation(rect),
     });
     selectedAnnotationId.value = newId;
     impactNotice.value = `已在第 ${page} 页画出「${labels[kind]}」：可拖动调整位置，或在右侧讲稿中划选词语设为触发词`;
@@ -827,10 +849,12 @@ export const useEditorStore = defineStore('editor', () => {
     const box = annotations.value.find((a) => a.id === id);
     if (!box || readOnly.value) return;
     markDirty();
-    if (patch.x !== undefined) box.x = Math.max(0, Math.min(1, patch.x));
-    if (patch.y !== undefined) box.y = Math.max(0, Math.min(1, patch.y));
-    if (patch.w !== undefined) box.w = Math.max(0.05, Math.min(1, patch.w));
-    if (patch.h !== undefined) box.h = Math.max(0.05, Math.min(1, patch.h));
+    if ([patch.x, patch.y, patch.w, patch.h].some(v => v !== undefined)) {
+      Object.assign(box, boundedAnnotation({
+        x: patch.x ?? box.x, y: patch.y ?? box.y,
+        w: patch.w ?? box.w, h: patch.h ?? box.h,
+      }), { coordinateSpace: 'image-v1' });
+    }
     if (patch.triggerWord !== undefined) box.triggerWord = patch.triggerWord;
   }
 
@@ -917,6 +941,7 @@ export const useEditorStore = defineStore('editor', () => {
     selectedUnit,
     unitsOnSelectedPage,
     unreviewedCount,
+    annotationTriggerProblems,
     reviewedCountByPage,
     buildDraftCoursePayload,
     syncDraftToBackend,

@@ -86,7 +86,7 @@ function onProviderChange(event: Event) {
           <div class="health-card">
             <span class="health-label">动画静态化</span>
             <strong class="health-val tabular-nums">{{ session.staticizedPages.length }} 页</strong>
-            <span class="health-sub">动画仅保留静态画面，缺图页需手动补图</span>
+            <span class="health-sub">制作仅使用已校验的静态页图，不播放 PPT 原动画；请核对画面，缺图页需补图</span>
           </div>
         </div>
 

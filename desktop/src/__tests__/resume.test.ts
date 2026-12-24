@@ -1,4 +1,5 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
+import { createHash } from 'node:crypto';
 import { createPinia, disposePinia, setActivePinia, type Pinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App.vue';
@@ -317,12 +318,17 @@ describe('Project entry points and receipt-driven persistence', () => {
   it('imports a hash-matched duplicate as a real independent project and preserves a long Unicode script exactly', async () => {
     const notes = '这是原文。'.repeat(120) + '🧪\n第二段，完整保留。'.repeat(65);
     opened.deck!.slides[0]!.source_notes = notes;
+    const digest = createHash('sha256').update('mock-pptx').digest('hex');
+    opened.project.source_sha = digest;
+    opened.deck!.snapshot.sha256 = digest;
     const input = wrapper.get('input[type=file]');
     Object.defineProperty(input.element, 'files', { value: [new File(['mock-pptx'], '不同名字.pptx')] });
     await input.trigger('change');
     await vi.waitFor(() => expect(wrapper.find('.duplicate-box').exists()).toBe(true));
     expect(requests('project_create')).toHaveLength(0);
+    expect(requests('deck_import_bytes')).toHaveLength(0);
     await wrapper.get('.duplicate-box .btn-primary').trigger('click');
+    await vi.waitFor(() => expect(requests('project_save_workspace')).toHaveLength(1));
     await flushPromises();
     const session = useImportSessionStore();
     const editor = useEditorStore();
@@ -405,7 +411,8 @@ describe('Project entry points and receipt-driven persistence', () => {
 
   it('does not classify a same-name PPTX with a different SHA as a duplicate or turn it into a demo', async () => {
     opened.deck!.snapshot.original_name = opened.project.title + '.pptx';
-    opened.deck!.snapshot.sha256 = 'c'.repeat(64);
+    const digest = createHash('sha256').update('mock').digest('hex');
+    opened.deck!.snapshot.sha256 = digest;
     const input = wrapper.get('input[type=file]');
     Object.defineProperty(input.element, 'files', { value: [new File(['mock'], opened.deck!.snapshot.original_name)] });
     await input.trigger('change');
@@ -413,7 +420,7 @@ describe('Project entry points and receipt-driven persistence', () => {
     expect(wrapper.find('.duplicate-box').exists()).toBe(false);
     expect(useImportSessionStore().demoMode).toBe(false);
     expect(useImportSessionStore().slides[0]?.title).toBe('原封面');
-    expect(requests('project_create')[0].body.source_sha256).toBe('c'.repeat(64));
+    expect(requests('project_create')[0].body.source_sha256).toBe(digest);
   });
 
   it('does not open a different project or manufacture browser save receipts', async () => {
@@ -428,4 +435,27 @@ describe('Project entry points and receipt-driven persistence', () => {
     expect((await createProject({ title: '示例', source_sha256: sha, draft: opened.draft })).ok).toBe(false);
     expect((await saveDraft('wrong-id', 1, 1, opened.draft)).ok).toBe(false);
   });
+  it('persists recovered model provenance after undo and restores it on reopening', async () => {
+    const source = '11111111-2222-4333-8444-555555555555:P1';
+    opened.workspace!.model_sources = { a1: source };
+    await openRecent();
+    const editor = useEditorStore();
+    const original = editor.units[0]!.narration;
+    expect(editor.units[0]!.model_source).toBe(source);
+    editor.updateUnitNarration('a1', '修改原稿');
+    expect(editor.units[0]!.model_source).toBeUndefined();
+    expect(editor.undoLastEdit()).toBe(true);
+    expect(editor.units[0]!.narration).toBe(original);
+    expect(await editor.saveCurrentDraft()).toBe(true);
+    const savedWorkspace = requests('project_save_workspace').at(-1).body;
+    const savedDraft = requests('draft_save').at(-1).body.draft;
+    expect(savedWorkspace.model_sources).toEqual({ a1: source });
+    const receipt = { ...opened, draft: savedDraft, workspace: savedWorkspace };
+    const session = useImportSessionStore();
+    session.restoreProject(receipt);
+    editor.restoreProject(receipt, editor.draftSeq);
+    expect(editor.units[0]!.model_source).toBe(source);
+    expect(editor.units[0]!.narration).toBe(original);
+  });
+
 });

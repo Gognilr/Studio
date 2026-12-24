@@ -6,6 +6,7 @@ import SpeakerSheet from '../views/SpeakerSheet.vue';
 import LessonDesk from '../views/LessonDesk.vue';
 import { useEditorStore } from '../stores/editor';
 import { useImportSessionStore } from '../stores/session';
+import { usePreviewAudioStore } from '../stores/previewAudio';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -143,6 +144,8 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     expect(invoke.mock.calls.length).toBeGreaterThanOrEqual(2);
     expect(invoke.mock.calls[0]?.[1].req.body).toMatchObject({ speaker_id: 'test', speaker_rev: 7, page: 1 });
     expect(session.slides[0]?.sampleGenerated).toBe(true);
+    const samples = usePreviewAudioStore();
+    expect(samples.auditionedPages).not.toContain(1);
     await play.trigger('click');
     await flushPromises();
     expect(playSpy).toHaveBeenCalled();
@@ -151,7 +154,9 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     expect(playSpy).toHaveBeenCalledTimes(2);
     await wrapper.get('audio.hidden-audio').trigger('ended');
     expect(editor.isPlaying).toBe(false);
+    expect(samples.auditionedPages).toContain(1);
     session.selectedSpeakerId = null;
+    expect(samples.auditionedPages).toHaveLength(0);
     expect(session.slides[0]?.sampleGenerated).toBe(false);
     expect(editor.units[0]?.audioDataUrl).toBeUndefined();
     wrapper.unmount();
@@ -255,4 +260,30 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     expect(returnedButtons[2]?.attributes('disabled')).toBeUndefined();
     returned.unmount();
   });
+  it('reports partial representative generation honestly and continues independent pages', async () => {
+    const { session, editor, wrapper } = lesson();
+    const sample = usePreviewAudioStore();
+    // Use an exact three-page fixture with one unit each.
+    session.slides = session.slides.slice(0, 3);
+    editor.units = editor.units.slice(0, 3).map((u, i) => ({ ...u, page: i+1 }));
+    session.slides.forEach(s => s.sampleGenerated = false);
+    invoke.mockImplementation((_cmd, { req }) => req.body.page === 2
+      ? { ok: false, error: { message: '模拟页2失败' } } : previewReply(req.body));
+    expect(await sample.generateRepresentativeSamples()).toBe(false);
+    expect(sample.batchResult).toEqual({ completed: [1,3], failed: [2], pending: [] });
+    expect(sample.generatedPages).toEqual([1,3]);
+    expect(sample.auditionedPages).toHaveLength(0);
+    expect(sample.synthError).toContain('失败页 2');
+    expect(editor.impactNotice).not.toContain('已完成样片验收');
+    // Retry just the failed page, not the successful pages or a new batch.
+    invoke.mockClear().mockImplementation((_cmd, { req }) => previewReply(req.body));
+    expect(await sample.generateSamplePage(2)).toBe(true);
+    expect(invoke.mock.calls.map(([, args]) => args.req.body.page)).toEqual([2]);
+    expect(sample.batchResult).toEqual({ completed: [1,2,3], failed: [], pending: [] });
+    expect(sample.generatedPages).toEqual([1,2,3]);
+    expect(sample.auditionedPages).toHaveLength(0);
+    expect(sample.synthError).not.toContain('失败页');
+    wrapper.unmount();
+  });
+
 });

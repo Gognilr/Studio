@@ -51,7 +51,7 @@ async function handleDrop(event: DragEvent) {
 
 async function handleDeckFile(file: File) {
   if (props.readOnlyStore || props.opening || session.parsing) return;
-  const ok = await session.importDeckFile(file, props.projects);
+  const ok = await session.importDeckFile(file);
   if (ok) emit('openIntake');
 }
 
@@ -64,15 +64,16 @@ function handleLoadDemo() {
 function handleOpenExistingFromConflict() {
   const conflict = session.duplicateConflict;
   if (!conflict) return;
-  const match = props.projects.find((p) => p.id === conflict.existingProjectId);
+  if (session.parsing || props.opening) return;
+  const match = session.duplicateProject ?? props.projects.find(p => p.id === conflict.existingProjectId);
   session.dismissDuplicate();
   if (match) {
     emit('resumeProject', match);
   }
 }
 
-function handleCreateCopyFromConflict() {
-  if (!props.readOnlyStore && !props.opening && session.resolveDuplicateAsCopy()) emit('openIntake');
+async function handleCreateCopyFromConflict() {
+  if (!props.readOnlyStore && !props.opening && await session.resolveDuplicateAsCopy()) emit('openIntake');
 }
 
 </script>
@@ -116,11 +117,14 @@ function handleCreateCopyFromConflict() {
         </p>
       </div>
       <div class="duplicate-actions">
-        <button type="button" class="btn-secondary" @click="handleOpenExistingFromConflict">
+        <button type="button" class="btn-secondary" :disabled="session.parsing || opening" @click="handleOpenExistingFromConflict">
           打开已有项目
         </button>
-        <button type="button" class="btn-primary" @click="handleCreateCopyFromConflict">
-          创建独立副本
+        <button type="button" class="btn-primary" :disabled="session.parsing || opening || readOnlyStore" @click="handleCreateCopyFromConflict">
+          {{ session.parsing ? '正在创建副本…' : '创建独立副本' }}
+        </button>
+        <button type="button" class="btn-ghost" :disabled="session.parsing || opening" @click="session.dismissDuplicate()">
+          取消
         </button>
       </div>
     </div>

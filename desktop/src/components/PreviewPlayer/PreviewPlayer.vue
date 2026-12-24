@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { containRect, imagePoint, annotationStyle, type Rect } from './imageGeometry';
 import type { AnnotationBox, AnnotationKind, DemoSlideMeta, DemoUnitExtended } from '../../fixtures/demoCourse';
 import { useEditorStore } from '../../stores/editor';
+import { useImportSessionStore } from '../../stores/session';
 
 const props = defineProps<{
   slide: DemoSlideMeta | null;
@@ -27,6 +29,7 @@ const emit = defineEmits<{
 }>();
 
 const editor = useEditorStore();
+const session = useImportSessionStore();
 const showVisualTools = ref(false);
 const showCoordInputs = ref(false);
 const activeBrush = ref<AnnotationKind | null>(null);
@@ -37,6 +40,44 @@ watch(() => props.mode, (m) => {
   }
 }, { immediate: true });
 const canvasInnerRef = ref<HTMLElement | null>(null);
+const imageRef = ref<HTMLImageElement | null>(null);
+const stageSize = ref({ w: 0, h: 0 });
+const imageSize = ref<{ w: number; h: number } | null>(null);
+let resizeObserver: ResizeObserver | undefined;
+function measureStage() {
+  const box = canvasInnerRef.value?.getBoundingClientRect();
+  if (box) stageSize.value = { w: box.width, h: box.height };
+}
+function measureImage() {
+  const img = imageRef.value;
+  imageSize.value = img?.naturalWidth && img.naturalHeight
+    ? { w: img.naturalWidth, h: img.naturalHeight } : null;
+  measureStage();
+}
+const imageFrame = computed(() => {
+  const { w, h } = stageSize.value;
+  if (!props.slide?.imageDataUrl) return session.demoMode ? containRect(w, h, w, h) : null;
+  const img = imageSize.value;
+  return img ? containRect(w, h, img.w, img.h) : null;
+});
+function overlayStyle(rect: Rect) {
+  const frame = imageFrame.value;
+  return frame ? annotationStyle(rect, frame, stageSize.value.w, stageSize.value.h)
+    : { visibility: 'hidden' as const };
+}
+onMounted(() => {
+  measureStage();
+  measureImage();
+  if (canvasInnerRef.value && typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(measureStage);
+    resizeObserver.observe(canvasInnerRef.value);
+  }
+});
+watch(() => props.slide?.imageDataUrl, () => { imageSize.value = null; }, { flush: 'sync' });
+watch(() => [props.slide?.page, props.unit?.id], () => {
+  dragState.value = null;
+  annEdit.value = null;
+}, { flush: 'sync' });
 const audioRef = ref<HTMLAudioElement | null>(null);
 const audioError = ref<string | null>(null);
 let activeBlobUrl: string | null = null;
@@ -72,15 +113,15 @@ function startAnnEdit(ann: AnnotationBox, mode: 'move' | 'resize', e: PointerEve
   };
 }
 
-function triggerMatchCount(word: string): number {
-  const w = word.trim();
-  const narration = props.unit?.narration ?? '';
+function triggerMatchCount(ann: AnnotationBox): number {
+  const w = ann.triggerWord.trim();
+  const narration = editor.units.find(u => u.id === ann.unitId)?.narration ?? '';
   if (!w || !narration) return 0;
   let count = 0;
   let pos = 0;
   while ((pos = narration.indexOf(w, pos)) !== -1) {
     count += 1;
-    pos += w.length;
+    pos += 1;
   }
   return count;
 }
@@ -115,19 +156,17 @@ function toggleBrush(kind: AnnotationKind) {
   activeBrush.value = activeBrush.value === kind ? null : kind;
 }
 
-function getNormalizedPoint(e: PointerEvent): { x: number; y: number } | null {
+function getNormalizedPoint(e: PointerEvent, allowClamp = false): { x: number; y: number } | null {
   const el = canvasInnerRef.value;
-  if (!el) return null;
+  const frame = imageFrame.value;
+  if (!el || !frame) return null;
   const rect = el.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return null;
-  const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-  const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-  return { x, y };
+  return imagePoint(e.clientX - rect.left, e.clientY - rect.top, frame, allowClamp);
 }
 
 function onCanvasPointerDown(e: PointerEvent) {
-  if (!activeBrush.value || !props.slide) return;
-  if ((e.target as HTMLElement | null)?.closest('.ann-remove-btn')) return;
+  if (!activeBrush.value || !props.slide || !props.unit || props.unit.page !== props.slide.page) return;
+  if ((e.target as HTMLElement | null)?.closest('.ann-remove-btn') || (!session.demoMode && !props.slide.imageDataUrl)) return;
   const pt = getNormalizedPoint(e);
   if (!pt) return;
   e.preventDefault();
@@ -136,7 +175,7 @@ function onCanvasPointerDown(e: PointerEvent) {
 
 function onCanvasPointerMove(e: PointerEvent) {
   if (annEdit.value) {
-    const pt = getNormalizedPoint(e);
+    const pt = getNormalizedPoint(e, true);
     if (!pt) return;
     const { id, mode, startPt, orig } = annEdit.value;
     const dx = pt.x - startPt.x;
@@ -144,16 +183,16 @@ function onCanvasPointerMove(e: PointerEvent) {
     if (mode === 'move') {
       const nx = Math.max(0, Math.min(1 - orig.w, orig.x + dx));
       const ny = Math.max(0, Math.min(1 - orig.h, orig.y + dy));
-      emit('updateAnnotation', id, { x: Number(nx.toFixed(3)), y: Number(ny.toFixed(3)) });
+      emit('updateAnnotation', id, { x: nx, y: ny });
     } else {
       const nw = Math.max(0.05, Math.min(1 - orig.x, orig.w + dx));
       const nh = Math.max(0.03, Math.min(1 - orig.y, orig.h + dy));
-      emit('updateAnnotation', id, { w: Number(nw.toFixed(3)), h: Number(nh.toFixed(3)) });
+      emit('updateAnnotation', id, { w: nw, h: nh });
     }
     return;
   }
   if (!dragState.value) return;
-  const pt = getNormalizedPoint(e);
+  const pt = getNormalizedPoint(e, true);
   if (!pt) return;
   dragState.value = { ...dragState.value, currX: pt.x, currY: pt.y };
 }
@@ -170,7 +209,8 @@ function onCanvasPointerUp() {
   const box = draftBox.value;
   const kind = activeBrush.value;
   const page = props.slide.page;
-  const unitId = props.unit?.id || 'u-01';
+  const unitId = props.unit?.id;
+  if (!unitId) { dragState.value = null; return; }
   dragState.value = null;
 
   if (!box) return;
@@ -290,6 +330,7 @@ watch(() => props.playbackRate, rate => {
 
 onBeforeUnmount(() => {
   stopAudioPlayback();
+  resizeObserver?.disconnect();
 });
 </script>
 
@@ -374,6 +415,10 @@ onBeforeUnmount(() => {
           </div>
           <img
             v-if="slide?.imageDataUrl"
+            ref="imageRef"
+            :key="slide.imageDataUrl"
+            @load="measureImage"
+            @error="imageSize = null"
             :src="slide.imageDataUrl"
             :alt="`第 ${slide.page} 页：${slide.title}`"
             class="stage-slide-img"
@@ -390,17 +435,14 @@ onBeforeUnmount(() => {
             :key="ann.id"
             class="ann-overlay"
             :class="[`ann-${ann.kind || 'circle'}`, { 'ann-selected': mode === 'script' && editor.selectedAnnotationId === ann.id, 'ann-draggable': mode === 'script' && !activeBrush }]"
-            :style="{
-              left: `${ann.x * 100}%`,
-              top: `${ann.y * 100}%`,
-              width: `${ann.w * 100}%`,
-              height: `${ann.h * 100}%`,
-            }"
+            :style="overlayStyle(ann)"
             @pointerdown="startAnnEdit(ann, 'move', $event)"
           >
             <span class="ann-badge">
               {{ ann.label }}
-              <span class="ann-trigger-chip">{{ ann.triggerWord ? `「${ann.triggerWord}」` : '段首出现' }}</span>
+              <span v-if="!ann.coordinateSpace && imageFrame && (imageFrame.x > .5 || imageFrame.y > .5)" title="按成片实际原图坐标显示；旧标注可能曾受留白影响，请核对位置。">（旧版，核对位置）</span>
+              <span class="ann-trigger-chip">{{ ann.triggerWord.trim() ? `「${ann.triggerWord}」` : '段首出现' }}</span>
+              <span v-if="ann.triggerWord.trim() && triggerMatchCount(ann) !== 1" class="trigger-hint warn" title="编辑触发词或留空从段首出现">触发词无效</span>
               <button
                 v-if="mode === 'script'"
                 type="button"
@@ -426,12 +468,7 @@ onBeforeUnmount(() => {
             v-if="draftBox && activeBrush"
             class="ann-overlay ann-draft"
             :class="`ann-${activeBrush}`"
-            :style="{
-              left: `${draftBox.x * 100}%`,
-              top: `${draftBox.y * 100}%`,
-              width: `${draftBox.w * 100}%`,
-              height: `${draftBox.h * 100}%`,
-            }"
+            :style="overlayStyle(draftBox)"
           />
         </div>
 
@@ -486,14 +523,14 @@ onBeforeUnmount(() => {
           <input
             type="text"
             :value="ann.triggerWord"
-            placeholder="留空则段首300ms出现，或在右侧讲稿划词"
+            placeholder="留空则从本段开始，或在右侧讲稿划词"
             class="mini-input trigger-input"
             @input="emit('updateAnnotation', ann.id, { triggerWord: ($event.target as HTMLInputElement).value })"
           />
         </label>
         <span v-if="!ann.triggerWord.trim()" class="trigger-hint muted">段首出现</span>
-        <span v-else-if="triggerMatchCount(ann.triggerWord) === 1" class="trigger-hint ok">✓ 唯一命中（提前150ms起笔）</span>
-        <span v-else-if="triggerMatchCount(ann.triggerWord) > 1" class="trigger-hint warn">重复出现，建议加长词组</span>
+        <span v-else-if="triggerMatchCount(ann) === 1" class="trigger-hint ok">✓ 唯一命中（讲到该词时起笔）</span>
+        <span v-else-if="triggerMatchCount(ann) > 1" class="trigger-hint warn">重复出现，建议加长词组</span>
         <span v-else class="trigger-hint warn">当前语段未找到该词</span>
         <template v-if="showCoordInputs">
           <label class="coord-field">

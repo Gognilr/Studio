@@ -28,6 +28,8 @@ pub(crate) struct Annotation {
     pub(crate) unit_id: String,
     pub(crate) label: String,
     pub(crate) trigger_word: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) coordinate_space: Option<String>,
     pub(crate) x: f64,
     pub(crate) y: f64,
     pub(crate) w: f64,
@@ -258,6 +260,7 @@ impl Workspace {
                     && a.kind
                         .as_deref()
                         .is_none_or(|s| matches!(s, "circle" | "underline" | "highlight" | "arrow"))
+                    && a.coordinate_space.as_deref().is_none_or(|v| v == "image-v1")
                     && [a.x, a.y, a.w, a.h].iter().all(|v| (0.0..=1.0).contains(v))
             })
     }
@@ -324,6 +327,15 @@ pub(crate) fn render_images(
     workspace: &Workspace,
     draft: &DraftCourse,
 ) -> Result<BTreeMap<u32, Vec<u8>>, String> {
+    render_selected_images(root, workspace, draft, None)
+}
+
+pub(crate) fn render_selected_images(
+    root: &Path,
+    workspace: &Workspace,
+    draft: &DraftCourse,
+    selected_pages: Option<&BTreeSet<u32>>,
+) -> Result<BTreeMap<u32, Vec<u8>>, String> {
     let slug = workspace
         .source_slug
         .as_deref()
@@ -333,7 +345,7 @@ pub(crate) fn render_images(
     if deck.page_count != draft.page_count {
         return Err("课件页数与讲稿不一致".into());
     }
-    images::production_images(&dir, &deck, &workspace.slide_images)
+    images::production_images(&dir, &deck, &workspace.slide_images, selected_pages)
 }
 
 pub async fn open(store: &StudioStore, req: IpcRequest<OpenBody>) -> IpcResponse<Opened> {
@@ -693,8 +705,8 @@ mod tests {
         let src = pptx::build_zip(&[
             ("ppt/presentation.xml", br#"<p:presentation xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId r:id="b" id="822"/><p:sldId r:id="a" id="263"/></p:sldIdLst><p:sldSz cx="1600" cy="900"/></p:presentation>"#),
             ("ppt/_rels/presentation.xml.rels", br#"<Relationships><Relationship Id="a" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="b" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide20.xml"/></Relationships>"#),
-            ("ppt/slides/slide1.xml", br#"<p:sld><a:p><a:t>FIRST</a:t></a:p></p:sld>"#),
-            ("ppt/slides/slide20.xml", br#"<p:sld show="0"><a:p><a:t>SECOND</a:t></a:p></p:sld>"#),
+            ("ppt/slides/slide1.xml", br#"<p:sld><a:p><a:t>FIRST</a:t></a:p><p:timing/></p:sld>"#),
+            ("ppt/slides/slide20.xml", br#"<p:sld show="0"><a:p><a:t>SECOND</a:t></a:p><p:timing/></p:sld>"#),
             ("ppt/slides/_rels/slide1.xml.rels", br#"<Relationships><Relationship Id="n" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide7.xml"/></Relationships>"#),
             ("ppt/notesSlides/notesSlide7.xml", br#"<p:notes><p:sp><p:ph type="body"/><a:p><a:t>FIRST NOTES</a:t></a:p></p:sp></p:notes>"#),
         ]);
@@ -733,6 +745,15 @@ mod tests {
         assert_eq!(parsed.slides[1].source_notes, "FIRST NOTES");
         assert!(!parsed.slides[0].missing_image);
         assert!(parsed.slides[1].missing_image);
+        assert!(parsed.slides.iter().all(|slide| slide.has_staticized_animation));
+        let dir = deck_dir(&root, "deck-test").unwrap();
+        let first = BTreeSet::from([1u32]);
+        let second = BTreeSet::from([2u32]);
+        // Native verified static frame can be rendered even if another animated
+        // page is missing or corrupt; entire course or that missing page fail.
+        assert!(images::production_images(&dir, &parsed, &BTreeMap::new(), Some(&first)).is_ok());
+        assert!(images::production_images(&dir, &parsed, &BTreeMap::new(), Some(&second)).unwrap_err().contains("第 2 页"));
+        assert!(images::production_images(&dir, &parsed, &BTreeMap::new(), None).unwrap_err().contains("第 2 页"));
         let image = |id: u32, page: u32, b64: &str, source: &str| {
             serde_json::from_value(json!({
             "source_slug":"deck-test", "source_sha256":source, "page":page, "slide_id":id, "bytes_base64":b64
@@ -816,11 +837,15 @@ mod tests {
         let images = render_images(&root, &selected, &restored.draft).unwrap();
         assert_eq!(images[&1], decode_base64_std(WIDE).unwrap());
         assert_eq!(images[&2], decode_base64_std(STANDARD).unwrap());
+        let only = render_selected_images(&root, &selected, &restored.draft, Some(&second)).unwrap();
+        assert_eq!(only.keys().copied().collect::<Vec<_>>(), vec![2]);
         let ordinary = dir.join("slides/slide_001.png");
         std::fs::write(&ordinary, decode_base64_std(STANDARD).unwrap()).unwrap();
         assert!(render_images(&root, &selected, &restored.draft)
             .unwrap_err()
             .contains("第 1 页"));
+        assert!(render_selected_images(&root, &selected, &restored.draft, Some(&second)).is_ok());
+        assert!(render_selected_images(&root, &selected, &restored.draft, Some(&first)).is_err());
         std::fs::write(&ordinary, decode_base64_std(WIDE).unwrap()).unwrap();
         let asset = dir.join(format!("slides/manual_002_{}.png", png.sha256));
         std::fs::write(asset, decode_base64_std(WIDE).unwrap()).unwrap();

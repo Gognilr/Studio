@@ -98,9 +98,8 @@ function handleKeydown(e: KeyboardEvent) {
   }
 }
 
-const generatedSampleCount = computed(
-  () => session.slides.filter((s) => s.sampleGenerated).length
-);
+const generatedSampleCount = computed(() => previewAudio.generatedPages.length);
+const playedSampleCount = computed(() => previewAudio.auditionedPages.length);
 
 async function handleRedub(id: string, speed: number, pause: number) {
   await previewAudio.redubUnit(id, speed, pause);
@@ -163,6 +162,8 @@ function handleAuditionCurrentPage() {
 function onSegmentEnded(id: string) {
   if (disposed || !editor.isPlaying || id !== editor.selectedUnitId) return;
   const page = playingPage;
+  if (page !== editor.selectedPage) return;
+  previewAudio.recordPlayedUnit(id);
   const units = editor.units.filter((u) => u.page === page);
   const i = units.findIndex(u => u.id === id);
   const next = units[i + 1];
@@ -217,7 +218,7 @@ onBeforeUnmount(() => {
         >
           <span>分页语音试听</span>
           <span class="sample-tab-badge tabular-nums" :class="{ ok: generatedSampleCount > 0 }">
-            {{ generatedSampleCount > 0 ? `已试听 ${generatedSampleCount}/${session.slides.length} 页` : '快速抽查' }}
+            {{ generatedSampleCount > 0 ? `已生成 ${generatedSampleCount} · 已播放 ${playedSampleCount} 页` : '快速抽查' }}
           </span>
         </button>
         <button
@@ -238,7 +239,7 @@ onBeforeUnmount(() => {
 
       <div v-if="props.mode === 'sample' && sampleTab === 'audio'" class="sample-guide-bar" role="region" aria-label="样片生成与试听操作栏">
         <div class="sample-guide-info">
-          <strong>分页语音试听（已合成 {{ generatedSampleCount }} / {{ session.slides.length }} 页）</strong>
+          <strong>分页语音试听（已合成 {{ generatedSampleCount }}/{{ session.slides.length }} 页，已播放完整 {{ playedSampleCount }} 页）</strong>
           <span class="sample-guide-sub">
             建议先抽查首、中、尾 3 页或当前页语音；听出问题可在右侧直接改发音、语速和停顿。
           </span>
