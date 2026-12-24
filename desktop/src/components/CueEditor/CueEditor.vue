@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import type { DemoSlideMeta, DemoUnitExtended } from '../../fixtures/demoCourse';
+import type { AnnotationBox, AnnotationKind, DemoSlideMeta, DemoUnitExtended } from '../../fixtures/demoCourse';
 import { useEditorStore } from '../../stores/editor';
 import { useImportSessionStore } from '../../stores/session';
 
@@ -14,6 +14,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   openSpeaker: [trigger: HTMLElement | null];
   redub: [id: string, speed: number, pause: number];
+  editScript: [];
 }>();
 
 const editor = useEditorStore();
@@ -23,6 +24,122 @@ const scrollTop = ref(0);
 const isComposing = ref(false);
 const showSourceNotes = ref(false);
 const hideReviewed = ref(false);
+const selectedPhrase = ref('');
+
+const activePageAnnotations = computed(() =>
+  editor.annotations.filter((a) => a.page === editor.selectedPage)
+);
+
+const boundPageAnnotations = computed(() =>
+  activePageAnnotations.value.filter((a) => a.triggerWord.trim().length > 0)
+);
+
+const targetAnnotation = computed(() => {
+  const list = activePageAnnotations.value;
+  if (!list.length) return null;
+  return list.find((a) => a.id === editor.selectedAnnotationId) ?? list[list.length - 1] ?? null;
+});
+
+interface TextHighlightSeg {
+  text: string;
+  kind?: AnnotationKind;
+  annId?: string;
+  label?: string;
+}
+
+function buildHighlightSegments(text: string, page: number): TextHighlightSeg[] {
+  if (!text) return [];
+  const anns = editor.annotations
+    .filter((a) => a.page === page && a.triggerWord.trim().length > 0)
+    .sort((a, b) => b.triggerWord.trim().length - a.triggerWord.trim().length);
+  if (!anns.length) return [{ text }];
+
+  interface Span {
+    start: number;
+    end: number;
+    kind: AnnotationKind;
+    annId: string;
+    label: string;
+  }
+  const spans: Span[] = [];
+  for (const ann of anns) {
+    const word = ann.triggerWord.trim();
+    let pos = 0;
+    while ((pos = text.indexOf(word, pos)) !== -1) {
+      const end = pos + word.length;
+      const overlaps = spans.some((s) => !(end <= s.start || pos >= s.end));
+      if (!overlaps) {
+        spans.push({ start: pos, end, kind: ann.kind, annId: ann.id, label: ann.label });
+      }
+      pos = end;
+    }
+  }
+  if (!spans.length) return [{ text }];
+  spans.sort((a, b) => a.start - b.start);
+
+  const out: TextHighlightSeg[] = [];
+  let cursor = 0;
+  for (const s of spans) {
+    if (s.start > cursor) out.push({ text: text.slice(cursor, s.start) });
+    out.push({ text: text.slice(s.start, s.end), kind: s.kind, annId: s.annId, label: s.label });
+    cursor = s.end;
+  }
+  if (cursor < text.length) out.push({ text: text.slice(cursor) });
+  return out;
+}
+
+function syncTextareaBackdrop(ta: HTMLTextAreaElement | null) {
+  if (!ta) return;
+  const wrap = ta.parentElement;
+  const backdrop = wrap?.querySelector<HTMLElement>('.cue-highlight-backdrop');
+  if (!backdrop) return;
+  backdrop.scrollTop = ta.scrollTop;
+  backdrop.scrollLeft = ta.scrollLeft;
+  const scrollbarW = Math.max(0, ta.offsetWidth - ta.clientWidth - 2);
+  backdrop.style.paddingRight = `${10 + scrollbarW}px`;
+}
+
+function focusTriggerAnnotation(ann: AnnotationBox) {
+  editor.selectedAnnotationId = ann.id;
+  const list = listScrollRef.value;
+  const ta = list?.querySelector<HTMLTextAreaElement>('.cue-card.active .cue-textarea');
+  const word = ann.triggerWord.trim();
+  if (!ta || !word) return;
+  const idx = ta.value.indexOf(word);
+  if (idx >= 0) {
+    ta.focus();
+    ta.setSelectionRange(idx, idx + word.length);
+    syncTextareaBackdrop(ta);
+  }
+}
+
+function clearTriggerAnnotation(ann: AnnotationBox) {
+  editor.updateAnnotationCoords(ann.id, { triggerWord: '' });
+  editor.impactNotice = `已清除「${ann.label}」的触发词（将改为段首出现）`;
+}
+
+function captureSelection(e: Event) {
+  const ta = e.target as HTMLTextAreaElement | null;
+  if (!ta) return;
+  syncTextareaBackdrop(ta);
+  const start = ta.selectionStart ?? 0;
+  const end = ta.selectionEnd ?? 0;
+  const text = end > start ? ta.value.slice(start, end).trim() : '';
+  selectedPhrase.value = text.length >= 1 && text.length <= 24 ? text : '';
+}
+
+function bindSelectedPhraseToAnnotation() {
+  const ann = targetAnnotation.value;
+  const phrase = selectedPhrase.value.trim();
+  if (!ann || !phrase) return;
+  editor.updateAnnotationCoords(ann.id, { triggerWord: phrase });
+  editor.impactNotice = `已将「${phrase}」设为「${ann.label}」触发词（讲到此词提前 150ms 起笔）`;
+  selectedPhrase.value = '';
+  nextTick(() => {
+    const ta = listScrollRef.value?.querySelector<HTMLTextAreaElement>('.cue-card.active .cue-textarea') ?? null;
+    syncTextareaBackdrop(ta);
+  });
+}
 
 // Simple windowing for long lessons (155+ units) while keeping selected unit always reachable
 const rowEstimate = ref(64);
@@ -118,6 +235,7 @@ function syncActiveTextareaHeight() {
   if (!list) return;
   const ta = list.querySelector<HTMLTextAreaElement>('.cue-card.active .cue-textarea');
   autoResizeTextarea(ta);
+  syncTextareaBackdrop(ta);
 }
 
 // Scroll only this list, never the page or its preview. A programmatic jump
@@ -270,7 +388,7 @@ function onCompositionEnd(unitId: string, event: CompositionEvent) {
 function onTtsInput(unitId: string, event: Event) {
   if (isComposing.value) return;
   const val = (event.target as HTMLInputElement).value;
-  editor.updateUnitTtsInput(unitId, val);
+  editor.updateUnitTtsInput(unitId, val, { keepReviewed: props.mode === 'sample' });
 }
 
 function triggerSegmentRedub() {
@@ -281,8 +399,8 @@ function triggerSegmentRedub() {
 
 <template>
   <aside class="cue-editor" :class="{ 'cue-editor--script': mode === 'script' }" aria-label="讲稿与语段编辑工作区">
-    <!-- Read-only source notes for active page -->
-    <div class="source-note-box">
+    <!-- Read-only source notes for active page (script mode only) -->
+    <div v-if="mode === 'script'" class="source-note-box">
       <div class="box-head">
         <button
           type="button"
@@ -301,6 +419,17 @@ function triggerSegmentRedub() {
           第 {{ editor.selectedPage }} 页无可用的原始备注。
         </p>
       </template>
+    </div>
+    <div v-else class="sample-cue-head">
+      <span class="sample-cue-title">跟读与发音微调</span>
+      <div class="sample-cue-head-right">
+        <span class="save-badge" :class="editor.saveState" role="status" :title="editor.lastBackendSyncError ?? ''">
+          {{ editor.saveMessage }}
+        </span>
+        <button type="button" class="btn-ghost sample-edit-script-btn" @click="emit('editScript')">
+          返回改讲稿
+        </button>
+      </div>
     </div>
 
     <!-- Conflict banner preserving local draft -->
@@ -420,7 +549,13 @@ function triggerSegmentRedub() {
               </div>
             </div>
             <p class="cue-preview" :class="item.unit.reviewed ? 'is-reviewed' : 'is-pending'">
-              {{ item.unit.narration || '（空讲稿）' }}
+              <template v-if="item.unit.narration">
+                <template v-for="(seg, idx) in buildHighlightSegments(item.unit.narration, item.unit.page)" :key="idx">
+                  <mark v-if="seg.kind" class="trigger-mark-inline" :class="`mark-${seg.kind}`" :title="`${seg.label} 触发词`">{{ seg.text }}</mark>
+                  <template v-else>{{ seg.text }}</template>
+                </template>
+              </template>
+              <template v-else>（空讲稿）</template>
             </p>
           </template>
 
@@ -430,31 +565,33 @@ function triggerSegmentRedub() {
               <span class="tabular-nums cue-id">P{{ item.unit.page }} · {{ item.unit.id }}</span>
               <div class="cue-badges">
                 <span class="tabular-nums dur-pill">{{ (item.unit.duration_ms / 1000).toFixed(1) }}s</span>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  :disabled="editor.readOnly"
-                  :aria-pressed="item.unit.locked"
-                  @click.stop="editor.toggleUnitLock(item.unit.id)"
-                >
-                  {{ item.unit.locked ? '已锁定' : '锁定' }}
-                </button>
-                <button
-                  type="button"
-                  class="mini-btn review-btn"
-                  :class="{ ok: item.unit.reviewed, primary: !item.unit.reviewed }"
-                  :disabled="editor.readOnly"
-                  :aria-pressed="item.unit.reviewed"
-                  @click.stop="handleReviewButton(item.unit)"
-                >
-                  {{
-                    item.unit.reviewed
-                      ? '✓ 已核对'
-                      : hasOtherUnreviewed(item.unit.id)
-                        ? '已核 · 下一句'
-                        : '标为已核'
-                  }}
-                </button>
+                <template v-if="mode === 'script'">
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    :disabled="editor.readOnly"
+                    :aria-pressed="item.unit.locked"
+                    @click.stop="editor.toggleUnitLock(item.unit.id)"
+                  >
+                    {{ item.unit.locked ? '已锁定' : '锁定' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-btn review-btn"
+                    :class="{ ok: item.unit.reviewed, primary: !item.unit.reviewed }"
+                    :disabled="editor.readOnly"
+                    :aria-pressed="item.unit.reviewed"
+                    @click.stop="handleReviewButton(item.unit)"
+                  >
+                    {{
+                      item.unit.reviewed
+                        ? '✓ 已核对'
+                        : hasOtherUnreviewed(item.unit.id)
+                          ? '已核 · 下一句'
+                          : '标为已核'
+                    }}
+                  </button>
+                </template>
               </div>
             </div>
 
@@ -473,16 +610,71 @@ function triggerSegmentRedub() {
               </button>
             </div>
 
-            <textarea
-              :value="item.unit.narration"
-              rows="4"
-              class="cue-textarea"
-              :disabled="editor.readOnly || item.unit.locked"
-              :aria-label="`第 ${item.unit.page} 页 ${item.unit.id} 讲稿正文`"
-              @compositionstart="isComposing = true"
-              @compositionend="onCompositionEnd(item.unit.id, $event)"
-              @input="onNarrationInput(item.unit.id, $event)"
-            />
+            <div class="cue-textarea-wrap">
+              <div class="cue-highlight-backdrop" aria-hidden="true">
+                <template v-for="(seg, idx) in buildHighlightSegments(item.unit.narration, item.unit.page)" :key="idx">
+                  <mark
+                    v-if="seg.kind"
+                    class="trigger-mark"
+                    :class="[`mark-${seg.kind}`, { 'is-selected': seg.annId === editor.selectedAnnotationId }]"
+                  >{{ seg.text }}</mark>
+                  <template v-else>{{ seg.text }}</template>
+                </template>
+                <span v-if="item.unit.narration.endsWith('\n')">&nbsp;</span>
+              </div>
+              <textarea
+                :value="item.unit.narration"
+                rows="4"
+                class="cue-textarea"
+                :class="{ 'is-readonly': mode === 'sample' }"
+                :readonly="mode === 'sample'"
+                :disabled="editor.readOnly || item.unit.locked"
+                :aria-label="`第 ${item.unit.page} 页 ${item.unit.id} 讲稿正文`"
+                @compositionstart="isComposing = true"
+                @compositionend="mode === 'script' && onCompositionEnd(item.unit.id, $event)"
+                @input="mode === 'script' && (onNarrationInput(item.unit.id, $event), syncTextareaBackdrop($event.target as HTMLTextAreaElement))"
+                @scroll="syncTextareaBackdrop($event.target as HTMLTextAreaElement)"
+                @select="mode === 'script' && captureSelection($event)"
+                @mouseup="mode === 'script' && captureSelection($event)"
+                @keyup="mode === 'script' && captureSelection($event)"
+              />
+            </div>
+
+            <div v-if="boundPageAnnotations.length > 0" class="bound-triggers-bar" aria-label="本页已设触发词">
+              <span class="bound-triggers-title">已标触发词：</span>
+              <span
+                v-for="ann in boundPageAnnotations"
+                :key="ann.id"
+                class="bound-trigger-chip"
+                :class="[`chip-${ann.kind}`, { active: editor.selectedAnnotationId === ann.id }]"
+                :title="`点击定位「${ann.label}」并选中触发词`"
+                @click.stop="focusTriggerAnnotation(ann)"
+              >
+                <span class="chip-dot" aria-hidden="true" />
+                <strong>{{ ann.label }}</strong>
+                <span>「{{ ann.triggerWord }}」</span>
+                <button
+                  v-if="mode === 'script' && !editor.readOnly"
+                  type="button"
+                  class="chip-clear-btn"
+                  title="清除此触发词"
+                  aria-label="清除此触发词"
+                  @click.stop="clearTriggerAnnotation(ann)"
+                >×</button>
+              </span>
+            </div>
+
+            <div v-if="mode === 'script' && targetAnnotation && selectedPhrase && !editor.readOnly" class="phrase-bind-bar">
+              <span>已划选「<strong>{{ selectedPhrase }}</strong>」</span>
+              <button
+                type="button"
+                class="btn-primary phrase-bind-btn"
+                @mousedown.prevent
+                @click.stop="bindSelectedPhraseToAnnotation"
+              >
+                设为「{{ targetAnnotation.label }}」触发词
+              </button>
+            </div>
 
             <!-- Separate pronunciation field (narration vs tts_input) -->
             <div class="tts-row">
@@ -621,6 +813,41 @@ function triggerSegmentRedub() {
   border-radius: var(--radius-input);
   background: var(--surface-track);
   border: 1px solid var(--border-subtle);
+}
+
+.sample-cue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 6px 10px;
+  border-radius: var(--radius-input);
+  background: var(--surface-track);
+  border: 1px solid var(--border-subtle);
+}
+
+.sample-cue-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.sample-cue-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sample-edit-script-btn {
+  min-height: 28px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.cue-textarea.is-readonly {
+  background: var(--surface-track);
+  color: var(--text-secondary);
+  cursor: default;
 }
 
 .box-head {
@@ -921,19 +1148,144 @@ function triggerSegmentRedub() {
   opacity: 0.5;
 }
 
+.cue-textarea-wrap {
+  position: relative;
+  border-radius: 6px;
+  background: var(--surface-panel);
+}
+
+.cue-highlight-backdrop {
+  position: absolute;
+  inset: 0;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 15px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  overflow: hidden;
+  color: transparent;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.cue-highlight-backdrop .trigger-mark {
+  color: transparent;
+  border-radius: 3px;
+  padding: 1px 0;
+}
+
+.trigger-mark.mark-circle,
+.trigger-mark-inline.mark-circle {
+  background: rgba(225, 29, 72, 0.16);
+  box-shadow: inset 0 -2px 0 #e11d48;
+}
+
+.trigger-mark.mark-highlight,
+.trigger-mark-inline.mark-highlight {
+  background: rgba(249, 115, 22, 0.24);
+  box-shadow: inset 0 -2px 0 #f97316;
+}
+
+.trigger-mark.mark-underline,
+.trigger-mark-inline.mark-underline {
+  background: rgba(14, 165, 233, 0.18);
+  box-shadow: inset 0 -2px 0 #0284c7;
+}
+
+.trigger-mark.mark-arrow,
+.trigger-mark-inline.mark-arrow {
+  background: rgba(16, 185, 129, 0.18);
+  box-shadow: inset 0 -2px 0 #059669;
+}
+
+.trigger-mark.is-selected {
+  outline: 1.5px solid var(--accent-primary);
+}
+
+.trigger-mark-inline {
+  color: var(--text-primary);
+  font-weight: 600;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
 .cue-textarea {
+  position: relative;
+  z-index: 2;
   width: 100%;
   min-width: 0;
   min-height: 88px;
   padding: 8px 10px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
-  background: var(--surface-panel);
+  background: transparent;
   color: var(--text-primary);
   font-size: 15px;
   line-height: 1.65;
   resize: vertical;
   display: block;
+}
+
+.bound-triggers-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.bound-triggers-title {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.bound-trigger-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-panel);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: border-color var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard);
+}
+
+.bound-trigger-chip:hover,
+.bound-trigger-chip.active {
+  border-color: var(--accent-primary);
+  background: var(--surface-active-cue);
+}
+
+.bound-trigger-chip .chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.bound-trigger-chip.chip-circle .chip-dot { background: #e11d48; }
+.bound-trigger-chip.chip-highlight .chip-dot { background: #f97316; }
+.bound-trigger-chip.chip-underline .chip-dot { background: #0284c7; }
+.bound-trigger-chip.chip-arrow .chip-dot { background: #059669; }
+
+.chip-clear-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.chip-clear-btn:hover {
+  color: var(--status-block);
 }
 
 .tts-row {
@@ -1100,6 +1452,26 @@ function triggerSegmentRedub() {
   color: var(--text-secondary);
   font-size: 12px;
   white-space: nowrap;
+}
+
+.phrase-bind-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface-active-cue);
+  border: 1px solid var(--accent-border);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.phrase-bind-btn {
+  min-height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+  border-radius: 7px;
 }
 
 .cue-editor--script .cue-stats {

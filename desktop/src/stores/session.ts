@@ -12,6 +12,7 @@ import {
   importDeckBytes,
   importSpeaker,
   isTauriRuntime,
+  listSpeakers,
   revokeSpeaker,
   snapshotDeck,
   stageDeckImage,
@@ -570,6 +571,31 @@ export const useImportSessionStore = defineStore('importSession', () => {
     }
   }
 
+  async function refreshSpeakers(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    const res = await listSpeakers();
+    if (!res.ok || !Array.isArray(res.data)) return;
+    const next = res.data
+      .filter((p) => !p.revoked && p.speaker_rev >= 1)
+      .map((p) => ({
+        id: p.id,
+        name: p.display_name,
+        role: p.operator_attested_by || '预置音色',
+        authorized: true,
+        referenceText: p.reference_text,
+        noiseWarning: false,
+        speakerRev: p.speaker_rev,
+        sampleDurationMs: p.reference_duration_ms,
+      }));
+    // 合并后端已就绪音色（保留列表顺序，预置音色优先）
+    speakers.value = next;
+    if (!selectedSpeakerId.value && next.length > 0 && !speakerDeferred.value) {
+      selectedSpeakerId.value = next[0]!.id;
+    } else if (selectedSpeakerId.value && !next.some((s) => s.id === selectedSpeakerId.value)) {
+      selectedSpeakerId.value = next[0]?.id ?? null;
+    }
+  }
+
   async function syncSpeakerImportToBackend(
     profile: Omit<DemoSpeakerProfile, 'id' | 'sampleDurationMs'>,
     operatorName: string,
@@ -717,6 +743,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     testModelConnection,
     authorizeCurrentScope,
     syncSpeakerImportToBackend,
+    refreshSpeakers,
     revokeSpeakerInBackend,
     deferSpeaker,
     enterVoiceOnlyMode,

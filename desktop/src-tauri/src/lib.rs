@@ -792,6 +792,93 @@ async fn deck_stage_image(
     })
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct PresetVoiceManifest {
+    presets: Vec<PresetVoiceEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PresetVoiceEntry {
+    id: String,
+    display_name: String,
+    #[serde(default)]
+    role: String,
+    file: String,
+    reference_text: String,
+}
+
+fn locate_presets_dir(app_root: &std::path::Path, resource_dir: Option<&std::path::Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(res) = resource_dir {
+        candidates.push(res.join("voices").join("presets"));
+        candidates.push(res.join("resources").join("voices").join("presets"));
+    }
+    candidates.push(app_root.join("resources").join("voices").join("presets"));
+    if let Some(p) = app_root.parent() {
+        candidates.push(p.join("resources").join("voices").join("presets"));
+        if let Some(pp) = p.parent() {
+            candidates.push(pp.join("resources").join("voices").join("presets"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(6) {
+            candidates.push(ancestor.join("resources").join("voices").join("presets"));
+        }
+    }
+    candidates.into_iter().find(|d| d.join("presets.json").is_file())
+}
+
+fn load_preset_speakers(
+    reg: &mut SpeakerRegistry,
+    app_root: &std::path::Path,
+    resource_dir: Option<&std::path::Path>,
+) {
+    let Some(dir) = locate_presets_dir(app_root, resource_dir) else {
+        return;
+    };
+    let Ok(raw) = std::fs::read_to_string(dir.join("presets.json")) else {
+        return;
+    };
+    let Ok(manifest) = serde_json::from_str::<PresetVoiceManifest>(&raw) else {
+        return;
+    };
+    for entry in manifest.presets {
+        if entry.file.contains(['/', '\\']) || entry.file.contains("..") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(dir.join(&entry.file)) else {
+            continue;
+        };
+        let label = if entry.role.trim().is_empty() {
+            "内置预置音色".to_string()
+        } else {
+            entry.role.clone()
+        };
+        let _ = reg.import_with_attestation(
+            LegacySpeakerInput {
+                id: entry.id,
+                display_name: entry.display_name,
+                external_authorized_flag: false,
+                reference_text: entry.reference_text,
+                reference_audio_bytes: bytes,
+            },
+            true,
+            &label,
+        );
+    }
+}
+
+#[tauri::command]
+async fn speaker_list(
+    state: State<'_, Arc<AppState>>,
+) -> Result<IpcResponse<Vec<VerifiedSpeakerProfile>>, String> {
+    let reg = state
+        .speakers
+        .lock()
+        .map_err(|_| "speaker registry lock poisoned".to_string())?;
+    Ok(IpcResponse::success(reg.list_active(), None, None))
+}
+
 #[tauri::command]
 async fn speaker_import(
     state: State<'_, Arc<AppState>>,
@@ -1219,11 +1306,14 @@ pub fn run() {
             app.manage(sample_preview::Samples::default());
             app.manage(delivery::NativeReceipts::default());
             app.manage(model_flow::Runtime::default());
+            let resource_dir = app.path().resource_dir().ok();
+            let mut speaker_reg = SpeakerRegistry::default();
+            load_preset_speakers(&mut speaker_reg, &app_root, resource_dir.as_deref());
             app.manage(Arc::new(AppState {
                 store,
                 jobs,
                 tokens: FileRefRegistry::new(),
-                speakers: Mutex::new(SpeakerRegistry::default()),
+                speakers: Mutex::new(speaker_reg),
                 credentials: Mutex::new(CredentialVault::default()),
                 app_root,
                 data_dir,
@@ -1257,6 +1347,7 @@ pub fn run() {
             deck_snapshot,
             deck_import_bytes,
             deck_stage_image,
+            speaker_list,
             speaker_import,
             speaker_revoke,
             model_store_key,

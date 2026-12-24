@@ -409,6 +409,17 @@ export async function stageDeckImage(input: {
   return invoke<IpcResponse<SlideImageReceipt>>('deck_stage_image', { req: makeRequest(input) });
 }
 
+export async function listSpeakers(): Promise<IpcResponse<SpeakerImportResult[]>> {
+  if (!isTauriRuntime()) {
+    return { ok: true, revision: null, draft_seq: null, data: [] };
+  }
+  try {
+    return await invoke<IpcResponse<SpeakerImportResult[]>>('speaker_list');
+  } catch {
+    return { ok: true, revision: null, draft_seq: null, data: [] };
+  }
+}
+
 async function voiceCommand<T>(command: string, payload: unknown): Promise<IpcResponse<T>> {
   const desktop = isTauriRuntime();
   if (desktop) {

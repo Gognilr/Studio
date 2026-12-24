@@ -28,3 +28,16 @@ pub use speech::{
 pub mod motion;
 pub mod protected_cache;
 pub mod sample_stream;
+
+/// 在 Windows 上为子进程设置 `CREATE_NO_WINDOW`，避免 GUI 模式下闪现控制台黑窗。
+#[cfg(windows)]
+pub(crate) fn hide_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn hide_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    cmd
+}

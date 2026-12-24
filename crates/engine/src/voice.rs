@@ -83,12 +83,29 @@ fn runtime_root(resources: &Path) -> Result<PathBuf, String> {
     Err("未安装 TrainingVoiceOffline 离线配音引擎。".into())
 }
 
+/// Strip Windows verbatim prefix (`\\?\`) before passing canonical paths to external tools
+/// such as Python/ctranslate2, FFmpeg, or FreeType, while keeping canonical checks intact.
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Locate only integrity-pinned, bundled production media tools.
 pub fn production_media_tools(resources: &Path) -> Result<(PathBuf, PathBuf), String> {
     let root = runtime_root(resources)?;
     Ok((
-        root.join("runtime/ffmpeg/bin/ffmpeg.exe"),
-        root.join("runtime/ffmpeg/bin/ffprobe.exe"),
+        strip_windows_verbatim(&root.join("runtime/ffmpeg/bin/ffmpeg.exe")),
+        strip_windows_verbatim(&root.join("runtime/ffmpeg/bin/ffprobe.exe")),
     ))
 }
 
@@ -118,7 +135,11 @@ pub fn production_quiz_tools(resources: &Path) -> Result<(PathBuf, PathBuf, Path
             }
             Ok(p)
         };
-        Ok((root.join(PYTHON), file("msyh.ttc")?, file("msyhbd.ttc")?))
+        Ok((
+            strip_windows_verbatim(&root.join(PYTHON)),
+            strip_windows_verbatim(&file("msyh.ttc")?),
+            strip_windows_verbatim(&file("msyhbd.ttc")?),
+        ))
     }
 }
 
@@ -217,7 +238,7 @@ impl Session<'_> {
         let cli = self.root.join(CLI);
         let guard = self.root.join(GUARD);
         let recordings = self.work.join("recordings.json");
-        let path = |p: &Path| p.to_string_lossy().into_owned();
+        let path = |p: &Path| strip_windows_verbatim(p).to_string_lossy().into_owned();
         let mut args = vec!["-I".into(), "-B".into(), "-X".into(), "utf8".into()];
         let (name, timeout, receipt) = match stage {
             AudioSelftest => {
@@ -270,9 +291,9 @@ impl Session<'_> {
         let result = run_managed_command(
             RunnerOptions {
                 command: stage,
-                executable: self.root.join(PYTHON),
+                executable: strip_windows_verbatim(&self.root.join(PYTHON)),
                 args,
-                cwd: self.root.to_path_buf(),
+                cwd: strip_windows_verbatim(self.root),
                 timeout_ms: timeout * 1000,
                 max_log_bytes: 64 * 1024,
                 expected_receipt: receipt,
@@ -1165,5 +1186,22 @@ mod tests {
         fs::write(out.join("output/讲稿.txt"), "truncated").unwrap();
         assert!(run().is_err());
         assert_eq!(fs::read_dir(exports).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strips_windows_verbatim_prefix_for_child_processes() {
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\E:\GitHub\培训PPT\Studio\engines\TrainingVoiceOffline")),
+            PathBuf::from(r"E:\GitHub\培训PPT\Studio\engines\TrainingVoiceOffline")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\file.wav")),
+            PathBuf::from(r"\\server\share\file.wav")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"E:\normal\path")),
+            PathBuf::from(r"E:\normal\path")
+        );
     }
 }

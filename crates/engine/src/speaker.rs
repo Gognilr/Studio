@@ -181,4 +181,12 @@ impl SpeakerRegistry {
         }
         Ok(entry)
     }
+
+    pub fn list_active(&self) -> Vec<VerifiedSpeakerProfile> {
+        self.profiles
+            .values()
+            .filter(|p| !p.revoked && self.recordings.contains_key(&p.id))
+            .cloned()
+            .collect()
+    }
 }

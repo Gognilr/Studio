@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import { onBeforeUnmount, onMounted, ref } from 'vue';
 import type { CourseStage } from '../../ipc/types';
+import { isTauriRuntime } from '../../ipc/client';
 import BrandMark from './BrandMark.vue';
 
 export interface StepItem {
@@ -34,6 +36,70 @@ const emit = defineEmits<{
   toggleTheme: [];
 }>();
 
+const desktopWindow = isTauriRuntime();
+const hasNativeWindowApi =
+  desktopWindow &&
+  typeof (window as unknown as { __TAURI_INTERNALS__?: { metadata?: unknown } }).__TAURI_INTERNALS__?.metadata !== 'undefined';
+const isMaximized = ref(false);
+let unlistenResize: (() => void) | null = null;
+
+async function syncMaximizedState() {
+  if (!hasNativeWindowApi) return;
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    isMaximized.value = await getCurrentWindow().isMaximized();
+  } catch {
+    // 忽略非桌面端环境
+  }
+}
+
+async function minimizeWindow() {
+  if (!hasNativeWindowApi) return;
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    await getCurrentWindow().minimize();
+  } catch {}
+}
+
+async function toggleMaximizeWindow() {
+  if (!hasNativeWindowApi) return;
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    await getCurrentWindow().toggleMaximize();
+    isMaximized.value = await getCurrentWindow().isMaximized();
+  } catch {}
+}
+
+async function closeWindow() {
+  if (!hasNativeWindowApi) return;
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    await getCurrentWindow().close();
+  } catch {}
+}
+
+function handleHeaderDblClick(e: MouseEvent) {
+  if (!hasNativeWindowApi) return;
+  if ((e.target as HTMLElement | null)?.closest('button, a, input, select')) return;
+  void toggleMaximizeWindow();
+}
+
+onMounted(async () => {
+  if (!hasNativeWindowApi) return;
+  await syncMaximizedState();
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    unlistenResize = await getCurrentWindow().onResized(() => {
+      void syncMaximizedState();
+    });
+  } catch {}
+});
+
+onBeforeUnmount(() => {
+  unlistenResize?.();
+  unlistenResize = null;
+});
+
 function stepStatus(step: StepItem): 'active' | 'done' | 'locked' | 'available' {
   if (!props.inStartView && props.activeStep === step.id) return 'active';
   if (step.index < props.maxUnlockedIndex) return 'done';
@@ -50,8 +116,8 @@ function handleStepClick(step: StepItem) {
 </script>
 
 <template>
-  <header class="step-header" role="banner">
-    <div class="header-left">
+  <header class="step-header" role="banner" data-tauri-drag-region @dblclick="handleHeaderDblClick">
+    <div class="header-left" data-tauri-drag-region>
       <button
         type="button"
         class="brand-home-btn"
@@ -86,7 +152,7 @@ function handleStepClick(step: StepItem) {
       </ol>
     </nav>
 
-    <div class="header-right">
+    <div class="header-right" data-tauri-drag-region>
       <span v-if="demoMode" class="status-pill demo" title="当前使用类型化演示数据，不产生真实成片">
         演示模式
       </span>
@@ -109,6 +175,45 @@ function handleStepClick(step: StepItem) {
       >
         设置
       </button>
+      <div v-if="desktopWindow" class="window-controls" role="group" aria-label="窗口控制">
+        <button
+          type="button"
+          class="win-btn"
+          title="最小化"
+          aria-label="最小化窗口"
+          @click="minimizeWindow"
+        >
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M2 6h8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="win-btn"
+          :title="isMaximized ? '还原窗口' : '最大化'"
+          :aria-label="isMaximized ? '还原窗口' : '最大化窗口'"
+          @click="toggleMaximizeWindow"
+        >
+          <svg v-if="!isMaximized" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2" stroke="currentColor" stroke-width="1.3" />
+          </svg>
+          <svg v-else width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <rect x="2" y="3.6" width="6.2" height="6.2" rx="1" stroke="currentColor" stroke-width="1.25" />
+            <path d="M3.8 3.6V2.6c0-.44.36-.8.8-.8h4.8c.44 0 .8.36.8.8v4.8c0 .44-.36.8-.8.8h-1.2" stroke="currentColor" stroke-width="1.25" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="win-btn win-close"
+          title="关闭"
+          aria-label="关闭窗口"
+          @click="closeWindow"
+        >
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
     </div>
   </header>
 </template>
@@ -237,6 +342,34 @@ function handleStepClick(step: StepItem) {
   gap: 10px;
 }
 .header-right > button, .header-right > .status-pill { white-space: nowrap; }
+.window-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 6px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border-subtle);
+}
+.win-btn {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+.win-btn:hover {
+  background: var(--surface-track);
+  color: var(--text-primary);
+}
+.win-btn.win-close:hover {
+  background: var(--status-block);
+  color: #ffffff;
+}
 
 @media (max-width: 1150px) {
   .step-header {

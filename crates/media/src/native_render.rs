@@ -212,7 +212,7 @@ fn sha(path: &Path) -> Result<String, String> {
     Ok(hex::encode(h.finalize()))
 }
 fn go(command: &mut Command) -> Result<Output, String> {
-    let o = command
+    let o = crate::hide_window(command)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(err)?;

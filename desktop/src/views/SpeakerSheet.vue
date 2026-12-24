@@ -127,7 +127,7 @@ onBeforeUnmount(() => {
       <header class="modal-header">
         <div>
           <h2 id="speaker-sheet-title" class="modal-title">声音中心</h2>
-          <p class="modal-sub">仅可使用本人或已授权的录音。授权仅本次会话有效，重启后需重新导入。</p>
+          <p class="modal-sub">已内置预置讲师与标准普通话音色；也可导入本人或已授权的 3~10 秒录音。</p>
         </div>
         <button type="button" class="btn-ghost" aria-label="关闭声音中心" @click="closeAndRestoreFocus">
           关闭
@@ -154,15 +154,30 @@ onBeforeUnmount(() => {
 
         <div v-if="step === 'choose'" class="speaker-list">
           <p v-if="!session.speakers.length" class="muted">尚未添加讲师。请选「录音导入」，准备一段 3 至 10 秒的完整参考句。</p>
-          <div v-for="spk in session.speakers" :key="spk.id" class="speaker-row">
-            <div>
-              <strong>{{ spk.name }}</strong>
+          <div
+            v-for="spk in session.speakers"
+            :key="spk.id"
+            class="speaker-row"
+            :class="{ selected: session.selectedSpeakerId === spk.id }"
+          >
+            <div class="speaker-info">
+              <div class="speaker-title-line">
+                <strong>{{ spk.name }}</strong>
+                <span v-if="spk.id.startsWith('preset-')" class="status-pill demo">内置预置</span>
+                <span v-if="session.selectedSpeakerId === spk.id" class="status-pill ok">当前使用</span>
+              </div>
               <p class="muted">{{ spk.role }} · 参考句：{{ spk.referenceText }}</p>
             </div>
-            <button type="button" class="btn-ghost" @click="revoke(spk.id)">撤销授权</button>
-            <button type="button" class="btn-secondary" @click="chooseExisting(spk.id)">
-              选用此声音
-            </button>
+            <div class="speaker-actions">
+              <button v-if="!spk.id.startsWith('preset-')" type="button" class="btn-ghost" @click="revoke(spk.id)">撤销授权</button>
+              <button
+                type="button"
+                :class="session.selectedSpeakerId === spk.id ? 'btn-primary' : 'btn-secondary'"
+                @click="chooseExisting(spk.id)"
+              >
+                {{ session.selectedSpeakerId === spk.id ? '已选用' : '选用此声音' }}
+              </button>
+            </div>
           </div>
 
           <div class="voice-only-bar">
@@ -265,6 +280,31 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-input);
   background: var(--surface-track);
   border: 1px solid var(--border-subtle);
+  transition: border-color var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard);
+}
+
+.speaker-row.selected {
+  background: var(--surface-active-cue);
+  border-color: var(--accent-border);
+}
+
+.speaker-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.speaker-title-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.speaker-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .voice-only-bar {

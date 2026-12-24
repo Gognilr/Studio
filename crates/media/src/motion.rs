@@ -239,7 +239,9 @@ pub fn render_motion(
         serde_json::to_vec(s).map_err(|_| "动效参数无效")?,
     )
     .map_err(|_| "无法准备动效")?;
-    let o = Command::new(python)
+    let mut cmd = Command::new(python);
+    crate::hide_window(&mut cmd);
+    let o = cmd
         .env_remove("PYTHONPATH")
         .env_remove("PYTHONHOME")
         .env("OMP_NUM_THREADS", "1")

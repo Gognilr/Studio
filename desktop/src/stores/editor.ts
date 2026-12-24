@@ -127,6 +127,7 @@ export const useEditorStore = defineStore('editor', () => {
 
   const undoStack = ref<UndoSnapshot[]>([]);
   const annotations = ref<AnnotationBox[]>([]);
+  const selectedAnnotationId = ref<string | null>(null);
   const pendingRedub = ref<PendingRedubCandidate | null>(null);
 
   // Invalidate even when LessonDesk isn't mounted. Changing A → B → A must
@@ -576,8 +577,10 @@ export const useEditorStore = defineStore('editor', () => {
     isPlaying.value = !isPlaying.value;
   }
 
-  function invalidateUnit(unit: DemoUnitExtended) {
-    unit.reviewed = false;
+  function invalidateUnit(unit: DemoUnitExtended, options?: { keepReviewed?: boolean }) {
+    if (!options?.keepReviewed) {
+      unit.reviewed = false;
+    }
     delete unit.audioDataUrl;
     unit.duration_ms = Math.max(2400, Array.from(unit.tts_input || unit.narration).length * 190);
     unit.peaks = [];
@@ -616,7 +619,7 @@ export const useEditorStore = defineStore('editor', () => {
     impactNotice.value = `只需重配第 ${unit.page} 页第 ${idxOnPage} 段，之后更新字幕和成片`;
   }
 
-  function updateUnitTtsInput(unitId: string, ttsInput: string) {
+  function updateUnitTtsInput(unitId: string, ttsInput: string, options?: { keepReviewed?: boolean }) {
     const unit = units.value.find((u) => u.id === unitId);
     const next = ttsInput.trim() ? ttsInput : undefined;
     if (!unit || readOnly.value || unit.locked || unit.tts_input === next) return;
@@ -626,8 +629,10 @@ export const useEditorStore = defineStore('editor', () => {
       tts_input: unit.tts_input,
     });
     unit.tts_input = next;
-    invalidateUnit(unit);
-    impactNotice.value = `已分离发音读法，仅影响第 ${unit.page} 页该句合成`;
+    invalidateUnit(unit, { keepReviewed: options?.keepReviewed });
+    impactNotice.value = options?.keepReviewed
+      ? `已更新第 ${unit.page} 页该句发音，点击「局部重做本段」或重新生成本页即可试听`
+      : `已分离发音读法，仅影响第 ${unit.page} 页该句合成`;
   }
 
   function undoLastEdit(): boolean {
@@ -740,8 +745,9 @@ export const useEditorStore = defineStore('editor', () => {
     };
     const countOnPage = annotations.value.filter((a) => a.page === page).length;
     markDirty();
+    const newId = `ann-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
     annotations.value.push({
-      id: `ann-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+      id: newId,
       kind,
       page,
       unitId,
@@ -752,7 +758,8 @@ export const useEditorStore = defineStore('editor', () => {
       w: Number(Math.max(0.05, Math.min(1 - rect.x, rect.w)).toFixed(3)),
       h: Number(Math.max(0.04, Math.min(1 - rect.y, rect.h)).toFixed(3)),
     });
-    impactNotice.value = `已在第 ${page} 页画出「${labels[kind]}」`;
+    selectedAnnotationId.value = newId;
+    impactNotice.value = `已在第 ${page} 页画出「${labels[kind]}」：可拖动调整位置，或在右侧讲稿中划选词语设为触发词`;
   }
 
   function setUnitAudio(unitId: string, audioDataUrl: string, durationMs: number) {
@@ -767,6 +774,9 @@ export const useEditorStore = defineStore('editor', () => {
   function removeAnnotation(id: string) {
     if (readOnly.value) return;
     annotations.value = annotations.value.filter((a) => a.id !== id);
+    if (selectedAnnotationId.value === id) {
+      selectedAnnotationId.value = null;
+    }
     markDirty();
   }
 
@@ -847,7 +857,7 @@ export const useEditorStore = defineStore('editor', () => {
       unit.reference = candidate.tone;
       unit.speed = candidate.speed;
       unit.pause_after_ms = candidate.pauseAfterMs;
-      invalidateUnit(unit);
+      invalidateUnit(unit, { keepReviewed: true });
       setUnitAudio(unit.id, candidate.audioDataUrl, candidate.durationMs);
       const slide = session.slides.find((s) => s.page === unit.page);
       if (slide) slide.sampleGenerated = units.value.filter((u) => u.page === unit.page).every((u) => !!u.audioDataUrl);
@@ -900,6 +910,7 @@ export const useEditorStore = defineStore('editor', () => {
     impactNotice,
     undoStack,
     annotations,
+    selectedAnnotationId,
     pendingRedub,
     timeline,
     totalDurationMs,

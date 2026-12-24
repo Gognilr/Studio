@@ -210,4 +210,49 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     expect(session.slides[0]?.sampleGenerated).not.toBe(true);
     wrapper.unmount();
   });
+
+  it('keeps page preview synthesis alive across view unmount/remount and resumes state automatically', async () => {
+    const { session, editor, wrapper, generate } = lesson();
+    const resolvers: Array<() => void> = [];
+    invoke.mockImplementation((_cmd, { req }) => new Promise(resolve => {
+      resolvers.push(() => resolve(previewReply(req.body)));
+    }));
+
+    await generate.trigger('click');
+    expect(wrapper.text()).toContain('正在合成第 1 页试听语音...');
+    expect(generate.attributes('disabled')).toBeDefined();
+
+    // 模拟切换到其他页面（卸载 LessonDesk）
+    wrapper.unmount();
+
+    // 重新切回预览样片页面（重新挂载 LessonDesk）：应自动接续“合成中”状态，禁用重复触发
+    const remounted = mount(LessonDesk, { props: { mode: 'sample' } });
+    const remountButtons = remounted.findAll('.sample-guide-actions button');
+    expect(remounted.text()).toContain('正在合成第 1 页试听语音...');
+    expect(remountButtons[0]?.text()).toContain('正在合成语音...');
+    expect(remountButtons[1]?.attributes('disabled')).toBeDefined();
+
+    // 即使在合成中再次点击，也不应重复发送 IPC 请求
+    const callsBeforeClick = invoke.mock.calls.length;
+    await remountButtons[1]!.trigger('click');
+    expect(invoke.mock.calls.length).toBe(callsBeforeClick);
+
+    // 第 1 段完成，触发第 2 段；再卸载并等待全部在后台完成
+    resolvers.shift()?.();
+    await flushPromises();
+    remounted.unmount();
+
+    resolvers.shift()?.();
+    await flushPromises();
+
+    // 合成在离开页面期间完成后，再次回到预览样片应直接显示已合成并可试听
+    const returned = mount(LessonDesk, { props: { mode: 'sample' } });
+    const returnedButtons = returned.findAll('.sample-guide-actions button');
+    expect(session.slides[0]?.sampleGenerated).toBe(true);
+    expect(editor.units[0]?.audioDataUrl).toBeTruthy();
+    expect(editor.units[1]?.audioDataUrl).toBeTruthy();
+    expect(returnedButtons[2]?.text()).toContain('试听当前页');
+    expect(returnedButtons[2]?.attributes('disabled')).toBeUndefined();
+    returned.unmount();
+  });
 });

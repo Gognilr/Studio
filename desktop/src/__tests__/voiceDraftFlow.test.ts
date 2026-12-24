@@ -79,7 +79,7 @@ it('uses the actual voice-only inputs, flushes on return, restores after full re
   expect(view.get('.audio-only-view .btn-primary').attributes('disabled')).toBeDefined();
   expect(view.text()).not.toContain('已导出');
   expect(invoke.mock.calls.every(([cmd]) =>
-    ['runtime_probe', 'project_list', 'voice_draft_save', 'voice_draft_load'].includes(cmd))).toBe(true);
+    ['runtime_probe', 'project_list', 'speaker_list', 'voice_draft_save', 'voice_draft_load'].includes(cmd))).toBe(true);
 });
 
 it('keeps both fields editable and prevents home and native close when persistence fails', async () => {

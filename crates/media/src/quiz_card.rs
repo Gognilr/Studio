@@ -172,7 +172,9 @@ pub fn render_quiz_card(
     if fs::symlink_metadata(&destination).is_ok() {
         return Err("quiz output already exists".into());
     }
-    let mut child = Command::new(&python)
+    let mut cmd = Command::new(&python);
+    crate::hide_window(&mut cmd);
+    let mut child = cmd
         .args(["-I", "-B", "-c", RENDERER])
         .arg(font)
         .arg(bold)

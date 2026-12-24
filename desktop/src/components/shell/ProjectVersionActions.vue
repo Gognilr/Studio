@@ -112,14 +112,14 @@ function onFile(e:Event) {
     </div>
     <div class="actions">
       <input ref="input" type="file" accept=".pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation" hidden aria-label="选择原课件PPTX" @change="onFile" />
-      <button v-if="session.sourceMissing" class="btn-secondary" type="button" :disabled="!mayRebind" @click="input?.click()">重绑原课件</button>
-      <button class="btn-secondary" type="button" :disabled="!allowed" @click="confirmFork = !confirmFork">创建新版本</button>
-      <button class="btn-secondary" type="button" :disabled="!historyScope" :aria-expanded="historyOpen" @click="toggleHistory()">{{ historyOpen ? '收起导出历史' : '查看导出历史' }}</button>
+      <button v-if="session.sourceMissing" class="btn-secondary version-btn" type="button" :disabled="!mayRebind" @click="input?.click()">重绑原课件</button>
+      <button class="btn-secondary version-btn" type="button" :disabled="!allowed" @click="confirmFork = !confirmFork">创建新版本</button>
+      <button class="btn-secondary version-btn" type="button" :disabled="!historyScope" :aria-expanded="historyOpen" @click="toggleHistory()">{{ historyOpen ? '收起导出历史' : '查看导出历史' }}</button>
     </div>
     <div v-if="confirmFork" class="confirm-row">
       <span>复制当前已保存讲稿至新版本，保留旧版本和旧产物，不迁移审核与音色授权。</span>
-      <button class="btn-ghost" type="button" @click="confirmFork=false">取消</button>
-      <button class="btn-primary" type="button" :disabled="!allowed" @click="operate('fork')">确认复制到新版本</button>
+      <button class="btn-ghost version-btn" type="button" @click="confirmFork=false">取消</button>
+      <button class="btn-primary version-btn" type="button" :disabled="!allowed" @click="operate('fork')">确认复制到新版本</button>
     </div>
     <section v-if="historyOpen" class="delivery-history" aria-label="本机导出历史">
       <strong>本机导出历史 · 只读</strong>
@@ -140,10 +140,11 @@ function onFile(e:Event) {
   </div>
 </template>
 <style scoped>
-.version-actions{display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;padding:8px 18px;border-bottom:1px solid var(--border-subtle);background:var(--surface-panel);font-size:var(--text-aux);}
-.version-context,.actions,.confirm-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;min-width:0;}
-.version-context{color:var(--text-secondary);flex:1 1 240px;}
-.confirm-row{flex:1 1 100%;padding:5px 0;}
+.version-actions{display:flex;align-items:center;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;min-height:34px;padding:3px var(--window-gutter);border-bottom:1px solid var(--border-subtle);background:var(--surface-track);font-size:12px;}
+.version-context,.actions,.confirm-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;min-width:0;}
+.version-context{color:var(--text-secondary);flex:1 1 220px;line-height:1.3;}
+.version-btn{min-height:26px;height:26px;padding:0 10px;font-size:12px;border-radius:7px;}
+.confirm-row{flex:1 1 100%;padding:3px 0;}
 .delivery-history{flex:1 1 100%;display:grid;gap:6px;padding:8px 0;border-top:1px solid var(--border-subtle);min-width:0;}
 .delivery-history ul{list-style:none;margin:0;padding:0;max-height:180px;overflow:auto;display:grid;gap:4px;}
 .delivery-history li{display:grid;gap:4px;overflow-wrap:anywhere;border-bottom:1px solid var(--border-subtle);padding:6px 0;}

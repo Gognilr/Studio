@@ -219,8 +219,9 @@ watch(() => editor.contentVersion, () => {
   if (activeSurface.value !== 'workspace') return;
   prod.resetForProject(session.demoMode);
   studio.jobStreams = {};
-  maxUnlockedIndex.value = Math.min(maxUnlockedIndex.value, 2);
-  if (stepToIndex(studio.activeStep) > 2) enterStep('script');
+  const stayInSample = studio.activeStep === 'sample' && editor.unreviewedCount === 0 && !editor.readOnly && !session.sourceMissing;
+  maxUnlockedIndex.value = Math.min(maxUnlockedIndex.value, stayInSample ? 3 : 2);
+  if (stepToIndex(studio.activeStep) > 2 && !stayInSample) enterStep('script');
 }, { flush: 'sync' });
 
 const workspaceWarning = computed(() => {
@@ -327,15 +328,27 @@ const footerConfig = computed(() => {
         secondaryHint: !session.canSynthesizeVoice ? '生成样片和制作全课前需先授权讲师' : null,
       };
     }
-    case 'sample':
+    case 'sample': {
+      const sampledPages = session.slides.filter((s) => s.sampleGenerated).length;
+      const sampleSummaryParts: string[] = [];
+      if (sampledPages > 0) sampleSummaryParts.push(`已试听 ${sampledPages} 页`);
+      if (nativeSample.playable) sampleSummaryParts.push('本机代表片已确认');
+      const statusText = !session.canSynthesizeVoice
+        ? (nativeSample.playable ? '已核验旧代表片可播放；制作新媒体需重新授权讲师' : '未选择已授权讲师，不能制作全课')
+        : session.demoMode
+          ? (sampledPages > 0 ? `已完成样片抽查（已试听 ${sampledPages} 页），可进入制作演示` : '可先抽查试听，也可直接进入制作演示')
+          : sampleSummaryParts.length > 0
+            ? `已完成样片验收（${sampleSummaryParts.join(' · ')}），可进入全课制作`
+            : '可先抽查试听或制作代表片，也可直接进入全课制作';
       return {
-        statusText: session.canSynthesizeVoice ? (session.demoMode ? '示例课可进入制作演示' : '可继续本机制作') : nativeSample.playable ? '已核验旧代表片可播放；制作新媒体需重新授权讲师' : '未选择已授权讲师，不能制作全课',
+        statusText,
         statusTone: session.canSynthesizeVoice ? ('ok' as const) : ('warn' as const),
         backLabel: '上一步：编排讲稿',
         primaryLabel: session.canSynthesizeVoice ? '进入全课制作' : '先授权讲师声音',
         primaryDisabled: nativeSample.busy,
         secondaryHint: null,
       };
+    }
     case 'produce':
       return {
         statusText: !prod.isDemo ? prod.currentStage
@@ -443,7 +456,7 @@ function beforeUnload(event: BeforeUnloadEvent) {
 onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload));
 onMounted(async () => {
   window.addEventListener('beforeunload', beforeUnload);
-  await Promise.all([studio.refreshDiagnostics(), studio.refreshProjects()]);
+  await Promise.all([studio.refreshDiagnostics(), studio.refreshProjects(), session.refreshSpeakers()]);
 });
 </script>
 
@@ -505,6 +518,7 @@ onMounted(async () => {
         v-else-if="studio.activeStep === 'script' || studio.activeStep === 'sample'"
         :mode="studio.activeStep"
         @open-speaker="(el) => openModal('speaker', el)"
+        @edit-script="enterStep('script')"
       />
 
       <ProductionView v-else-if="studio.activeStep === 'produce'" />

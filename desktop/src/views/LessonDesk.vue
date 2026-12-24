@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import type { DemoUnitExtended } from '../fixtures/demoCourse';
-import { synthesizePreviewAudio } from '../ipc/client';
 import { useEditorStore } from '../stores/editor';
 import { useImportSessionStore } from '../stores/session';
+import { useNativeSampleStore } from '../stores/sample';
+import { usePreviewAudioStore } from '../stores/previewAudio';
 import SlideRail from '../components/SlideRail/SlideRail.vue';
 import PreviewPlayer from '../components/PreviewPlayer/PreviewPlayer.vue';
 import NativeSamplePanel from '../components/PreviewPlayer/NativeSamplePanel.vue';
@@ -17,14 +17,24 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   openSpeaker: [trigger: HTMLElement | null];
+  editScript: [];
 }>();
 
 const session = useImportSessionStore();
 const editor = useEditorStore();
+const nativeSample = useNativeSampleStore();
+const previewAudio = usePreviewAudioStore();
 
-const isSynthesizing = ref(false);
-const synthStatus = ref('');
-const synthError = ref('');
+const sampleTab = ref<'audio' | 'video'>('audio');
+watch(sampleTab, (tab) => {
+  if (tab === 'video') {
+    editor.isPlaying = false;
+  }
+});
+watch(() => session.demoMode, (demo) => {
+  if (demo) sampleTab.value = 'audio';
+});
+
 let disposed = false;
 
 const currentSlide = computed(
@@ -92,134 +102,20 @@ const generatedSampleCount = computed(
   () => session.slides.filter((s) => s.sampleGenerated).length
 );
 
-const canGenerate = computed(() => session.canSynthesizeVoice && !editor.readOnly && !session.sourceMissing && !isSynthesizing.value);
-
-async function renderUnit(u: DemoUnitExtended, speed: number) {
-  const speaker = session.selectedSpeaker;
-  const version = editor.contentVersion;
-  if (!speaker || !session.canSynthesizeVoice || editor.readOnly || session.sourceMissing || disposed) return null;
-  const text = u.tts_input?.trim() ? u.tts_input : u.narration;
-  if (!text.trim()) {
-    synthError.value = '当前语段为空，请先补写讲稿。';
-    return null;
-  }
-  const res = await synthesizePreviewAudio({
-    speaker_id: speaker.id, speaker_rev: speaker.speakerRev, unit_id: u.id, page: u.page, text, speed,
-  });
-  if (disposed || version !== editor.contentVersion || speaker !== session.selectedSpeaker ||
-      !session.canSynthesizeVoice || editor.readOnly || session.sourceMissing) return null;
-  if (!res.ok) {
-    synthError.value = '第 ' + u.page + ' 页语音合成失败：' + res.error.message;
-    return null;
-  }
-  const d = res.data;
-  if (d.unit_id !== u.id || d.page !== u.page || d.speaker_id !== speaker.id || d.speaker_rev !== speaker.speakerRev ||
-      !Number.isSafeInteger(d.duration_ms) || d.duration_ms <= 0 || typeof d.needs_review !== 'boolean' ||
-      !d.audio_data_url?.startsWith('data:audio/wav;base64,UklGR') || d.audio_data_url.length < 100) {
-    synthError.value = '收到无效或过期的试听结果，请重新生成。';
-    return null;
-  }
-  return d;
-}
-
 async function handleRedub(id: string, speed: number, pause: number) {
-  const unit = editor.selectedUnit;
-  if (!canGenerate.value || !unit || unit.id !== id || unit.locked) return;
-  if (!(speed >= 0.7 && speed <= 1.4) || !Number.isInteger(pause) || pause < 0 || pause > 5000) {
-    synthError.value = '语速需在 0.7 至 1.4 之间，停顿需在 0 至 5000 毫秒之间。';
-    return;
-  }
-  isSynthesizing.value = true;
-  editor.isPlaying = false;
-  editor.discardPendingRedub();
-  synthStatus.value = '正在生成当前语段的新试听…';
-  synthError.value = '';
-  try {
-    const audio = await renderUnit(unit, speed);
-    if (audio && !disposed && editor.selectedUnit === unit) {
-      editor.startSegmentRedub(id, 'neutral', speed, pause, audio.audio_data_url, audio.duration_ms, audio.needs_review);
-    }
-  } finally {
-    isSynthesizing.value = false;
-    synthStatus.value = '';
-  }
-}
-
-async function synthesizePageAudio(page: number): Promise<{ ok: boolean; engine?: string; durationMs?: number }> {
-  const slide = session.slides.find((s) => s.page === page);
-  if (!slide || disposed || editor.readOnly || session.sourceMissing) return { ok: false };
-  const version = editor.contentVersion;
-  const pageUnits = editor.units.filter((u) => u.page === page);
-  if (pageUnits.length === 0) {
-    synthError.value = '该页没有可合成的讲稿。';
-    return { ok: false };
-  }
-  const received = [];
-  for (const u of pageUnits) {
-    const audio = await renderUnit(u, u.speed);
-    if (!audio || disposed || version !== editor.contentVersion ||
-        slide !== session.slides.find((s) => s.page === page)) return { ok: false };
-    received.push(audio);
-  }
-  for (const audio of received) editor.setUnitAudio(audio.unit_id, audio.audio_data_url, audio.duration_ms);
-  slide.sampleGenerated = true;
-  if (received.some(a => a.needs_review)) synthError.value = '转写与读音有差异，仅供本机试听，请核对后再制作。';
-  return { ok: true, engine: received[0]?.engine, durationMs: received.reduce((ms, a) => ms + a.duration_ms, 0) };
+  await previewAudio.redubUnit(id, speed, pause);
 }
 
 async function handleGenerateSamplePage(page: number) {
-  if (!canGenerate.value) {
+  if (!previewAudio.canGenerate) {
     if (!session.canSynthesizeVoice) emit('openSpeaker', null);
     return;
   }
-  editor.isPlaying = false;
-  editor.discardPendingRedub();
-  isSynthesizing.value = true;
-  synthError.value = '';
-  synthStatus.value = `正在合成第 ${page} 页试听语音...`;
-  try {
-    const version = editor.contentVersion;
-    const res = await synthesizePageAudio(page);
-    if (res.ok && !disposed && version === editor.contentVersion) {
-      const sec = ((res.durationMs ?? 0) / 1000).toFixed(1);
-      editor.impactNotice = `第 ${page} 页试听语音已生成（${res.engine || '本地语音'}，约 ${sec} 秒），点击「试听当前页」即可播放`;
-    }
-  } finally {
-    isSynthesizing.value = false;
-    synthStatus.value = '';
-  }
+  await previewAudio.generateSamplePage(page);
 }
 
 async function handleGenerateRepresentativeSamples() {
-  if (!canGenerate.value || session.slides.length === 0) return;
-  editor.isPlaying = false;
-  editor.discardPendingRedub();
-  isSynthesizing.value = true;
-  synthError.value = '';
-  try {
-    const version = editor.contentVersion;
-    const total = session.slides.length;
-    const targetPages = Array.from(new Set([0, Math.floor((total - 1) / 2), total - 1]))
-      .map(i => session.slides[i]?.page);
-    const donePages: number[] = [];
-    for (let idx = 0; idx < targetPages.length; idx += 1) {
-      const p = targetPages[idx];
-      if (p === undefined) continue;
-      synthStatus.value = `正在合成抽查页：第 ${p} 页 (${idx + 1}/${targetPages.length})...`;
-      const res = await synthesizePageAudio(p);
-      if (disposed || version !== editor.contentVersion) return;
-      if (!res.ok) break;
-      donePages.push(p);
-    }
-    const firstDone = donePages[0];
-    if (firstDone !== undefined) {
-      editor.selectPage(firstDone);
-      editor.impactNotice = `已合成抽查试听页（第 ${donePages.join('、')} 页），可直接点击「试听当前页」听语音效果`;
-    }
-  } finally {
-    isSynthesizing.value = false;
-    synthStatus.value = '';
-  }
+  await previewAudio.generateRepresentativeSamples();
 }
 
 let advanceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -250,7 +146,7 @@ function handleAuditionCurrentPage() {
     stopSequence();
     return;
   }
-  if (!canAuditionCurrentPage.value || isSynthesizing.value) return;
+  if (!canAuditionCurrentPage.value || previewAudio.isSynthesizing) return;
   playingPage = editor.selectedPage;
   if (pausedUnit !== editor.selectedUnitId) {
     const firstOnPage = editor.units.find((u) => u.page === playingPage);
@@ -310,28 +206,58 @@ onBeforeUnmount(() => {
 
     <div class="center-stage">
       <ModelAssistant v-if="props.mode === 'script' && !session.demoMode && session.scriptSource !== 'local_notes' && !session.offlineMode" />
-      <div v-if="props.mode === 'sample'" class="sample-guide-bar" role="region" aria-label="样片生成与试听操作栏">
+      <div v-if="props.mode === 'sample'" class="sample-mode-tabs" role="tablist" aria-label="样片验收方式">
+        <button
+          type="button"
+          role="tab"
+          class="sample-tab"
+          :class="{ active: sampleTab === 'audio' }"
+          :aria-selected="sampleTab === 'audio'"
+          @click="sampleTab = 'audio'"
+        >
+          <span>分页语音试听</span>
+          <span class="sample-tab-badge tabular-nums" :class="{ ok: generatedSampleCount > 0 }">
+            {{ generatedSampleCount > 0 ? `已试听 ${generatedSampleCount}/${session.slides.length} 页` : '快速抽查' }}
+          </span>
+        </button>
+        <button
+          v-if="!session.demoMode"
+          type="button"
+          role="tab"
+          class="sample-tab"
+          :class="{ active: sampleTab === 'video' }"
+          :aria-selected="sampleTab === 'video'"
+          @click="sampleTab = 'video'"
+        >
+          <span>本机代表片</span>
+          <span class="sample-tab-badge" :class="{ ok: nativeSample.playable }">
+            {{ nativeSample.playable ? '已确认' : '音画验证·可选' }}
+          </span>
+        </button>
+      </div>
+
+      <div v-if="props.mode === 'sample' && sampleTab === 'audio'" class="sample-guide-bar" role="region" aria-label="样片生成与试听操作栏">
         <div class="sample-guide-info">
           <strong>分页语音试听（已合成 {{ generatedSampleCount }} / {{ session.slides.length }} 页）</strong>
           <span class="sample-guide-sub">
-            使用已授权的平稳参考句，抽查首、中、尾页或单页语音。与下方本机音画代表片独立。
+            建议先抽查首、中、尾 3 页或当前页语音；听出问题可在右侧直接改发音、语速和停顿。
           </span>
-          <span v-if="synthStatus" class="sample-status-live" role="status">{{ synthStatus }}</span>
-          <span v-if="synthError" class="sample-status-err" role="alert">{{ synthError }}</span>
+          <span v-if="previewAudio.synthStatus" class="sample-status-live" role="status">{{ previewAudio.synthStatus }}</span>
+          <span v-if="previewAudio.synthError" class="sample-status-err" role="alert">{{ previewAudio.synthError }}</span>
         </div>
         <div class="sample-guide-actions">
           <button
             type="button"
             class="btn-primary"
-            :disabled="!canGenerate || session.slides.length === 0"
+            :disabled="!previewAudio.canGenerate || session.slides.length === 0"
             @click="handleGenerateRepresentativeSamples"
           >
-            {{ isSynthesizing ? '正在合成语音...' : '生成首中尾 3 页' }}
+            {{ previewAudio.isSynthesizing ? '正在合成语音...' : '生成首中尾 3 页' }}
           </button>
           <button
             type="button"
             class="btn-secondary"
-            :disabled="!currentSlide || !canGenerate"
+            :disabled="!currentSlide || !previewAudio.canGenerate"
             @click="currentSlide && handleGenerateSamplePage(currentSlide.page)"
           >
             生成第 {{ editor.selectedPage }} 页
@@ -339,7 +265,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="btn-secondary"
-            :disabled="!canAuditionCurrentPage || isSynthesizing"
+            :disabled="!canAuditionCurrentPage || previewAudio.isSynthesizing"
             :title="canAuditionCurrentPage ? '试听本页已合成语音' : '请先生成本页试听语音后再试听'"
             @click="handleAuditionCurrentPage"
           >
@@ -362,9 +288,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <span v-if="props.mode === 'script' && (synthError || synthStatus)" role="status">{{ synthError || synthStatus }}</span>
-      <NativeSamplePanel v-if="props.mode === 'sample' && !session.demoMode" />
+      <span v-if="props.mode === 'script' && (previewAudio.synthError || previewAudio.synthStatus)" role="status">{{ previewAudio.synthError || previewAudio.synthStatus }}</span>
+      <NativeSamplePanel v-if="props.mode === 'sample' && !session.demoMode && sampleTab === 'video'" />
       <PreviewPlayer
+        v-if="props.mode === 'script' || sampleTab === 'audio'"
         :slide="currentSlide"
         :unit="editor.selectedUnit"
         :mode="props.mode"
@@ -385,6 +312,7 @@ onBeforeUnmount(() => {
       />
 
       <WaveRail
+        v-if="props.mode === 'script' || sampleTab === 'audio'"
         :units="editor.units"
         :timeline="editor.timeline"
         :total-duration-ms="editor.totalDurationMs"
@@ -398,9 +326,10 @@ onBeforeUnmount(() => {
       :slide="currentSlide"
       :mode="props.mode"
       :can-synthesize-voice="session.canSynthesizeVoice"
-      :synthesizing="isSynthesizing"
+      :synthesizing="previewAudio.isSynthesizing"
       @redub="handleRedub"
       @open-speaker="(el) => emit('openSpeaker', el)"
+      @edit-script="emit('editScript')"
     />
   </section>
 </template>
@@ -499,6 +428,48 @@ onBeforeUnmount(() => {
   border-color: var(--border-subtle);
   gap: 8px 12px;
   padding: 12px;
+}
+.sample-mode-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--radius-stage);
+  background: var(--surface-track);
+  border: 1px solid var(--border-subtle);
+  align-self: flex-start;
+}
+.sample-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 12px;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius-stage) - 2px);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sample-tab.active {
+  background: var(--surface-panel);
+  color: var(--text-primary);
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-card);
+}
+.sample-tab-badge {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-track);
+  color: var(--text-secondary);
+}
+.sample-tab-badge.ok {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
 }
 .lesson-desk--sample .sample-guide-info { gap: 3px; }
 .lesson-desk--sample .sample-guide-actions { gap: 6px; }

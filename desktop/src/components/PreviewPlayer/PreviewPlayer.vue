@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import type { AnnotationBox, AnnotationKind, DemoSlideMeta, DemoUnitExtended } from '../../fixtures/demoCourse';
+import { useEditorStore } from '../../stores/editor';
 
 const props = defineProps<{
   slide: DemoSlideMeta | null;
@@ -25,8 +26,16 @@ const emit = defineEmits<{
   removeAnnotation: [id: string];
 }>();
 
+const editor = useEditorStore();
 const showVisualTools = ref(false);
+const showCoordInputs = ref(false);
 const activeBrush = ref<AnnotationKind | null>(null);
+watch(() => props.mode, (m) => {
+  if (m === 'sample') {
+    activeBrush.value = null;
+    showVisualTools.value = false;
+  }
+}, { immediate: true });
 const canvasInnerRef = ref<HTMLElement | null>(null);
 const audioRef = ref<HTMLAudioElement | null>(null);
 const audioError = ref<string | null>(null);
@@ -39,6 +48,42 @@ interface DragState {
   currY: number;
 }
 const dragState = ref<DragState | null>(null);
+
+interface AnnEditState {
+  id: string;
+  mode: 'move' | 'resize';
+  startPt: { x: number; y: number };
+  orig: { x: number; y: number; w: number; h: number };
+}
+const annEdit = ref<AnnEditState | null>(null);
+
+function startAnnEdit(ann: AnnotationBox, mode: 'move' | 'resize', e: PointerEvent) {
+  if (props.mode === 'sample' || activeBrush.value) return;
+  const pt = getNormalizedPoint(e);
+  if (!pt) return;
+  e.preventDefault();
+  e.stopPropagation();
+  editor.selectedAnnotationId = ann.id;
+  annEdit.value = {
+    id: ann.id,
+    mode,
+    startPt: pt,
+    orig: { x: ann.x, y: ann.y, w: ann.w, h: ann.h },
+  };
+}
+
+function triggerMatchCount(word: string): number {
+  const w = word.trim();
+  const narration = props.unit?.narration ?? '';
+  if (!w || !narration) return 0;
+  let count = 0;
+  let pos = 0;
+  while ((pos = narration.indexOf(w, pos)) !== -1) {
+    count += 1;
+    pos += w.length;
+  }
+  return count;
+}
 
 const pageAnnotations = computed(() =>
   props.slide ? props.annotations.filter((a) => a.page === props.slide?.page) : []
@@ -90,6 +135,23 @@ function onCanvasPointerDown(e: PointerEvent) {
 }
 
 function onCanvasPointerMove(e: PointerEvent) {
+  if (annEdit.value) {
+    const pt = getNormalizedPoint(e);
+    if (!pt) return;
+    const { id, mode, startPt, orig } = annEdit.value;
+    const dx = pt.x - startPt.x;
+    const dy = pt.y - startPt.y;
+    if (mode === 'move') {
+      const nx = Math.max(0, Math.min(1 - orig.w, orig.x + dx));
+      const ny = Math.max(0, Math.min(1 - orig.h, orig.y + dy));
+      emit('updateAnnotation', id, { x: Number(nx.toFixed(3)), y: Number(ny.toFixed(3)) });
+    } else {
+      const nw = Math.max(0.05, Math.min(1 - orig.x, orig.w + dx));
+      const nh = Math.max(0.03, Math.min(1 - orig.y, orig.h + dy));
+      emit('updateAnnotation', id, { w: Number(nw.toFixed(3)), h: Number(nh.toFixed(3)) });
+    }
+    return;
+  }
   if (!dragState.value) return;
   const pt = getNormalizedPoint(e);
   if (!pt) return;
@@ -97,6 +159,10 @@ function onCanvasPointerMove(e: PointerEvent) {
 }
 
 function onCanvasPointerUp() {
+  if (annEdit.value) {
+    annEdit.value = null;
+    return;
+  }
   if (!dragState.value || !activeBrush.value || !props.slide) {
     dragState.value = null;
     return;
@@ -237,7 +303,7 @@ onBeforeUnmount(() => {
         <span class="stage-title">{{ slide?.title ?? '纯配音工作区' }}</span>
       </div>
       <div class="stage-controls">
-        <div class="quick-brush-group" role="group" aria-label="画笔工具">
+        <div v-if="mode === 'script'" class="quick-brush-group" role="group" aria-label="画笔工具">
           <button
             v-for="tool in brushTools"
             :key="tool.kind"
@@ -261,6 +327,7 @@ onBeforeUnmount(() => {
         </div>
 
         <button
+          v-if="mode === 'script'"
           type="button"
           class="btn-secondary"
           :aria-expanded="showVisualTools"
@@ -281,7 +348,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="activeBrush" class="brush-hint-bar" role="status">
+    <div v-if="mode === 'script' && activeBrush" class="brush-hint-bar" role="status">
       画笔已开启：直接在下方 PPT 画面上<strong>按住鼠标拖拽框选</strong>（或单击放置），画错可直接点标注右上角 <strong>×</strong> 删除。
     </div>
 
@@ -298,13 +365,10 @@ onBeforeUnmount(() => {
           @pointerleave="onCanvasPointerUp"
         >
           <div class="slide-kicker">
-            <span v-if="mode === 'sample' && slide && !slide.sampleGenerated" class="status-pill warn">
-              未生成试听语音 · 请先点击上方生成
-            </span>
-            <span v-else-if="mode === 'sample' && slide?.sampleGenerated && unit?.audioDataUrl" class="status-pill ok">
+            <span v-if="mode === 'sample' && slide?.sampleGenerated && unit?.audioDataUrl" class="status-pill ok">
               本页试听语音已就绪
             </span>
-            <span v-else-if="slide?.hasStaticizedAnimation" class="status-pill">
+            <span v-else-if="mode === 'script' && slide?.hasStaticizedAnimation" class="status-pill">
               原动画已静态化
             </span>
           </div>
@@ -325,26 +389,36 @@ onBeforeUnmount(() => {
             v-for="ann in pageAnnotations"
             :key="ann.id"
             class="ann-overlay"
-            :class="`ann-${ann.kind || 'circle'}`"
+            :class="[`ann-${ann.kind || 'circle'}`, { 'ann-selected': mode === 'script' && editor.selectedAnnotationId === ann.id, 'ann-draggable': mode === 'script' && !activeBrush }]"
             :style="{
               left: `${ann.x * 100}%`,
               top: `${ann.y * 100}%`,
               width: `${ann.w * 100}%`,
               height: `${ann.h * 100}%`,
             }"
+            @pointerdown="startAnnEdit(ann, 'move', $event)"
           >
             <span class="ann-badge">
               {{ ann.label }}
+              <span class="ann-trigger-chip">{{ ann.triggerWord ? `「${ann.triggerWord}」` : '段首出现' }}</span>
               <button
+                v-if="mode === 'script'"
                 type="button"
                 class="ann-remove-btn"
                 title="删除此标注"
                 aria-label="删除此标注"
+                @pointerdown.stop
                 @click.stop="emit('removeAnnotation', ann.id)"
               >
                 ×
               </button>
             </span>
+            <span
+              v-if="mode === 'script' && !activeBrush"
+              class="ann-resize-handle"
+              title="拖拽缩放标注框"
+              @pointerdown="startAnnEdit(ann, 'resize', $event)"
+            />
           </div>
 
           <!-- Live drag preview -->
@@ -376,60 +450,78 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Keyboard-accessible coordinate editor for annotations (UI.md accessibility requirement) -->
-    <div v-if="showVisualTools" class="visual-drawer" aria-label="画面标注坐标编辑">
+    <div v-if="mode === 'script' && showVisualTools" class="visual-drawer" aria-label="画面标注坐标编辑">
       <div class="visual-head">
-        <strong>标注微调（也可直接点上方画笔在画面拖拽）</strong>
-        <label class="mode-switch">
-          <span>字幕轨道：</span>
-          <select
-            :value="subtitleMode"
-            class="mini-select"
-            @change="emit('setSubtitleMode', ($event.target as HTMLSelectElement).value as 'soft_track' | 'burned')"
-          >
-            <option value="soft_track">可切换软字幕</option>
-            <option value="burned">硬烧录字幕</option>
-          </select>
-        </label>
+        <strong>标注触发与微调（画布上可直接拖拽移动/拉角缩放，右侧讲稿划词可一键绑定）</strong>
+        <div class="visual-head-right">
+          <button type="button" class="btn-ghost coord-toggle-btn" @click="showCoordInputs = !showCoordInputs">
+            {{ showCoordInputs ? '隐藏坐标' : '坐标微调' }}
+          </button>
+          <label class="mode-switch">
+            <span>字幕轨道：</span>
+            <select
+              :value="subtitleMode"
+              class="mini-select"
+              @change="emit('setSubtitleMode', ($event.target as HTMLSelectElement).value as 'soft_track' | 'burned')"
+            >
+              <option value="soft_track">可切换软字幕</option>
+              <option value="burned">硬烧录字幕</option>
+            </select>
+          </label>
+        </div>
       </div>
       <div v-if="pageAnnotations.length === 0" class="muted">
         当前页暂无标注。点击上方「+ 红圈 / + 下划线 / + 高亮框 / + 箭头」后直接在 PPT 画面拖拽即可。
       </div>
-      <div v-for="ann in pageAnnotations" :key="ann.id" class="coord-row">
+      <div
+        v-for="ann in pageAnnotations"
+        :key="ann.id"
+        class="coord-row"
+        :class="{ active: editor.selectedAnnotationId === ann.id }"
+        @click="editor.selectedAnnotationId = ann.id"
+      >
         <span class="coord-name">{{ ann.label }}</span>
-        <button type="button" class="btn-ghost" @click="emit('removeAnnotation', ann.id)">删除</button>
-        <label class="coord-field">
-          <span>X</span>
-          <input
-            type="number"
-            step="0.02"
-            min="0"
-            max="1"
-            :value="ann.x"
-            class="mini-input tabular-nums"
-            @input="emit('updateAnnotation', ann.id, { x: Number(($event.target as HTMLInputElement).value) })"
-          />
-        </label>
-        <label class="coord-field">
-          <span>Y</span>
-          <input
-            type="number"
-            step="0.02"
-            min="0"
-            max="1"
-            :value="ann.y"
-            class="mini-input tabular-nums"
-            @input="emit('updateAnnotation', ann.id, { y: Number(($event.target as HTMLInputElement).value) })"
-          />
-        </label>
-        <label class="coord-field">
+        <label class="coord-field trigger-field">
           <span>触发词</span>
           <input
             type="text"
             :value="ann.triggerWord"
-            class="mini-input"
+            placeholder="留空则段首300ms出现，或在右侧讲稿划词"
+            class="mini-input trigger-input"
             @input="emit('updateAnnotation', ann.id, { triggerWord: ($event.target as HTMLInputElement).value })"
           />
         </label>
+        <span v-if="!ann.triggerWord.trim()" class="trigger-hint muted">段首出现</span>
+        <span v-else-if="triggerMatchCount(ann.triggerWord) === 1" class="trigger-hint ok">✓ 唯一命中（提前150ms起笔）</span>
+        <span v-else-if="triggerMatchCount(ann.triggerWord) > 1" class="trigger-hint warn">重复出现，建议加长词组</span>
+        <span v-else class="trigger-hint warn">当前语段未找到该词</span>
+        <template v-if="showCoordInputs">
+          <label class="coord-field">
+            <span>X</span>
+            <input
+              type="number"
+              step="0.02"
+              min="0"
+              max="1"
+              :value="ann.x"
+              class="mini-input tabular-nums"
+              @input="emit('updateAnnotation', ann.id, { x: Number(($event.target as HTMLInputElement).value) })"
+            />
+          </label>
+          <label class="coord-field">
+            <span>Y</span>
+            <input
+              type="number"
+              step="0.02"
+              min="0"
+              max="1"
+              :value="ann.y"
+              class="mini-input tabular-nums"
+              @input="emit('updateAnnotation', ann.id, { y: Number(($event.target as HTMLInputElement).value) })"
+            />
+          </label>
+        </template>
+        <button type="button" class="btn-ghost" @click.stop="emit('removeAnnotation', ann.id)">删除</button>
       </div>
     </div>
 
@@ -653,6 +745,38 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 
+.ann-overlay.ann-draggable {
+  pointer-events: auto;
+  cursor: move;
+  touch-action: none;
+}
+
+.ann-overlay.ann-selected {
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px var(--accent-primary);
+  z-index: 3;
+}
+
+.ann-trigger-chip {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: rgba(56, 189, 248, 0.25);
+  color: #e0f2fe;
+  font-size: 10px;
+}
+
+.ann-resize-handle {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  background: #ffffff;
+  border: 2px solid var(--accent-primary);
+  cursor: nwse-resize;
+  pointer-events: auto;
+}
+
 .ann-draft {
   opacity: 0.7;
   border-style: dashed !important;
@@ -724,14 +848,52 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: var(--space-2);
+}
+
+.visual-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.coord-toggle-btn {
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
 }
 
 .coord-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-3);
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+}
+
+.coord-row.active {
+  background: var(--surface-active-cue);
+  border-color: var(--accent-border);
+}
+
+.trigger-input {
+  width: 220px;
+}
+
+.trigger-hint {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.trigger-hint.ok {
+  color: var(--status-ok);
+}
+
+.trigger-hint.warn {
+  color: var(--status-warn);
 }
 
 .coord-field {

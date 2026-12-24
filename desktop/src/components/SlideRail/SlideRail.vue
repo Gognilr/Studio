@@ -73,12 +73,12 @@ watch(
             <div v-else class="thumb-text-preview">{{ slide.bodyText || slide.title }}</div>
             <span class="thumb-page tabular-nums">P{{ slide.page }}</span>
             <span
-              v-if="mode === 'sample' && !slide.sampleGenerated"
-              class="status-pill warn ungen-tag"
+              v-if="mode === 'sample' && slide.sampleGenerated"
+              class="status-pill ok ungen-tag"
             >
-              未生成
+              已试听
             </span>
-            <span v-else-if="!slide.sourceNotes" class="status-pill warn ungen-tag">无备注</span>
+            <span v-else-if="mode === 'script' && !slide.sourceNotes" class="status-pill warn ungen-tag">无备注</span>
           </div>
           <div class="thumb-caption" :title="slide.title">{{ slide.title }}</div>
           <div class="thumb-meta tabular-nums">
@@ -99,14 +99,6 @@ watch(
           </div>
         </button>
 
-        <button
-          v-if="mode === 'sample' && !slide.sampleGenerated && slide.page === selectedPage"
-          type="button"
-          class="btn-ghost regen-btn"
-          @click.stop="emit('generateSampleForPage', slide.page)"
-        >
-          补做本页样片
-        </button>
       </li>
     </ul>
   </aside>

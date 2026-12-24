@@ -78,7 +78,9 @@ pub fn peaks(ffmpeg: &Path, movie: &Path, duration_ms: u64) -> Result<Vec<f32>, 
     if duration_ms == 0 || duration_ms > 14_400_000 {
         return Err("样片时长超出内嵌上限".into());
     }
-    let mut child = Command::new(ffmpeg)
+    let mut cmd = Command::new(ffmpeg);
+    crate::hide_window(&mut cmd);
+    let mut child = cmd
         .args(["-nostdin", "-hide_banner", "-v", "error", "-xerror", "-i"])
         .arg(movie)
         .args([

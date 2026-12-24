@@ -15,24 +15,38 @@ defineProps<{
       fill="none"
       aria-hidden="true"
     >
+      <defs>
+        <linearGradient id="zhike-brand-bg" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#38bdf8" />
+          <stop offset="52%" stop-color="#0ea5e9" />
+          <stop offset="100%" stop-color="#2563eb" />
+        </linearGradient>
+      </defs>
+      <rect
+        x="1.5"
+        y="1.5"
+        width="29"
+        height="29"
+        rx="8.5"
+        fill="url(#zhike-brand-bg)"
+      />
       <rect
         x="2"
         y="2"
         width="28"
         height="28"
         rx="8"
-        fill="var(--surface-track)"
-        stroke="var(--brand-mark)"
-        stroke-width="1.75"
+        stroke="rgba(255,255,255,0.34)"
+        stroke-width="1"
       />
       <path
-        d="M8 18.5C10.2 18.5 10.6 11.5 12.8 11.5C15 11.5 15.4 21 17.6 21C19.8 21 20.4 13.5 22.6 13.5C23.5 13.5 24 16 24.8 16"
-        stroke="var(--brand-mark)"
-        stroke-width="1.75"
+        d="M7.5 18.5C9.8 18.5 10.3 11.2 12.6 11.2C14.9 11.2 15.3 21.2 17.6 21.2C19.9 21.2 20.5 13.4 22.8 13.4C23.7 13.4 24.2 16 25 16"
+        stroke="#ffffff"
+        stroke-width="2.4"
         stroke-linecap="round"
         stroke-linejoin="round"
       />
-      <circle cx="24.5" cy="10.5" r="2" fill="var(--status-ok)" />
+      <circle cx="24.2" cy="8.2" r="2.6" fill="#fb923c" stroke="#ffffff" stroke-width="1.2" />
     </svg>
 
     <svg
