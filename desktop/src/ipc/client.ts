@@ -128,6 +128,7 @@ export interface SpeakerBinding {
 }
 
 export interface SynthesizePreviewResult extends SpeakerBinding {
+  alignment_status?: 'audition_only';
   needs_review: boolean;
   unit_id: string;
   page: number;
@@ -409,12 +410,12 @@ export async function stageDeckImage(input: {
   return invoke<IpcResponse<SlideImageReceipt>>('deck_stage_image', { req: makeRequest(input) });
 }
 
-export async function listSpeakers(): Promise<IpcResponse<SpeakerImportResult[]>> {
+export async function listSpeakers(): Promise<IpcResponse<VerifiedSpeakerProfileResult[]>> {
   if (!isTauriRuntime()) {
     return { ok: true, revision: null, draft_seq: null, data: [] };
   }
   try {
-    return await invoke<IpcResponse<SpeakerImportResult[]>>('speaker_list');
+    return await invoke<IpcResponse<VerifiedSpeakerProfileResult[]>>('speaker_list');
   } catch {
     return { ok: true, revision: null, draft_seq: null, data: [] };
   }

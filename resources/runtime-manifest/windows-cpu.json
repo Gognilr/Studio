@@ -28,13 +28,13 @@
   },
   {
    "file": "app/cli.py",
-   "bytes": 10281,
-   "sha256": "14b61dbd7051a84e53e3fe9761b62f7f756baa15b2cd8529db80166d3667a01e"
+   "bytes": 13331,
+   "sha256": "eeac367190bac2dbf440481e1d61fef7b9e7a6f00a6955757f1dbeba7db74972"
   },
   {
    "file": "app/speech_engine.py",
-   "bytes": 11633,
-   "sha256": "9d75bb5617ef0e75100d212ed32af032d04004bc00dd6c3e71afa903a607aa66"
+   "bytes": 12504,
+   "sha256": "cad040c762db04c19ca051556e44d03bfacb7ad19dfde09594f05822ff0d2801"
   },
   {
    "file": "licenses/Chinese_BERT_LICENSE.txt",

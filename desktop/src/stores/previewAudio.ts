@@ -127,7 +127,8 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
       return { ok: false };
     }
     const received = [];
-    for (const u of pageUnits) {
+    for (const [index, u] of pageUnits.entries()) {
+      if (index > 0) synthStatus.value = `正在合成第 ${page} 页试听语音（${index + 1}/${pageUnits.length} 段）…`;
       const audio = await renderUnit(u, u.speed, ticket, version);
       if (
         !audio ||
@@ -144,7 +145,7 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
     }
     slide.sampleGenerated = true;
     if (received.some((a) => a.needs_review)) {
-      synthError.value = '转写与读音有差异，仅供本机试听，请核对后再制作。';
+      synthError.value = '本次仅生成试听，未做字幕对齐；正式制作时会核对读音。';
     }
     return {
       ok: true,

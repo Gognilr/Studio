@@ -49,14 +49,14 @@ def verify_render(root, units, director):
             raise ValueError('Audio changed after rendering, render and review again: '+uid)
 
 
-def verify(root, plan, profile, units):
+def verify(root, plan, profile, units, *, preview_hashes=None):
     """Validate only selected output units. Also catches TTS-only and dictionary edits."""
     speaker_check(profile)
     if not units:
         raise ValueError('No audio selected')
     weights = profile.get('model_paths', {})
     base = Path(profile['gpt_sovits_root'])
-    hashes = [digest(base / weights.get(k, fallback)) for k, fallback in [('t2s', T2S), ('vits', VITS)]]
+    hashes = preview_hashes if preview_hashes is not None else [digest(base / weights.get(k, fallback)) for k, fallback in [('t2s', T2S), ('vits', VITS)]]
     checked = set()
     seen = set()
     for u in units:
@@ -93,6 +93,11 @@ def verify(root, plan, profile, units):
         if (receipt.get('cache_key') != expected or receipt.get('sha256') != checksum
                 or receipt.get('speaker_id') != profile['speaker_id'] or receipt.get('reference') != key):
             raise ValueError('Stale voice, regenerate and align: '+uid)
+        if preview_hashes is not None:
+            # Audition is never publishable: no invented word timing/ASR result.
+            if (root/'subtitle'/(uid+'.json')).exists():
+                raise ValueError('Unexpected alignment in preview-only workspace')
+            continue
         aligned = json.loads(read(root/'subtitle'/(uid+'.json')))
         inputs = [u['narration'],u.get('tts_input'),plan['protected_terms'],plan['critical_phrases']]
         expected = hashlib.sha256(audio+json.dumps(inputs,ensure_ascii=False).encode()).hexdigest()
@@ -101,7 +106,7 @@ def verify(root, plan, profile, units):
             raise ValueError('Stale alignment, realign: '+uid)
 
 
-def audio_check(root, speaker, script):
+def audio_check(root, speaker, script, *, preview_hashes=None):
     """Compare the original caller inputs with the offline audio workspace before export."""
     sp, plan = [json.loads(read(f)) for f in (speaker, script)]
     c = json.loads(read(root/'course.json'))
@@ -126,8 +131,8 @@ def audio_check(root, speaker, script):
     if (plan.get('title','培训配音') != c['title']
             or any(c[k] != plan.get(k,[]) for k in ('units','critical_phrases','protected_terms'))):
         raise ValueError('Input script differs from workspace')
-    verify(root,c,p,c['units'])
-    print('AUDIO_INPUTS_CURRENT', len(c['units']))
+    verify(root,c,p,c['units'],preview_hashes=preview_hashes)
+    print('AUDIO_PREVIEW_ONLY' if preview_hashes is not None else 'AUDIO_INPUTS_CURRENT', len(c['units']))
 
 
 if __name__ == '__main__':

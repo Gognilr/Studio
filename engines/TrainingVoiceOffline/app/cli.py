@@ -18,24 +18,32 @@ socket.socket.connect=network_disabled;socket.socket.connect_ex=network_disabled
 def _require(cond,msg):
     if not cond:raise ValueError(msg)
 
-def environment():
-    return {'python':str(ROOT/'runtime/python/python.exe'),'ffmpeg':str(ROOT/'runtime/ffmpeg/bin/ffmpeg.exe'),'ffprobe':str(ROOT/'runtime/ffmpeg/bin/ffprobe.exe'),'gpt_sovits_root':str(ROOT/'runtime/GPT-SoVITS'),'asr_root':str(ROOT/'runtime/asr_models'),'nltk_data':str(ROOT/'runtime/nltk_data'),'voice_threads':4,'auxiliary_reference':'neutral'}
-def selftest():
+def preview_threads():
+    """Leave headroom for the desktop. Not a benchmark or a change to export settings."""
+    count = getattr(os, 'process_cpu_count', os.cpu_count)() or 1
+    if hasattr(os, 'sched_getaffinity'):
+        count = min(count, len(os.sched_getaffinity(0)))
+    return max(1, min(8, count - (2 if count >= 6 else 1)))
+
+def environment(*, audition=False):
+    return {'python':str(ROOT/'runtime/python/python.exe'),'ffmpeg':str(ROOT/'runtime/ffmpeg/bin/ffmpeg.exe'),'ffprobe':str(ROOT/'runtime/ffmpeg/bin/ffprobe.exe'),'gpt_sovits_root':str(ROOT/'runtime/GPT-SoVITS'),'asr_root':str(ROOT/'runtime/asr_models'),'nltk_data':str(ROOT/'runtime/nltk_data'),'voice_threads':preview_threads() if audition else 4,'auxiliary_reference':'neutral'}
+def selftest(*, audition=False):
     import torch,numpy,soundfile,scipy,PIL,pypinyin,faster_whisper,nltk
     from transformers import AutoTokenizer,AutoModelForMaskedLM,HubertModel
     p=environment();base=Path(p['gpt_sovits_root']);pre=base/'GPT_SoVITS/pretrained_models'
     required=[ROOT/'runtime/python/python312.dll',pre/'gsv-v2final-pretrained/s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt',pre/'gsv-v2final-pretrained/s2G2333k.pth',base/'GPT_SoVITS/text/G2PWModel/g2pW.onnx',pre/'chinese-roberta-wwm-ext-large/model.safetensors',pre/'chinese-hubert-base/model.safetensors']
     _require(all(f.exists() for f in required),'Offline model file missing')
-    AutoTokenizer.from_pretrained(str(pre/'chinese-roberta-wwm-ext-large'),local_files_only=True)
-    faster_whisper.WhisperModel('small',device='cpu',compute_type='int8',cpu_threads=2,download_root=p['asr_root'],local_files_only=True)
+    if not audition: AutoTokenizer.from_pretrained(str(pre/'chinese-roberta-wwm-ext-large'),local_files_only=True)
+    if not audition: faster_whisper.WhisperModel('small',device='cpu',compute_type='int8',cpu_threads=2,download_root=p['asr_root'],local_files_only=True)
     run([p['ffmpeg'],'-version']);_require(torch.version.cuda is None,'Expected CPU-only torch build')
     modules=[torch,numpy,soundfile,scipy,PIL,pypinyin,faster_whisper,nltk]
     _require(Path(sys.base_prefix).resolve()==(ROOT/'runtime/python').resolve(),'Must run with bundled Python')
     _require(all(Path(m.__file__).resolve().is_relative_to(ROOT/'runtime/python') for m in modules),'Library leaked from host Python')
     report={'status':'PASSED','root':str(ROOT),'base_prefix':sys.base_prefix,'python':sys.version,'torch':torch.__version__,'device':'cpu','network_socket_connections':'blocked','models_local':True,'modules_from_bundle':True,'downloads':0}
+    if audition: return report  # No install-directory write or fake export self-test.
     save(ROOT/'selftest_result.json',report);print(json.dumps(report,ensure_ascii=False))
 
-def enrol(manifest,out,speaker_id,consented):
+def enrol(manifest,out,speaker_id,consented,*,allow_transcription=True):
     import numpy as np,soundfile as sf
     from faster_whisper import WhisperModel
     _require(consented,'Voice owner or authorized user must confirm use of the submitted recordings')
@@ -51,6 +59,7 @@ def enrol(manifest,out,speaker_id,consented):
         args+=['-vn','-ac','1','-ar','32000','-y',raw];run(args)
         wave,sr=sf.read(raw,dtype='float32');text=entry.get('text');confirmed=entry.get('text_confirmed',False)
         if not 3<=len(wave)/sr<=10 or not text:
+            _require(allow_transcription,'Audition requires a confirmed 3-10 second reference')
             if asr is None:asr=WhisperModel('small',device='cpu',compute_type='int8',cpu_threads=2,download_root=p['asr_root'],local_files_only=True)
             from scipy.signal import resample_poly
             segments,_=asr.transcribe(resample_poly(wave,16000,sr).astype(np.float32),language='zh',beam_size=3,vad_filter=False)
@@ -70,14 +79,15 @@ def enrol(manifest,out,speaker_id,consented):
     save(out/'speaker.json',profile)
     (out/'核对录音文字.txt').write_text('\n\n'.join(k+'：'+v['prompt_text'] for k,v in refs.items())+'\n\n请对照录音确认文字；自动转写只作为草稿。',encoding='utf-8')
     print('SPEAKER_IMPORTED',out/'speaker.json',profile['status'])
+    return {'metadata_sha256':sha(out/'speaker.json'),'neutral_sha256':refs['neutral']['sha256']}
 
 def approve(speaker,rid,text):
     path=Path(speaker).resolve();p=read(path);v=p['references'][rid];_require(sha(path.parent/v['file'])==v['sha256'],'Reference audio hash mismatch: '+str(rid));v['prompt_text']=text;v['text_reviewed']=True
     p['status']='READY' if all(v['text_reviewed'] for v in p['references'].values()) else 'REFERENCE_TEXT_REVIEW_PENDING';save(path,p);print('REFERENCE_TEXT_CONFIRMED',rid)
-def generate(speaker,script,out,ids=None):
+def generate(speaker,script,out,ids=None,*,preview_models=None):
     from speech_engine import voice,align
     speaker=Path(speaker).resolve();sp=read(speaker);_require(sp.get('status')=='READY' and sp.get('voice_consent') is True,'Confirm voice consent and reference transcript first')
-    p=environment();p.update(speaker_id=sp['speaker_id'],voice_consent=sp['voice_consent'],references={k:dict(v,file=str(speaker.parent/v['file'])) for k,v in sp['references'].items()})
+    p=environment(audition=preview_models is not None);p.update(speaker_id=sp['speaker_id'],voice_consent=sp['voice_consent'],references={k:dict(v,file=str(speaker.parent/v['file'])) for k,v in sp['references'].items()})
     out=Path(out).resolve();out.mkdir(parents=True,exist_ok=True)
     for d in ['voice','subtitle','report','output']:(out/d).mkdir(exist_ok=True)
     save(out/'profile.runtime.json',p);plan=read(script);units=plan['units']
@@ -85,7 +95,14 @@ def generate(speaker,script,out,ids=None):
         if u.get('reference','neutral') not in p['references']:raise ValueError('Missing speaking context '+u['reference'])
         u.setdefault('tts_input',u['narration']);u.setdefault('pause_after',.4)
     c={'title':plan.get('title','培训配音'),'profile':str(out/'profile.runtime.json'),'units':units,'critical_phrases':plan.get('critical_phrases',[]),'protected_terms':plan.get('protected_terms',[])}
-    save(out/'course.json',c);voice(out,ids);align(out,ids)
+    save(out/'course.json',c)
+    if preview_models is None:
+        voice(out,ids)
+        align(out,ids)
+    else:
+        voice(out,ids,preview_models=preview_models)
+        return
+
     print('SPEECH_GENERATED_PENDING_QC',out)
 def export(out):
     import numpy as np,soundfile as sf
@@ -99,9 +116,44 @@ def export(out):
     report={'status':'AUDIO_QC_PASSED','units':len(c['units']),'speaker_id':p['speaker_id'],'wav_sha256':sha(dest),'mp3_sha256':sha(mp3),'seconds':sf.info(dest).duration,'human_naturalness_acceptance_claimed':False,'network_socket_connections':'blocked','downloads':0}
     save(out/'report/audio_qc.json',report);(out/'output/讲稿.txt').write_text('\n\n'.join(u['narration'] for u in c['units']),encoding='utf-8');print('AUDIO_DELIVERED',dest,mp3)
 
+def preview_worker(work,speaker_id):
+    import importlib.util,re
+    # Reserve a dedicated pipe for control frames. Native and third-party stdout
+    # (including subprocess output) must never interleave with the protocol.
+    control=os.fdopen(os.dup(sys.stdout.fileno()),'w',encoding='utf-8',buffering=1)
+    os.dup2(sys.stderr.fileno(),sys.stdout.fileno())
+    def reply(obj):
+        control.write(json.dumps(obj,separators=(',',':'),ensure_ascii=True)+'\n')
+        control.flush()
+    work=Path(work).resolve()
+    if sys.stdin.buffer.readline(32) != b'START-AUDITION-V1\n':raise ValueError('Worker not authorized to start')
+    report=selftest(audition=True)
+    enrolled=enrol(work/'recordings.json',work/'speaker',speaker_id,True,allow_transcription=False)
+    guard_file=ROOT/'skill/training-voice-producer/scripts/receipt_guard.py'
+    spec=importlib.util.spec_from_file_location('studio_preview_receipt_guard',guard_file)
+    guard=importlib.util.module_from_spec(spec);spec.loader.exec_module(guard)
+    models={}
+    reply({'v':1,'ready':report,'enrolment':enrolled})
+    # Parent enforces idle/command timeouts, speaker revocation and kill-on-drop.
+    while True:
+        line=sys.stdin.buffer.readline(180)
+        if not line:return
+        if len(line)>=180 or not line.endswith(b'\n'):raise ValueError('Invalid frame')
+        request=json.loads(line)
+        if set(request)!={'v','job'} or request['v']!=1:raise ValueError('Invalid request')
+        token=request['job']
+        if not isinstance(token,str) or not re.fullmatch(r'unit-[A-Za-z0-9]{6,32}',token):raise ValueError('Invalid work name')
+        loc=work/token
+        if not loc.is_dir() or loc.resolve()!=loc:raise ValueError('Invalid work location')
+        script=loc/'script.json';output=loc/'session';speaker=work/'speaker/speaker.json'
+        generate(speaker,script,output,preview_models=models)
+        guard.audio_check(output,speaker,script,preview_hashes=models['hashes'])
+        reply({'v':1,'job':token,'kind':'audition_only'})
+
 def main():
-    a=argparse.ArgumentParser();a.add_argument('command',choices=['selftest','enrol','approve','generate','export']);a.add_argument('--recordings');a.add_argument('--speaker');a.add_argument('--speaker-id');a.add_argument('--script');a.add_argument('--out');a.add_argument('--id');a.add_argument('--text');a.add_argument('--ids');a.add_argument('--consented',action='store_true');x=a.parse_args()
-    if x.command=='selftest':selftest()
+    a=argparse.ArgumentParser();a.add_argument('command',choices=['selftest','enrol','approve','generate','export','preview-worker']);a.add_argument('--recordings');a.add_argument('--speaker');a.add_argument('--speaker-id');a.add_argument('--script');a.add_argument('--out');a.add_argument('--id');a.add_argument('--text');a.add_argument('--ids');a.add_argument('--consented',action='store_true');x=a.parse_args()
+    if x.command=='preview-worker':preview_worker(x.out,x.speaker_id)
+    elif x.command=='selftest':selftest()
     elif x.command=='enrol':enrol(x.recordings,x.out,x.speaker_id,x.consented)
     elif x.command=='approve':approve(x.speaker,x.id,x.text)
     elif x.command=='generate':generate(x.speaker,x.script,x.out,x.ids)

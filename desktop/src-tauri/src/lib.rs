@@ -211,6 +211,7 @@ fn default_preview_speed() -> f64 {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SynthesizePreviewResult {
+    pub alignment_status: &'static str,
     pub unit_id: String,
     pub page: u32,
     pub audio_data_url: String,
@@ -1191,6 +1192,7 @@ async fn media_synthesize_preview(
             needs_review,
         }) => Ok(IpcResponse::success(
             SynthesizePreviewResult {
+                alignment_status: "audition_only",
                 unit_id: input.unit_id,
                 page: input.page,
                 audio_data_url: format!("data:audio/wav;base64,{}", encode_base64_std(&wav)),

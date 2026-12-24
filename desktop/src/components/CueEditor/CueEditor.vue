@@ -57,7 +57,7 @@ function buildHighlightSegments(text: string, page: number): TextHighlightSeg[] 
   interface Span {
     start: number;
     end: number;
-    kind: AnnotationKind;
+    kind?: AnnotationKind;
     annId: string;
     label: string;
   }
@@ -771,7 +771,7 @@ function triggerSegmentRedub() {
 
       <div v-if="editor.pendingRedub" class="ab-box">
         <div class="muted">{{ editor.pendingRedub.impactSummary }}</div>
-        <span v-if="editor.pendingRedub.needsReview" class="muted">转写存在差异，请先试听核对。</span>
+        <span v-if="editor.pendingRedub.needsReview" class="muted">试听音频尚未核对读音，请先听一遍。</span>
         <audio v-if="comparisonSrc" ref="comparisonAudio" :key="editor.pendingRedub.activeTrack" :src="comparisonSrc" controls
           style="width: 100%" aria-label="本段试听比较" @play="editor.isPlaying = false" />
         <div class="ab-actions">

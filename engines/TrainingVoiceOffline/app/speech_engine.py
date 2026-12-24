@@ -23,20 +23,25 @@ def archive(p):
         if not target.exists(): shutil.copy2(p,target)
 
 def run(args,cwd=None):
-    p=subprocess.run([str(a) for a in args],cwd=cwd,capture_output=True,encoding='utf-8',errors='replace')
+    p=subprocess.run([str(a) for a in args],cwd=cwd,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),capture_output=True,encoding='utf-8',errors='replace')
     if p.returncode: raise RuntimeError(p.stderr[-5000:])
     return p.stdout,p.stderr
 
-def voice(root,ids=None):
+def voice(root,ids=None,*,preview_models=None):
     import numpy as np, soundfile as sf, torch
     root,c,p=validate(root);preflight(c['profile']);base=Path(p['gpt_sovits_root']);os.chdir(base)
-    sys.path[:0]=[str(base),str(base/'GPT_SoVITS')];os.environ.update(version='v2',HF_HUB_OFFLINE='1',TOKENIZERS_PARALLELISM='false',NLTK_DATA=p['nltk_data'])
+    sys.path[:0]=[str(x) for x in [base,base/'GPT_SoVITS'] if str(x) not in sys.path];os.environ.update(version='v2',HF_HUB_OFFLINE='1',TOKENIZERS_PARALLELISM='false',NLTK_DATA=p['nltk_data'])
     from TTS_infer_pack.TTS import TTS,TTS_Config
     torch.set_num_threads(p.get('voice_threads',8));mp=p.get('model_paths',{})
-    engine=TTS(TTS_Config({'custom':{'device':'cpu','is_half':False,'version':'v2','t2s_weights_path':mp.get('t2s','GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt'),'vits_weights_path':mp.get('vits','GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s2G2333k.pth'),'bert_base_path':mp.get('bert','GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large'),'cnhuhbert_base_path':mp.get('hubert','GPT_SoVITS/pretrained_models/chinese-hubert-base')}}))
-    # Model bytes and profile identity are part of audio cache provenance.
-    weights=[base/engine.configs.t2s_weights_path,base/engine.configs.vits_weights_path]
-    model_hash=[sha(x) for x in weights]
+    if preview_models is not None and "engine" in preview_models:
+        engine,model_hash=preview_models["engine"],preview_models["hashes"]
+    else:
+        engine=TTS(TTS_Config({'custom':{'device':'cpu','is_half':False,'version':'v2','t2s_weights_path':mp.get('t2s','GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt'),'vits_weights_path':mp.get('vits','GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s2G2333k.pth'),'bert_base_path':mp.get('bert','GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large'),'cnhuhbert_base_path':mp.get('hubert','GPT_SoVITS/pretrained_models/chinese-hubert-base')}}))
+        # Model bytes and profile identity are part of audio cache provenance.
+        weights=[base/engine.configs.t2s_weights_path,base/engine.configs.vits_weights_path]
+        model_hash=[sha(x) for x in weights]
+        if preview_models is not None:
+            preview_models.update(engine=engine,hashes=model_hash)
     for u in choose(c['units'],ids):
         ref=p['references'][u.get('reference','neutral')];auxid=u.get('auxiliary_reference',p.get('auxiliary_reference','neutral'));aux=p['references'].get(auxid) if auxid!=u.get('reference','neutral') else None
         req={'text':u.get('tts_input',u['narration']),'text_lang':u.get('text_lang','all_zh'),'ref_audio_path':ref['file'],'aux_ref_audio_paths':[aux['file']] if aux else [],'prompt_text':ref['prompt_text'],'prompt_lang':'all_zh','text_split_method':'cut0','batch_size':1,'speed_factor':u.get('speed',.98),'seed':u.get('seed',42),'top_k':15,'top_p':.95,'temperature':u.get('temperature',.85),'parallel_infer':True,'use_cuda_graph':False,'use_flash_attention':False,'fragment_interval':.15}
@@ -53,6 +58,11 @@ def voice(root,ids=None):
         frame=round(rate*.02);frames=np.pad(wave,(0,(-len(wave))%frame)).reshape(-1,frame);rms=np.sqrt(np.mean(frames**2,axis=1));act=frames[rms>10**(-40/20)]
         gain=min(10**(-21/20)/max(float(np.sqrt(np.mean(act**2))),1e-9),10**(-2/20)/max(float(np.max(abs(wave))),1e-9));wave*=gain
         fade=min(round(.003*rate),len(wave)//2);wave[:fade]*=np.linspace(0,1,fade);wave[-fade:]*=np.linspace(1,0,fade)
+        if preview_models is not None:
+            # Keep non-language signal gates for audition; never synthesize ASR evidence.
+            frame=max(1,round(.02*rate));power=np.sqrt(np.mean(np.pad(wave,(0,(-len(wave))%frame)).reshape(-1,frame)**2,axis=1))
+            voiced=np.flatnonzero(power>=10**(-45/20))
+            _require(len(voiced)>0 and np.isfinite(wave).all() and np.max(abs(wave))<.99 and (len(voiced)<2 or (np.diff(voiced).max()-1)*.02<3.5),'Invalid audition signal')
         sf.write(dest,wave,rate,subtype='PCM_16');save(receipt,{'cache_key':key,'sha256':sha(dest),'seconds':len(wave)/rate,'rate':rate,'reference':u.get('reference','neutral'),'request':req,'speaker_id':p['speaker_id'],'model_hash':model_hash});print('VOICE_READY',u['id'],flush=True)
 
 def phonemes(text):

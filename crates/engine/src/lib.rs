@@ -1,6 +1,7 @@
 //! Managed runtime manifest verification, process runner, PPTX deck snapshot,
 //! speaker authorization, and hierarchical cache keying (ZK-09, ZK-10, ZK-11, ZK-21).
 
+mod audition_cache;
 pub mod cache;
 pub mod deck;
 pub mod registry;

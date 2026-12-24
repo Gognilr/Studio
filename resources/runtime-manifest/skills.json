@@ -998,8 +998,8 @@
   },
   {
    "file": "skill/training-voice-producer/scripts/receipt_guard.py",
-   "bytes": 7146,
-   "sha256": "a3eb15dba7ec8fcc049982e9dbf3981c2df859542b48252712379da21b8e0765"
+   "bytes": 7611,
+   "sha256": "ddbddffcadcd3cdd37080aecfe24f598736c8b4fae5ac8486d90b594a9e16da2"
   }
  ]
 }

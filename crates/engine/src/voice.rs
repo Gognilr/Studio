@@ -20,6 +20,9 @@ use studio_media::{
 };
 use tempfile::Builder;
 
+#[path = "preview_worker.rs"]
+mod preview_worker;
+
 const CLI: &str = "app/cli.py";
 const GUARD: &str = "skill/training-voice-producer/scripts/receipt_guard.py";
 const PYTHON: &str = "runtime/python/python.exe";
@@ -35,9 +38,9 @@ const IO: &str = "离线配音工作目录不可用，请检查本机磁盘、�
 const PINNED: &[(&str, &str)] = &[
     (PYTHON,"10d845f50a2af64e3500bb2fcb348b5bc98a75d8ddada63e45ba1da6a1fc79d1"),
     ("runtime/python/python312.dll","c19758a4dfccc35b5f4da513945dfab85e70bed8cdbf4bc25587662fa7f457d2"),
-    (CLI,"14b61dbd7051a84e53e3fe9761b62f7f756baa15b2cd8529db80166d3667a01e"),
-    ("app/speech_engine.py","9d75bb5617ef0e75100d212ed32af032d04004bc00dd6c3e71afa903a607aa66"),
-    (GUARD,"a3eb15dba7ec8fcc049982e9dbf3981c2df859542b48252712379da21b8e0765"),
+    (CLI,"eeac367190bac2dbf440481e1d61fef7b9e7a6f00a6955757f1dbeba7db74972"),
+    ("app/speech_engine.py","cad040c762db04c19ca051556e44d03bfacb7ad19dfde09594f05822ff0d2801"),
+    (GUARD,"ddbddffcadcd3cdd37080aecfe24f598736c8b4fae5ac8486d90b594a9e16da2"),
     ("runtime/ffmpeg/bin/ffmpeg.exe","09948d4cdd0650da6ff5a87577469f2a218dc2615ae379f8f734d24c49de0f73"),
     ("runtime/ffmpeg/bin/ffprobe.exe","a6618e99bb58869ded3c6f37b53aa1a8d701c3591dbb7b5b317d47369c112be2"),
     ("runtime/GPT-SoVITS/GPT_SoVITS/TTS_infer_pack/TTS.py","cdc51d91d13649274f1d75b81566239e82660053140627a2d5454b5945d07161"),
@@ -47,7 +50,41 @@ const PINNED: &[(&str, &str)] = &[
 
 /// Use only the application's own resources, or the build checkout for debug.
 /// The launch directory, PATH, project JSON and renderer paths are not consulted.
+struct VerifiedPins {
+    files: Vec<(&'static str, same_file::Handle)>,
+}
+impl VerifiedPins {
+    fn check_paths(&self, root: &Path) -> Result<(), String> {
+        for (rel, handle) in &self.files {
+            let path = root.join(rel);
+            // Windows leases deny writes and deletion. Identity also rejects a
+            // remapped path; timestamps/length are deliberately not a trust root.
+            if path.canonicalize().ok().as_ref() != Some(&path)
+                || same_file::Handle::from_path(&path).ok().as_ref() != Some(handle)
+            {
+                return Err(format!("离线组件已变更：{rel}；已停止试听。"));
+            }
+            #[cfg(not(windows))]
+            {
+                // Other targets do not have mandatory Windows share locks.
+                let mut file = fs::File::open(&path).map_err(|_| IO)?;
+                let mut hash = Sha256::new();
+                std::io::copy(&mut file, &mut hash).map_err(|_| IO)?;
+                if !PINNED
+                    .iter()
+                    .any(|(r, h)| r == rel && *h == hex::encode(hash.clone().finalize()))
+                {
+                    return Err(format!("离线组件校验失败：{rel}。"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
 fn runtime_root(resources: &Path) -> Result<PathBuf, String> {
+    pinned_runtime(resources).map(|(root, _)| root)
+}
+fn pinned_runtime(resources: &Path) -> Result<(PathBuf, VerifiedPins), String> {
     let mut roots = vec![resources.to_path_buf()];
     if cfg!(debug_assertions) {
         roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -63,6 +100,7 @@ fn runtime_root(resources: &Path) -> Result<PathBuf, String> {
         if root.canonicalize().map_err(|_| IO)? != root {
             return Err("拒绝使用重定向的离线配音引擎目录。".into());
         }
+        let mut files = Vec::with_capacity(PINNED.len());
         for &(rel, expected) in PINNED {
             let path = root.join(rel);
             let missing = || {
@@ -71,14 +109,25 @@ fn runtime_root(resources: &Path) -> Result<PathBuf, String> {
             if path.canonicalize().map_err(|_| missing())? != path {
                 return Err(format!("离线组件路径已被重定向：{rel}"));
             }
-            let mut file = fs::File::open(path).map_err(|_| missing())?;
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.share_mode(1);
+            }
+            let mut file = options.open(&path).map_err(|_| missing())?;
             let mut digest = Sha256::new();
             std::io::copy(&mut file, &mut digest).map_err(|_| missing())?;
             if hex::encode(digest.finalize()) != expected {
                 return Err(format!("离线组件校验不匹配：{rel}。已停止合成。"));
             }
+            files.push((
+                rel,
+                same_file::Handle::from_file(file).map_err(|_| missing())?,
+            ));
         }
-        return Ok(root);
+        return Ok((root, VerifiedPins { files }));
     }
     Err("未安装 TrainingVoiceOffline 离线配音引擎。".into())
 }
@@ -343,9 +392,13 @@ fn check_selftest(stdout: &str, root: &Path) -> Result<(), String> {
 
 fn check_enrolment(work: &Path, voice: &ActiveVoice) -> Result<(), String> {
     let sp = read_json(work, "speaker/speaker.json")?;
-    let r = &sp["references"]["neutral"];
     let reference = read_output(work, "speaker/references/neutral.wav", 8 * MIB)?;
-    let decoded = decode_pcm16(&reference).map_err(|e| e.to_string())?;
+    validate_enrolment(&sp, &reference, voice)
+}
+
+fn validate_enrolment(sp: &Value, reference: &[u8], voice: &ActiveVoice) -> Result<(), String> {
+    let r = &sp["references"]["neutral"];
+    let decoded = decode_pcm16(reference).map_err(|e| e.to_string())?;
     if sp["status"] != "READY"
         || sp["voice_consent"] != true
         || sp["speaker_id"] != voice.profile.id
@@ -354,7 +407,7 @@ fn check_enrolment(work: &Path, voice: &ActiveVoice) -> Result<(), String> {
         || r["text_reviewed"] != true
         || r["prompt_text"] != voice.profile.reference_text
         || r["source_sha256"] != voice.profile.reference_audio_sha256
-        || r["sha256"] != sha256_hex(&reference)
+        || r["sha256"] != sha256_hex(reference)
         || decoded.rate != 32000
         || decoded.channels != 1
         || !(96000..=320000).contains(&decoded.frames)
@@ -589,6 +642,9 @@ fn stage_export(
     }
     Ok((dir, published))
 }
+
+#[cfg(test)]
+static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 static VOICE_BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -825,6 +881,17 @@ async fn synthesize_controlled(
         .map_err(|_| REVOKED)?
         .snapshot(request.speaker_id, request.speaker_rev)
         .map_err(|_| REVOKED)?;
+    // The course internally also uses VoiceMode::Preview to request a WAV.
+    // Only the explicit audition lane may omit ASR; final paths retain their guard.
+    if preview && !precise {
+        let output = preview_worker::render(resources, data, voice, units).await?;
+        registry
+            .lock()
+            .map_err(|_| REVOKED)?
+            .verify_active_for_job(request.speaker_id, request.speaker_rev)
+            .map_err(|_| REVOKED)?;
+        return Ok(output);
+    }
     let resources = resources.to_path_buf();
     let root = tokio::task::spawn_blocking(move || runtime_root(&resources))
         .await
@@ -843,6 +910,8 @@ async fn synthesize_controlled(
             return Ok(result);
         }
     }
+    // A failed runtime check or encrypted final-cache hit needs no second model.
+    preview_worker::release_for_final().await?;
     fs::create_dir_all(data).map_err(|_| IO)?;
     let scratch = Builder::new()
         .prefix(".speech-")
@@ -1009,6 +1078,7 @@ mod tests {
     #[tokio::test]
     async fn ipc_engine_rejects_unregistered_revoked_missing_and_replaced_runtime_without_spawning()
     {
+        let _serial = TEST_SERIAL.lock().await;
         let base = tempdir().unwrap();
         let assets = base.path().join("resources");
         let data = base.path().join("app-data");
@@ -1192,7 +1262,9 @@ mod tests {
     #[test]
     fn strips_windows_verbatim_prefix_for_child_processes() {
         assert_eq!(
-            strip_windows_verbatim(Path::new(r"\\?\E:\GitHub\培训PPT\Studio\engines\TrainingVoiceOffline")),
+            strip_windows_verbatim(Path::new(
+                r"\\?\E:\GitHub\培训PPT\Studio\engines\TrainingVoiceOffline"
+            )),
             PathBuf::from(r"E:\GitHub\培训PPT\Studio\engines\TrainingVoiceOffline")
         );
         assert_eq!(

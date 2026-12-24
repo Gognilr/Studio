@@ -1,7 +1,8 @@
+use crate::audition_cache::AuditionCache;
 use crate::registry::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use studio_media::audio_export::decode_pcm16;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -49,12 +50,14 @@ pub struct VerifiedSpeakerProfile {
 }
 
 struct Recording {
+    cache: Arc<Mutex<AuditionCache>>,
     bytes: Arc<[u8]>,
     cancel: watch::Sender<bool>,
 }
 
 /// Never Serialize, log, or store recordings in the project database.
 pub(crate) struct ActiveVoice {
+    pub cache: Arc<Mutex<AuditionCache>>,
     pub profile: VerifiedSpeakerProfile,
     pub bytes: Arc<[u8]>,
     pub cancellation: watch::Receiver<bool>,
@@ -123,11 +126,15 @@ impl SpeakerRegistry {
         if let Some(old) = self.recordings.insert(
             input.id.clone(),
             Recording {
+                cache: Default::default(),
                 bytes: input.reference_audio_bytes.into(),
                 cancel,
             },
         ) {
             old.cancel.send_replace(true);
+            if let Ok(mut c) = old.cache.lock() {
+                c.retire();
+            };
         }
         self.profiles.insert(input.id, profile.clone());
         Ok(profile)
@@ -143,6 +150,9 @@ impl SpeakerRegistry {
         entry.speaker_rev += 1;
         if let Some(old) = self.recordings.remove(speaker_id) {
             old.cancel.send_replace(true);
+            if let Ok(mut c) = old.cache.lock() {
+                c.retire();
+            };
         }
         Ok(entry.speaker_rev)
     }
@@ -158,6 +168,7 @@ impl SpeakerRegistry {
             .get(id)
             .ok_or(SpeakerAuthorizationError::InvalidReferenceAudio)?;
         Ok(ActiveVoice {
+            cache: recording.cache.clone(),
             profile,
             bytes: recording.bytes.clone(),
             cancellation: recording.cancel.subscribe(),

@@ -3559,6 +3559,7 @@ dependencies = [
  "hex",
  "png",
  "quick-xml",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3566,6 +3567,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
