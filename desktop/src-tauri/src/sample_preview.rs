@@ -136,7 +136,7 @@ pub(crate) async fn media_make_sample(
         let sample_root=render_worker::child(&state_copy.data_dir,"samples")?;
         let parent=render_worker::child(&sample_root,&rev_id)?;
         let job_dir=render_worker::child(&parent,&job_id)?;
-        let prepared=handle.block_on(render_inputs::prepare_selected(&state_copy,&resources,&rev_id,rev,seq,&job_dir,Some(&selected),|_|Ok(())))?;
+        let prepared=handle.block_on(render_inputs::prepare_selected(&state_copy,&resources,&rev_id,rev,seq,&job_dir,Some(&selected),|_,_|Ok(())))?;
         let ids:Vec<_>=prepared.scenes.iter().map(|s|s.id.clone()).collect();
         if ids.len()!=selected.len() || !ids.iter().all(|s|selected.contains(s)){return Err("样片语段与所选范围不一致".into());}
         let chapters: BTreeSet<_>=prepared.scenes.iter().map(|s|s.chapter).collect();

@@ -1,4 +1,4 @@
-import { defineStore } from 'pinia';
+import { acceptHMRUpdate, defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import { useEditorStore } from './editor';
 import { useImportSessionStore } from './session';
@@ -14,6 +14,7 @@ import {
   startJob,
   type ProductionLock, type JobSnapshotResult,
 } from '../ipc/client';
+import type { JobEvent } from '../ipc/types';
 
 export type ProductionRunState =
   | 'idle'
@@ -55,6 +56,9 @@ export const useProductionStore = defineStore('production', () => {
   const lastPreservedNote = ref<string | null>(null);
   const lastSeq = ref(0);
   const lastBackendError = ref<string | null>(null);
+  const eventLog = ref<JobEvent[]>([]);
+  const currentStageKey = ref<'preflight' | 'voice' | 'render' | 'qc' | 'completion'>('preflight');
+  const startedAtMs = ref<number | null>(null);
 
   // Review state (ZK-08)
   const issues = ref<DemoReviewIssue[]>([]);
@@ -173,16 +177,24 @@ export const useProductionStore = defineStore('production', () => {
       }
       const last = batch.at(-1);
       if (last) {
+        eventLog.value = [...eventLog.value, ...batch].slice(-200);
         lastSeq.value = last.seq;
         doneCount.value = last.done;
         totalCount.value = last.total;
         currentUnitLabel.value = last.unit_id ?? '—';
+        const validStages = ['preflight', 'voice', 'render', 'qc', 'completion'] as const;
+        if (validStages.includes(last.stage as typeof validStages[number])) {
+          currentStageKey.value = last.stage as typeof validStages[number];
+        }
         const stageLabels: Record<string,string> = { preflight: '准备制作条件', voice: '离线语音合成', render: '音画制作', qc: '机器检查', completion: '制作结果' };
         currentStage.value = stageLabels[last.stage] ?? last.stage;
         lastBackendError.value = null;
         lastNativeStatus = last.status;
         switch (last.status) {
-          case 'queued': case 'running': state.value = 'running'; break;
+          case 'queued': case 'running':
+            if (startedAtMs.value === null) startedAtMs.value = Date.now();
+            state.value = 'running';
+            break;
           case 'paused': case 'pausing': case 'interrupted': case 'low_disk':
             state.value = last.status; break;
           case 'cancelled': nativeTerminal.value = true; state.value = 'cancelled'; break;
@@ -224,6 +236,9 @@ export const useProductionStore = defineStore('production', () => {
     nativeTerminal.value = nativeSucceeded.value = false;
     lastNativeStatus = 'queued';
     lastBackendError.value = lastPreservedNote.value = activeJobId.value = null;
+    eventLog.value = [];
+    currentStageKey.value = 'preflight';
+    startedAtMs.value = Date.now();
     doneCount.value = lastSeq.value = 0;
     totalCount.value = null;
     state.value = 'checking';
@@ -596,6 +611,9 @@ export const useProductionStore = defineStore('production', () => {
     nextUnitLabel.value = demo ? '第 1 页 · u-01' : '尚未排队';
     totalCount.value = demo ? 10 : null;
     doneCount.value = lastSeq.value = 0;
+    eventLog.value = [];
+    currentStageKey.value = 'preflight';
+    startedAtMs.value = null;
     backgroundMode.value = showCloseGuard.value = false;
     failures.value = [];
     lastPreservedNote.value = lastBackendError.value = null;
@@ -635,6 +653,9 @@ export const useProductionStore = defineStore('production', () => {
     lastPreservedNote,
     lastSeq,
     lastBackendError,
+    eventLog,
+    currentStageKey,
+    startedAtMs,
     issues,
     scenes,
     sortedIssues,
@@ -679,3 +700,10 @@ export const useProductionStore = defineStore('production', () => {
     resetReviewAndExport,
   };
 });
+
+const hot = (import.meta as unknown as {
+  hot?: { accept: (cb?: (newModule: unknown) => void) => void };
+}).hot;
+if (hot) {
+  hot.accept(acceptHMRUpdate(useProductionStore, hot as never));
+}

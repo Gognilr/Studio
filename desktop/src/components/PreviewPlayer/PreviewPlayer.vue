@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { containRect, imagePoint, annotationStyle, type Rect } from './imageGeometry';
+import { computeKaraokeSplit } from './karaokeSync';
 import type { AnnotationBox, AnnotationKind, DemoSlideMeta, DemoUnitExtended } from '../../fixtures/demoCourse';
 import { useEditorStore } from '../../stores/editor';
 import { useImportSessionStore } from '../../stores/session';
@@ -14,6 +15,7 @@ const props = defineProps<{
   subtitleMode: 'soft_track' | 'burned';
   showSubtitles: boolean;
   annotations: AnnotationBox[];
+  hideTransport?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -26,6 +28,7 @@ const emit = defineEmits<{
   addAnnotation: [page: number, unitId: string, kind: AnnotationKind];
   addAnnotationAt: [page: number, unitId: string, kind: AnnotationKind, rect: { x: number; y: number; w: number; h: number }];
   removeAnnotation: [id: string];
+  audioErrorChange: [error: string | null];
 }>();
 
 const editor = useEditorStore();
@@ -80,6 +83,11 @@ watch(() => [props.slide?.page, props.unit?.id], () => {
 }, { flush: 'sync' });
 const audioRef = ref<HTMLAudioElement | null>(null);
 const audioError = ref<string | null>(null);
+watch(audioError, (err) => {
+  emit('audioErrorChange', err);
+});
+const captionRef = ref<HTMLElement | null>(null);
+const karaokeCursorRef = ref<HTMLElement | null>(null);
 let activeBlobUrl: string | null = null;
 
 interface DragState {
@@ -131,7 +139,72 @@ const pageAnnotations = computed(() =>
 );
 
 const canPlay = computed(() => {
-  return Boolean(props.slide?.sampleGenerated && props.unit?.audioDataUrl?.startsWith('data:audio/wav;base64,'));
+  return Boolean(props.unit?.audioDataUrl?.startsWith('data:audio/wav;base64,'));
+});
+
+function formatTimecode(ms: number): string {
+  const totalSec = Math.max(0, ms / 1000);
+  const m = Math.floor(totalSec / 60);
+  const s = Math.floor(totalSec % 60);
+  const tenths = Math.floor((totalSec * 10) % 10);
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${tenths}`;
+}
+
+const currentSpan = computed(() =>
+  props.unit ? editor.timeline.find((s) => s.unitId === props.unit!.id) ?? null : null,
+);
+
+const karaokeParts = computed(() => {
+  if (props.mode !== 'sample' || !props.unit) {
+    return computeKaraokeSplit('', 0, 0);
+  }
+  const span = currentSpan.value;
+  const localMs = span ? editor.timeMs - span.startMs : 0;
+  const durationMs = span?.durationMs ?? props.unit.duration_ms;
+  return computeKaraokeSplit(props.unit.narration, localMs, durationMs, props.unit.peaks);
+});
+
+const isKaraokeActive = computed(
+  () => props.mode === 'sample' && (props.isPlaying || karaokeParts.value.spokenCount > 0),
+);
+
+const isLongCaption = computed(() => Array.from(props.unit?.narration ?? '').length > 65);
+
+watch(
+  () => karaokeParts.value.spokenCount,
+  () => {
+    if (!props.isPlaying) return;
+    const container = captionRef.value;
+    const cursor = karaokeCursorRef.value;
+    if (!container || !cursor || container.scrollHeight <= container.clientHeight) return;
+    const containerRect = container.getBoundingClientRect();
+    const cursorRect = cursor.getBoundingClientRect();
+    if (cursorRect.top === 0 && cursorRect.bottom === 0) return;
+    const relTop = cursorRect.top - containerRect.top + container.scrollTop;
+    const relBottom = relTop + cursorRect.height;
+    const visibleTop = container.scrollTop + 6;
+    const visibleBottom = container.scrollTop + container.clientHeight - 6;
+    if (relTop < visibleTop || relBottom > visibleBottom) {
+      container.scrollTop = Math.max(0, relTop - container.clientHeight * 0.4);
+    }
+  },
+  { flush: 'post' },
+);
+
+const eqBars = computed(() => {
+  const count = 12;
+  const span = currentSpan.value;
+  const peaks = props.unit?.peaks ?? [];
+  if (!props.isPlaying || !span || peaks.length === 0) {
+    return Array.from({ length: count }, (_, i) => 18 + (i % 3) * 8);
+  }
+  const ratio = Math.max(0, Math.min(1, (editor.timeMs - span.startMs) / Math.max(1, span.durationMs)));
+  const idx = Math.min(peaks.length - 1, Math.floor(ratio * peaks.length));
+  const amp = peaks[idx] ?? 0.3;
+  return Array.from({ length: count }, (_, i) => {
+    const mod = 0.55 + 0.45 * Math.abs(Math.sin(editor.timeMs * 0.012 + i * 0.65));
+    return Math.max(18, Math.min(100, Math.round(amp * mod * 115)));
+  });
 });
 
 const brushTools: Array<{ kind: AnnotationKind; label: string }> = [
@@ -261,11 +334,77 @@ function toPlayableAudioUrl(dataUrl: string): string {
 let playAttempt = 0;
 let playingUnit = '';
 let playingSource = '';
+let rafId: number | null = null;
+let pendingSeekOffsetSec: number | null = null;
+
+function stopProgressLoop() {
+  if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(rafId);
+  }
+  rafId = null;
+}
+
+function syncAudioTime() {
+  const audio = audioRef.value;
+  const span = currentSpan.value;
+  if (!audio || !span || !props.unit || playingUnit !== props.unit.id) return;
+  const offsetMs = Math.max(0, audio.currentTime * 1000);
+  editor.setPlaybackTimeMs(Math.min(span.endMs, span.startMs + offsetMs));
+}
+
+function startProgressLoop() {
+  stopProgressLoop();
+  if (typeof requestAnimationFrame !== 'function') return;
+  const step = () => {
+    if (!props.isPlaying) {
+      stopProgressLoop();
+      return;
+    }
+    syncAudioTime();
+    rafId = requestAnimationFrame(step);
+  };
+  rafId = requestAnimationFrame(step);
+}
+
+function applySeekToAudio() {
+  const audio = audioRef.value;
+  const span = currentSpan.value;
+  if (!audio || !span || !canPlay.value) return;
+  const offsetSec = Math.max(0, (editor.timeMs - span.startMs) / 1000);
+  const clampedSec = Number.isFinite(audio.duration) && audio.duration > 0
+    ? Math.min(audio.duration, offsetSec)
+    : offsetSec;
+  if (audio.readyState >= 1) {
+    try {
+      audio.currentTime = clampedSec;
+      pendingSeekOffsetSec = null;
+    } catch {
+      pendingSeekOffsetSec = clampedSec;
+    }
+  } else {
+    pendingSeekOffsetSec = clampedSec;
+  }
+}
+
+function handleAudioLoadedMetadata() {
+  if (pendingSeekOffsetSec !== null && audioRef.value) {
+    try {
+      audioRef.value.currentTime = Number.isFinite(audioRef.value.duration) && audioRef.value.duration > 0
+        ? Math.min(audioRef.value.duration, pendingSeekOffsetSec)
+        : pendingSeekOffsetSec;
+    } catch {
+      // ignore if media element rejects pre-play seek
+    }
+    pendingSeekOffsetSec = null;
+  }
+}
 
 function stopAudioPlayback() {
+  stopProgressLoop();
   playAttempt++;
   playingUnit = '';
   playingSource = '';
+  pendingSeekOffsetSec = null;
   if (audioRef.value) {
     audioRef.value.pause();
     audioRef.value.currentTime = 0;
@@ -275,17 +414,30 @@ function stopAudioPlayback() {
 }
 
 function handleAudioEnded() {
+  stopProgressLoop();
   if (props.isPlaying && playingUnit && playingUnit === props.unit?.id) {
     emit('segmentEnded', playingUnit);
   }
 }
 
 function handleAudioError() {
+  stopProgressLoop();
   if (!props.isPlaying || !playingUnit || playingUnit !== props.unit?.id) return;
   const code = audioRef.value?.error?.code;
   audioError.value = `音频解码或播放失败（错误码 ${code ?? 'unknown'}），请重新生成本页试听。`;
   emit('togglePlay');
 }
+
+watch(
+  () => editor.seekNonce,
+  () => {
+    const span = currentSpan.value;
+    if (!span || !props.unit) return;
+    if (editor.timeMs >= span.startMs && editor.timeMs <= span.endMs) {
+      applySeekToAudio();
+    }
+  },
+);
 
 watch(
   [() => props.isPlaying, () => props.unit?.id, () => props.unit?.audioDataUrl, canPlay],
@@ -297,6 +449,7 @@ watch(
     }
     if (id !== playingUnit || audioUrl !== playingSource) stopAudioPlayback();
     if (!playing) {
+      stopProgressLoop();
       playAttempt++;
       audio.pause();
       return;
@@ -310,15 +463,22 @@ watch(
         audio.src = toPlayableAudioUrl(audioUrl);
         audio.load();
       }
+      const span = currentSpan.value;
+      if (span && editor.timeMs > span.startMs && editor.timeMs < span.endMs) {
+        applySeekToAudio();
+      }
       audio.muted = false;
       audio.volume = 1.0;
       audio.playbackRate = props.playbackRate;
+      startProgressLoop();
       audio.play()?.catch(() => {
         if (attempt !== playAttempt || !props.isPlaying) return;
+        stopProgressLoop();
         audioError.value = '音频未能播放，请检查本机输出或重新生成。';
         emit('togglePlay');
       });
     } catch {
+      stopProgressLoop();
       audioError.value = '音频装载失败，请重新生成。';
       emit('togglePlay');
     }
@@ -336,14 +496,35 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="preview-player" :class="{ 'sample-preview': mode === 'sample' }">
-    <audio ref="audioRef" class="hidden-audio" preload="auto" @ended="handleAudioEnded" @error="handleAudioError" />
+    <audio
+      ref="audioRef"
+      class="hidden-audio"
+      preload="auto"
+      @loadedmetadata="handleAudioLoadedMetadata"
+      @timeupdate="syncAudioTime"
+      @ended="handleAudioEnded"
+      @error="handleAudioError"
+    />
 
     <div class="stage-toolbar">
       <div class="stage-meta">
+        <span v-if="mode === 'sample'" class="tc-chip tabular-nums">TC {{ formatTimecode(editor.timeMs) }}</span>
         <span v-if="slide" class="tabular-nums stage-page">第 {{ slide.page }} 页</span>
         <span class="stage-title">{{ slide?.title ?? '纯配音工作区' }}</span>
       </div>
       <div class="stage-controls">
+        <div v-if="mode === 'sample'" class="eq-hud" :aria-label="isPlaying ? '正在监测输出声谱' : '声谱待机'">
+          <span class="eq-text">{{ isPlaying ? `声谱 · ${playbackRate}x` : '声谱待机' }}</span>
+          <div class="eq-bars" aria-hidden="true">
+            <span
+              v-for="(h, i) in eqBars"
+              :key="i"
+              class="eq-bar"
+              :class="{ live: isPlaying }"
+              :style="{ height: `${h}%` }"
+            />
+          </div>
+        </div>
         <div v-if="mode === 'script'" class="quick-brush-group" role="group" aria-label="画笔工具">
           <button
             v-for="tool in brushTools"
@@ -480,10 +661,15 @@ onBeforeUnmount(() => {
 
     <div
       v-if="mode === 'sample' && (showSubtitles || subtitleMode === 'burned') && unit"
+      ref="captionRef"
       class="subtitle-bar sample-caption"
-      :title="unit.narration"
+      :class="{ 'is-long': isLongCaption }"
+      :title="isKaraokeActive ? undefined : unit.narration"
     >
-      {{ unit.narration }}
+      <template v-if="isKaraokeActive">
+        <span class="karaoke-spoken">{{ karaokeParts.spoken }}</span><span v-if="karaokeParts.current" ref="karaokeCursorRef" class="karaoke-current">{{ karaokeParts.current }}</span><span class="karaoke-remaining">{{ karaokeParts.remaining }}</span>
+      </template>
+      <template v-else>{{ unit.narration }}</template>
     </div>
 
     <!-- Keyboard-accessible coordinate editor for annotations (UI.md accessibility requirement) -->
@@ -563,7 +749,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Transport bar -->
-    <div class="transport-bar">
+    <div v-if="!hideTransport" class="transport-bar">
       <button
         type="button"
         class="play-circle"
@@ -1041,7 +1227,7 @@ onBeforeUnmount(() => {
   border-radius: 8px;
 }
 
-.preview-player { flex: 1 0 auto; gap: 14px; }
+.preview-player { flex: 1 1 0; min-height: 0; gap: 10px; }
 .stage-toolbar, .stage-controls { gap: 10px; }
 .stage-controls { min-width: 0; }
 .quick-brush-group { gap: 5px; flex-wrap: wrap; }
@@ -1061,17 +1247,73 @@ onBeforeUnmount(() => {
   gap: 10px;
 }
 
+.tc-chip {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 9px;
+  border-radius: 6px;
+  background: #e0f2fe;
+  border: 1px solid #7dd3fc;
+  color: #0369a1;
+  flex-shrink: 0;
+}
+
+.eq-hud {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: #f4f9ff;
+  border: 1px solid #d4e7fa;
+}
+
+.eq-text {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.eq-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 18px;
+  width: 68px;
+}
+
+.eq-bar {
+  flex: 1;
+  border-radius: 2px 2px 0 0;
+  background: linear-gradient(180deg, #06b6d4, #0284c7);
+  opacity: 0.35;
+  transition: height 80ms linear, opacity 150ms ease;
+}
+
+.eq-bar.live {
+  opacity: 1;
+}
+
 .sample-preview .stage-frame {
-  min-height: 0;
-  background: #141824;
-  border-color: #30394b;
-  box-shadow: none;
+  flex: 1 1 0;
+  min-height: 150px;
+  padding: 8px;
+  container-type: size;
+  background-color: #f1f7fe;
+  background-image: radial-gradient(rgba(14, 116, 184, 0.16) 1px, transparent 1px);
+  background-size: 18px 18px;
+  border-color: #d4e3f4;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85);
 }
 
 .sample-preview .slide-canvas {
-  max-width: min(820px, calc(32vh * 16 / 9));
-  border: 0;
-  box-shadow: none;
+  width: min(100cqw, calc(100cqh * 16 / 9), 820px);
+  max-width: 100%;
+  max-height: 100%;
+  aspect-ratio: 16 / 9;
+  border: 1px solid #cce0f5;
+  box-shadow: 0 8px 24px rgba(14, 74, 134, 0.1);
 }
 
 .sample-preview .stage-toolbar {
@@ -1091,22 +1333,62 @@ onBeforeUnmount(() => {
 .sample-preview .sample-caption {
   position: relative;
   inset: auto;
+  display: block;
+  flex-shrink: 0;
+  width: 100%;
+  max-width: min(100%, 860px);
   margin: 0 auto;
-  max-width: min(100%, 820px);
-  color: #fff;
-  background: #252c3a;
-  padding: 7px 14px;
-  border-radius: 8px;
+  min-height: 46px;
+  max-height: 240px;
+  height: auto;
+  overflow-y: auto;
+  resize: vertical;
+  pointer-events: auto;
+  color: #0c4a6e;
+  background: #f0f7ff;
+  border: 1px solid #bae6fd;
+  padding: 8px 14px;
+  border-radius: 10px;
+  text-align: left;
+  font-size: 14px;
+  line-height: 1.65;
   text-wrap: pretty;
   overflow-wrap: anywhere;
+  font-weight: 500;
+  -webkit-line-clamp: unset;
+  -webkit-box-orient: initial;
+}
+
+.sample-preview .sample-caption.is-long {
+  height: 76px;
+}
+
+.karaoke-spoken {
+  color: #0284c7;
+  font-weight: 600;
+  background: linear-gradient(transparent 62%, rgba(56, 189, 248, 0.28) 62%);
+  border-radius: 2px;
+}
+
+.karaoke-current {
+  color: #0369a1;
+  font-weight: 700;
+  background: rgba(14, 165, 233, 0.24);
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+.karaoke-remaining {
+  color: #5b7490;
 }
 
 .sample-preview .transport-bar {
-  padding: 7px 10px;
+  padding: 8px 12px;
   gap: 8px 14px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid rgba(14, 165, 233, 0.22);
   border-radius: var(--radius-stage);
-  background: var(--surface-panel);
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 6px 18px rgba(14, 74, 134, 0.06);
 }
 
 .sample-preview .rate-group {
@@ -1134,7 +1416,6 @@ onBeforeUnmount(() => {
 
 @media (max-height: 730px) {
   .sample-preview { gap: 8px; }
-  .sample-preview .slide-canvas { max-width: min(820px, calc(27vh * 16 / 9)); }
   .sample-preview .play-circle { width: 44px; height: 44px; }
 }
 

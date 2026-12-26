@@ -86,6 +86,83 @@ function splitNotes(text: string): string[] {
   return result;
 }
 
+/**
+ * Decode 16-bit PCM WAV data URL into normalized amplitude peaks (0.06..1.0)
+ * in pure memory without extra IPC round-trips. Handles optional metadata chunks.
+ */
+export function extractWavPeaks(audioDataUrl: string, durationMs?: number): number[] {
+  if (!audioDataUrl?.startsWith('data:audio/wav;base64,')) return [];
+  const commaIdx = audioDataUrl.indexOf(',');
+  if (commaIdx < 0 || typeof atob !== 'function') return [];
+  try {
+    const binary = atob(audioDataUrl.slice(commaIdx + 1));
+    const len = binary.length;
+    if (len < 44) return [];
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) bytes[i] = binary.charCodeAt(i);
+    const view = new DataView(bytes.buffer);
+    if (
+      view.getUint32(0, false) !== 0x52494646 || // "RIFF"
+      view.getUint32(8, false) !== 0x57415645    // "WAVE"
+    ) {
+      return [];
+    }
+    let offset = 12;
+    let channels = 1;
+    let bitsPerSample = 16;
+    let dataOffset = -1;
+    let dataSize = 0;
+    while (offset + 8 <= len) {
+      const chunkId = view.getUint32(offset, false);
+      const chunkSize = view.getUint32(offset + 4, true);
+      const payload = offset + 8;
+      if (chunkId === 0x666d7420 && chunkSize >= 16 && payload + 16 <= len) {
+        channels = Math.max(1, view.getUint16(payload + 2, true));
+        bitsPerSample = view.getUint16(payload + 14, true);
+      } else if (chunkId === 0x64617461) {
+        dataOffset = payload;
+        dataSize = Math.min(chunkSize, len - payload);
+        break;
+      }
+      offset = payload + chunkSize + (chunkSize & 1);
+    }
+    if (dataOffset < 0 || dataSize <= 0 || bitsPerSample !== 16) return [];
+    const frameBytes = channels * 2;
+    const totalFrames = Math.floor(dataSize / frameBytes);
+    if (totalFrames <= 0) return [];
+    const targetCount = Math.max(
+      48,
+      Math.min(320, durationMs && durationMs > 0 ? Math.round(durationMs / 120) : 96),
+    );
+    const bucketFrames = Math.max(1, Math.floor(totalFrames / targetCount));
+    const rawPeaks: number[] = [];
+    let maxVal = 0.001;
+    for (let i = 0; i < targetCount; i += 1) {
+      const startFrame = i * bucketFrames;
+      if (startFrame >= totalFrames) break;
+      const endFrame = i === targetCount - 1 ? totalFrames : Math.min(totalFrames, startFrame + bucketFrames);
+      let sumSq = 0;
+      let peak = 0;
+      let count = 0;
+      // Sample stride keeps extraction < 5ms even on 100s+ 32kHz WAV buffers
+      const stride = Math.max(1, Math.floor((endFrame - startFrame) / 160));
+      for (let f = startFrame; f < endFrame; f += stride) {
+        const sample = Math.abs(view.getInt16(dataOffset + f * frameBytes, true)) / 32768;
+        sumSq += sample * sample;
+        if (sample > peak) peak = sample;
+        count += 1;
+      }
+      const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+      const blended = Math.min(1, rms * 1.15 + peak * 0.35);
+      if (blended > maxVal) maxVal = blended;
+      rawPeaks.push(blended);
+    }
+    return rawPeaks.map((v) => Number(Math.max(0.06, Math.min(1, v / maxVal)).toFixed(3)));
+  } catch {
+    return [];
+  }
+}
+
 export const useEditorStore = defineStore('editor', () => {
   const session = useImportSessionStore();
   const studio = useStudioStore();
@@ -99,6 +176,7 @@ export const useEditorStore = defineStore('editor', () => {
   const selectedPage = ref(1);
   const selectedUnitId = ref('');
   const timeMs = ref(0);
+  const seekNonce = ref(0);
   const isPlaying = ref(false);
   const playbackRate = ref<0.75 | 1 | 1.25 | 1.5>(1);
   const autoFollow = ref(true);
@@ -567,12 +645,18 @@ export const useEditorStore = defineStore('editor', () => {
     }
   }
 
+  function setPlaybackTimeMs(ms: number) {
+    const clamped = Math.max(0, Math.min(ms, totalDurationMs.value));
+    timeMs.value = clamped;
+  }
+
   /**
    * Seeking the waveform playhead reverse-syncs selectedUnitId and selectedPage (ZK-07).
    */
   function seekToMs(ms: number) {
     const clamped = Math.max(0, Math.min(ms, totalDurationMs.value));
     timeMs.value = clamped;
+    seekNonce.value += 1;
     const match =
       timeline.value.find((s) => clamped >= s.startMs && clamped < s.endMs) ??
       timeline.value[timeline.value.length - 1];
@@ -791,6 +875,10 @@ export const useEditorStore = defineStore('editor', () => {
     if (durationMs > 0) {
       unit.duration_ms = durationMs;
     }
+    const peaks = extractWavPeaks(audioDataUrl, unit.duration_ms);
+    if (peaks.length > 0) {
+      unit.peaks = peaks;
+    }
   }
 
   function removeAnnotation(id: string) {
@@ -920,6 +1008,7 @@ export const useEditorStore = defineStore('editor', () => {
     selectedPage,
     selectedUnitId,
     timeMs,
+    seekNonce,
     isPlaying,
     playbackRate,
     autoFollow,
@@ -957,6 +1046,7 @@ export const useEditorStore = defineStore('editor', () => {
     loadStressFixture,
     selectUnit,
     selectPage,
+    setPlaybackTimeMs,
     seekToMs,
     stepSeek,
     togglePlay,

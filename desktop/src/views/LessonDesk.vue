@@ -26,6 +26,7 @@ const nativeSample = useNativeSampleStore();
 const previewAudio = usePreviewAudioStore();
 
 const sampleTab = ref<'audio' | 'video'>('audio');
+const previewAudioError = ref<string | null>(null);
 watch(sampleTab, (tab) => {
   if (tab === 'video') {
     editor.isPlaying = false;
@@ -41,9 +42,39 @@ const currentSlide = computed(
   () => session.slides.find((s) => s.page === editor.selectedPage) ?? null
 );
 
-const canAuditionCurrentPage = computed(() =>
-  Boolean(session.canSynthesizeVoice && currentSlide.value?.sampleGenerated && editor.selectedUnit?.audioDataUrl)
+const canPlaySelectedUnit = computed(() =>
+  Boolean(editor.selectedUnit?.audioDataUrl?.startsWith('data:audio/wav;base64,')),
 );
+
+const hasAnySynthesizedAudio = computed(() =>
+  editor.units.some((u) => Boolean(u.audioDataUrl?.startsWith('data:audio/wav;base64,'))),
+);
+
+const waveTransportHint = computed<{ text: string; tone: 'muted' | 'live' | 'error' } | null>(() => {
+  if (previewAudioError.value) {
+    return { text: previewAudioError.value, tone: 'error' };
+  }
+  if (props.mode === 'sample' && !canPlaySelectedUnit.value) {
+    return {
+      text: `请先点击上方「生成第 ${currentSlide.value?.page ?? editor.selectedPage} 页试听」后再播放`,
+      tone: 'muted',
+    };
+  }
+  if (props.mode === 'sample' && editor.isPlaying) {
+    return { text: '正在播放本页试听语音...', tone: 'live' };
+  }
+  return null;
+});
+
+const canAuditionCurrentPage = computed(() =>
+  Boolean(session.canSynthesizeVoice && editor.selectedUnit?.audioDataUrl)
+);
+
+function formatSynthElapsed(sec: number): string {
+  const m = Math.floor(Math.max(0, sec) / 60);
+  const s = Math.max(0, sec) % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
 
 const unitCountByPage = computed(() => {
   const counts: Record<number, number> = {};
@@ -115,6 +146,15 @@ async function handleGenerateSamplePage(page: number) {
 
 async function handleGenerateRepresentativeSamples() {
   await previewAudio.generateRepresentativeSamples();
+}
+
+async function handleGenerateSampleUnit() {
+  if (!editor.selectedUnit) return;
+  if (!previewAudio.canGenerate) {
+    if (!session.canSynthesizeVoice) emit('openSpeaker', null);
+    return;
+  }
+  await previewAudio.generateSampleUnit(editor.selectedUnit.id);
 }
 
 let advanceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -243,7 +283,11 @@ onBeforeUnmount(() => {
           <span class="sample-guide-sub">
             建议先抽查首、中、尾 3 页或当前页语音；听出问题可在右侧直接改发音、语速和停顿。
           </span>
-          <span v-if="previewAudio.synthStatus" class="sample-status-live" role="status">{{ previewAudio.synthStatus }}</span>
+          <div v-if="previewAudio.synthStatus" class="sample-status-pill" role="status">
+            <span class="synth-dot" aria-hidden="true" />
+            <span>{{ previewAudio.synthStatus }}</span>
+            <span class="tabular-nums synth-timer">已用时 {{ formatSynthElapsed(previewAudio.synthElapsedSec) }}</span>
+          </div>
           <span v-if="previewAudio.synthError" class="sample-status-err" role="alert">{{ previewAudio.synthError }}</span>
         </div>
         <div class="sample-guide-actions">
@@ -279,6 +323,15 @@ onBeforeUnmount(() => {
             }}
           </button>
           <button
+            type="button"
+            class="btn-secondary"
+            :disabled="!editor.selectedUnit || !previewAudio.canGenerate"
+            :title="editor.selectedUnit ? `仅合成当前语段 ${editor.selectedUnit.id}，快速试听音色与停顿` : '请先选中语段'"
+            @click="handleGenerateSampleUnit"
+          >
+            仅试听当前语段
+          </button>
+          <button
             v-if="!session.canSynthesizeVoice"
             type="button"
             class="btn-ghost"
@@ -301,6 +354,7 @@ onBeforeUnmount(() => {
         :subtitle-mode="editor.subtitleMode"
         :show-subtitles="editor.showSubtitles"
         :annotations="editor.annotations"
+        :hide-transport="true"
         @toggle-play="handleAuditionCurrentPage"
         @segment-ended="onSegmentEnded"
         @set-rate="(r) => (editor.playbackRate = r)"
@@ -310,16 +364,27 @@ onBeforeUnmount(() => {
         @add-annotation="editor.addAnnotation"
         @add-annotation-at="editor.addAnnotationAt"
         @remove-annotation="editor.removeAnnotation"
+        @audio-error-change="(err) => (previewAudioError = err)"
       />
 
       <WaveRail
-        v-if="props.mode === 'script' || sampleTab === 'audio'"
+        v-if="(props.mode === 'script' && hasAnySynthesizedAudio) || (props.mode === 'sample' && sampleTab === 'audio')"
         :units="editor.units"
         :timeline="editor.timeline"
         :total-duration-ms="editor.totalDurationMs"
         :time-ms="editor.timeMs"
         :selected-unit-id="editor.selectedUnitId"
+        :selected-page="editor.selectedPage"
+        :default-scope="props.mode === 'sample' ? 'page' : 'course'"
+        :is-playing="editor.isPlaying"
+        :show-transport="true"
+        :can-play="canPlaySelectedUnit"
+        :playback-rate="editor.playbackRate"
+        :transport-hint="waveTransportHint?.text ?? null"
+        :transport-hint-tone="waveTransportHint?.tone ?? 'muted'"
         @seek="editor.seekToMs"
+        @toggle-play="handleAuditionCurrentPage"
+        @set-rate="(r) => (editor.playbackRate = r)"
       />
     </div>
 
@@ -381,10 +446,36 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: var(--text-secondary);
 }
-.sample-status-live {
+.sample-status-pill {
+  margin-top: 4px;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 11px;
+  border-radius: 10px;
+  border: 1px solid #7dd3fc;
+  background: linear-gradient(90deg, #e0f2fe, #ccfbf1, #e0f2fe);
+  background-size: 200% 100%;
+  animation: synthShimmer 1.5s linear infinite;
   font-size: 12px;
-  color: var(--accent-primary);
+  color: #0c4a6e;
   font-weight: 600;
+}
+@keyframes synthShimmer {
+  from { background-position: 0% 0%; }
+  to { background-position: 200% 0%; }
+}
+.synth-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #0284c7;
+  flex-shrink: 0;
+}
+.synth-timer {
+  color: #0369a1;
+  font-weight: 700;
 }
 .sample-status-err {
   font-size: 12px;
@@ -427,8 +518,15 @@ onBeforeUnmount(() => {
 .lesson-desk--sample .sample-guide-bar {
   box-shadow: none;
   border-color: var(--border-subtle);
-  gap: 8px 12px;
-  padding: 12px;
+  gap: 6px 12px;
+  padding: 8px 12px;
+}
+@media (min-width: 991px) and (min-height: 700px) {
+  .lesson-desk--sample .center-stage {
+    gap: 8px;
+    padding: 10px 16px;
+    overflow-y: hidden;
+  }
 }
 .sample-mode-tabs {
   display: inline-flex;

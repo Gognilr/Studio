@@ -9,7 +9,7 @@ use studio_export::{MachineReview, MediaPlan};
 use studio_media::native_render::render_course_with_project_cache;
 use tokio::sync::mpsc::UnboundedSender;
 
-type Signal = (&'static str, &'static str, usize, &'static str);
+type Signal = (&'static str, &'static str, Option<String>, usize, &'static str);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Running,
@@ -51,10 +51,11 @@ impl Gate {
         &self,
         tx: &UnboundedSender<Signal>,
         stage: &'static str,
+        unit_id: Option<String>,
         done: usize,
     ) -> Result<(), String> {
         let send = |status, event| {
-            tx.send((stage, status, done, event))
+            tx.send((stage, status, unit_id.clone(), done, event))
                 .map_err(|_| "任务记录器已关闭".to_string())
         };
         let mut mode = self.mode.lock().map_err(|_| "制作控制已关闭")?;
@@ -72,7 +73,7 @@ impl Gate {
     fn finish(&self, tx: &UnboundedSender<Signal>, done: usize) -> Result<(), String> {
         let mut m = self.mode.lock().map_err(|_| "制作控制已关闭")?;
         if *m == Mode::Pause {
-            tx.send(("qc", "paused", done, "paused_at_boundary"))
+            tx.send(("qc", "paused", None, done, "paused_at_boundary"))
                 .map_err(|_| "制作记录器已关闭")?;
         }
         while *m == Mode::Pause {
@@ -228,14 +229,14 @@ pub(crate) async fn start(
                             continue;
                         }
                     };
-                    let (stage, status, done, ev) = event;
+                    let (stage, status, unit_id, done, ev) = event;
                     let entry = s
                         .jobs
                         .record_event(
                             &j,
                             stage,
                             status,
-                            None,
+                            unit_id.as_deref(),
                             done.min(total as usize) as u32,
                             Some(total),
                             ev,
@@ -259,7 +260,7 @@ pub(crate) async fn start(
                         rev,
                         seq,
                         &candidate,
-                        |n| g.at(&send, "voice", n),
+                        |n, unit_id| g.at(&send, "voice", unit_id, n),
                     ))?;
                     let scene_ids = prepared
                         .scenes
@@ -276,9 +277,9 @@ pub(crate) async fn start(
                         &prepared.ffmpeg,
                         &prepared.ffprobe,
                         &prepared.scenes,
-                        |n| g.at(&send, "render", n),
+                        |n| g.at(&send, "render", scene_ids.get(n).cloned(), n),
                     )?;
-                    g.at(&send, "qc", scene_ids.len())?;
+                    g.at(&send, "qc", None, scene_ids.len())?;
                     handle.block_on(render_inputs::validate_source(
                         &s,
                         &p,
@@ -315,7 +316,7 @@ pub(crate) async fn start(
                         passed: true,
                         unresolved_blockers: 0,
                     };
-                    g.at(&send, "qc", plan.scene_ids.len())?;
+                    g.at(&send, "qc", None, plan.scene_ids.len())?;
                     g.finish(&send, plan.scene_ids.len())?;
                     Ok(delivery::Render {
                         plan,

@@ -14,7 +14,24 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
   const isSynthesizing = ref(false);
   const synthStatus = ref('');
   const synthError = ref('');
+  const synthElapsedSec = ref(0);
   const playedSources = ref<Record<string, string>>({});
+  let synthTimer: ReturnType<typeof setInterval> | undefined;
+
+  function startSynthTimer() {
+    clearInterval(synthTimer);
+    synthElapsedSec.value = 0;
+    const began = Date.now();
+    synthTimer = setInterval(() => {
+      synthElapsedSec.value = Math.max(0, Math.floor((Date.now() - began) / 1000));
+    }, 1000);
+  }
+
+  function stopSynthTimer() {
+    clearInterval(synthTimer);
+    synthTimer = undefined;
+    synthElapsedSec.value = 0;
+  }
   const batchResult = ref<{ completed: number[]; failed: number[]; pending: number[] } | null>(null);
   const generatedPages = computed(() => session.slides.filter(slide => {
     const units = editor.units.filter(u => u.page === slide.page);
@@ -189,6 +206,7 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
     const version = editor.contentVersion;
     const runId = ++activeRunId;
     isSynthesizing.value = true;
+    startSynthTimer();
     editor.isPlaying = false;
     editor.discardPendingRedub();
     synthStatus.value = '正在生成当前语段的新试听…';
@@ -221,6 +239,59 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
       return false;
     } finally {
       if (activeRunId === runId) {
+        stopSynthTimer();
+        isSynthesizing.value = false;
+        synthStatus.value = '';
+      }
+    }
+  }
+
+  async function generateSampleUnit(unitId: string): Promise<boolean> {
+    if (!canGenerate.value) return false;
+    const unit = editor.units.find((u) => u.id === unitId);
+    if (!unit) return false;
+    editor.isPlaying = false;
+    editor.discardPendingRedub();
+    const ticket = epoch;
+    const version = editor.contentVersion;
+    const runId = ++activeRunId;
+    isSynthesizing.value = true;
+    startSynthTimer();
+    synthError.value = '';
+    synthStatus.value = `正在快听合成第 ${unit.page} 页 · ${unit.id}…`;
+    try {
+      const audio = await renderUnit(unit, unit.speed, ticket, version);
+      if (
+        !audio ||
+        ticket !== epoch ||
+        version !== editor.contentVersion ||
+        !editor.units.includes(unit)
+      ) {
+        return false;
+      }
+      delete playedSources.value[audio.unit_id];
+      editor.setUnitAudio(audio.unit_id, audio.audio_data_url, audio.duration_ms);
+      const slide = session.slides.find((s) => s.page === unit.page);
+      if (slide) {
+        const pageUnits = editor.units.filter((u) => u.page === unit.page);
+        if (pageUnits.length > 0 && pageUnits.every((u) => !!u.audioDataUrl)) {
+          slide.sampleGenerated = true;
+        }
+      }
+      const sec = (audio.duration_ms / 1000).toFixed(1);
+      editor.impactNotice = `语段 ${unit.id} 快听已就绪（约 ${sec} 秒），可直接点击播放试听`;
+      if (audio.needs_review) {
+        synthError.value = '本次仅生成试听，未做字幕对齐；正式制作时会核对读音。';
+      }
+      return true;
+    } catch (err) {
+      if (ticket === epoch) {
+        synthError.value = `语段 ${unit.id} 快听失败：${err instanceof Error ? err.message : String(err)}`;
+      }
+      return false;
+    } finally {
+      if (activeRunId === runId) {
+        stopSynthTimer();
         isSynthesizing.value = false;
         synthStatus.value = '';
       }
@@ -235,6 +306,7 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
     const version = editor.contentVersion;
     const runId = ++activeRunId;
     isSynthesizing.value = true;
+    startSynthTimer();
     synthError.value = '';
     synthStatus.value = `正在合成第 ${page} 页试听语音...`;
     try {
@@ -260,6 +332,7 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
       return false;
     } finally {
       if (activeRunId === runId) {
+        stopSynthTimer();
         isSynthesizing.value = false;
         synthStatus.value = '';
       }
@@ -274,6 +347,7 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
     const version = editor.contentVersion;
     const runId = ++activeRunId;
     isSynthesizing.value = true;
+    startSynthTimer();
     synthError.value = '';
     const total = session.slides.length;
     const targetPages = Array.from(new Set([0, Math.floor((total - 1) / 2), total - 1]))
@@ -315,6 +389,7 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
       return true;
     } finally {
       if (activeRunId === runId) {
+        stopSynthTimer();
         isSynthesizing.value = false;
         synthStatus.value = '';
       }
@@ -325,12 +400,14 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
     isSynthesizing,
     synthStatus,
     synthError,
+    synthElapsedSec,
     canGenerate,
     generatedPages,
     auditionedPages,
     batchResult,
     recordPlayedUnit,
     redubUnit,
+    generateSampleUnit,
     generateSamplePage,
     generateRepresentativeSamples,
   };

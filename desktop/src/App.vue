@@ -529,7 +529,11 @@ onMounted(async () => {
         @edit-script="enterStep('script')"
       />
 
-      <ProductionView v-else-if="studio.activeStep === 'produce'" />
+      <ProductionView
+        v-else-if="studio.activeStep === 'produce'"
+        @jump-to-script-unit="handleJumpToScriptUnit"
+        @open-speaker="(el) => openModal('speaker', el)"
+      />
 
       <ReviewView
         v-else

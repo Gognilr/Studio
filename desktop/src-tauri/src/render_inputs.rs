@@ -416,7 +416,7 @@ pub(crate) async fn prepare(
     rev: u32,
     seq: u32,
     job_dir: &Path,
-    on_boundary: impl FnMut(usize) -> Result<(), String>,
+    on_boundary: impl FnMut(usize, Option<String>) -> Result<(), String>,
 ) -> Result<PreparedCourse, String> {
     prepare_selected(state, resources, id, rev, seq, job_dir, None, on_boundary).await
 }
@@ -470,7 +470,7 @@ pub(crate) async fn prepare_selected(
     seq: u32,
     job_dir: &Path,
     selected: Option<&BTreeSet<String>>,
-    mut on_boundary: impl FnMut(usize) -> Result<(), String>,
+    mut on_boundary: impl FnMut(usize, Option<String>) -> Result<(), String>,
 ) -> Result<PreparedCourse, String> {
     let input = inputs(state, id, rev, seq, false, selected).await?;
     let Inputs {
@@ -516,7 +516,7 @@ pub(crate) async fn prepare_selected(
         }
         let mut scenes = Vec::with_capacity(chosen.len());
         for (i, u) in chosen.into_iter().enumerate() {
-            on_boundary(i)?;
+            on_boundary(i, Some(u.id.clone()))?;
             let (_, _, current_sha) = project::render_snapshot(&state.store, id, rev, seq).await?;
             if current_sha != snapshot_sha {
                 return Err("制作中的项目编排或审稿已变化".into());
@@ -671,7 +671,7 @@ pub(crate) async fn prepare_selected(
                     .collect(),
             });
         }
-        on_boundary(scenes.len())?;
+        on_boundary(scenes.len(), None)?;
         if let Some(ids) = selected {
             let ids = ids.iter().cloned().collect::<Vec<_>>();
             validate_sample_source(state, id, rev, seq, &plan_sha, &ids, false).await?;
