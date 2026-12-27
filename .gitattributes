@@ -5,3 +5,7 @@
 *.png binary
 *.jpg binary
 *.zip binary
+
+# Public source archives must not bundle historical voice samples or an opaque legacy archive.
+resources/voices/presets/*.wav export-ignore
+RustStudio-Plan/skills-v1.1.zip export-ignore
