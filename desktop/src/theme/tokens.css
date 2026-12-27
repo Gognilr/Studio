@@ -1,62 +1,65 @@
 :root {
   color-scheme: light;
 
-  /* 晴空晨光（Sunny Studio）明亮活泼配色 */
-  --surface-shell: #f1f7fe;
+  /* Studio B0: shared light workspace tokens */
+  --text-muted: #606D78;
+  --border-control: #7C8892;
+  --status-running: #235B91;
+  --surface-shell: #F3F5F7;
   --surface-chrome: #ffffff;
   --surface-panel: #ffffff;
-  --surface-track: #e6f0fc;
+  --surface-track: #F8F9FA;
   --surface-stage: #0f1b2e;
-  --surface-active-cue: #e0f2fe;
-  --border-subtle: #d4e3f4;
+  --surface-active-cue: #E1F1EE;
+  --border-subtle: #D9DFE4;
   --control-bg: #ffffff;
-  --control-bg-hover: #edf6ff;
+  --control-bg-hover: #F8F9FA;
 
   /* Ink and accent */
-  --text-primary: #14243b;
-  --text-secondary: #4a627d;
-  --accent-primary: #0284c7;
-  --accent-gradient: linear-gradient(135deg, #0ea5e9 0%, #2563eb 100%);
-  --accent-gradient-hover: linear-gradient(135deg, #0284c7 0%, #1d4ed8 100%);
-  --brand-mark: #0ea5e9;
+  --text-primary: #20282F;
+  --text-secondary: #505E69;
+  --accent-primary: #00665C;
+  --accent-gradient: #00665C;
+  --accent-gradient-hover: #004F47;
+  --brand-mark: #00665C;
   --mark-orange: #f97316;
-  --accent-primary-hover: #0369a1;
+  --accent-primary-hover: #004F47;
   --accent-primary-ink: #ffffff;
-  --accent-soft: rgba(14, 165, 233, 0.11);
-  --accent-border: rgba(14, 165, 233, 0.36);
+  --accent-soft: #E1F1EE;
+  --accent-border: #7C8892;
 
   /* Semantic statuses tuned for bright sunny contrast */
-  --status-ok: #059669;
+  --status-ok: #246834;
   --status-ok-bg: rgba(16, 185, 129, 0.11);
   --status-ok-border: rgba(16, 185, 129, 0.32);
-  --status-warn: #d97706;
+  --status-warn: #8B5000;
   --status-warn-bg: rgba(245, 158, 11, 0.12);
   --status-warn-border: rgba(245, 158, 11, 0.34);
-  --status-block: #e11d48;
+  --status-block: #AB3027;
   --status-block-bg: rgba(225, 29, 72, 0.09);
   --status-block-border: rgba(225, 29, 72, 0.3);
-  --focus-ring: #0ea5e9;
+  --focus-ring: #00665C;
 
   /* Media, waveform & elevation */
-  --wave-played: #0ea5e9;
+  --wave-played: #00665C;
   --wave-unplayed: #89a5c2;
   --wave-tick: rgba(20, 36, 59, 0.14);
   --subtitle-bg: rgba(15, 27, 46, 0.86);
   --subtitle-ink: #ffffff;
   --backdrop-overlay: rgba(15, 27, 46, 0.34);
-  --shadow-card: 0 1px 2px rgba(14, 74, 134, 0.05), 0 6px 18px rgba(14, 74, 134, 0.05);
-  --shadow-control: 0 1px 2px rgba(14, 74, 134, 0.06);
+  --shadow-card: none;
+  --shadow-control: none;
   --shadow-modal: 0 22px 52px rgba(15, 27, 46, 0.16), 0 4px 14px rgba(14, 74, 134, 0.08);
 
   /* Typography */
   --font-ui: 'Microsoft YaHei UI', 'Segoe UI Variable', system-ui, -apple-system, sans-serif;
   --font-mono: 'Segoe UI Variable', 'Cascadia Mono', ui-monospace, monospace;
-  --text-hero: clamp(28px, 2.8vw, 38px);
-  --text-step: clamp(23px, 2.1vw, 31px);
-  --text-heading: 18px;
-  --text-body: 15px;
+  --text-hero: 22px;
+  --text-step: 20px;
+  --text-heading: 16px;
+  --text-body: 14px;
   --text-script: 16px;
-  --text-aux: 13px;
+  --text-aux: 12px;
   --text-ruler: 11px;
 
   /* Spacing scale (4..48) */
@@ -71,15 +74,15 @@
   --window-gutter: clamp(18px, 3.15vw, 32px);
 
   /* Shapes */
-  --radius-input: 8px;
-  --radius-btn: 10px;
-  --radius-stage: 14px;
-  --radius-modal: 18px;
+  --radius-input: 4px;
+  --radius-btn: 4px;
+  --radius-stage: 8px;
+  --radius-modal: 8px;
   --radius-pill: 999px;
 
   /* Chrome & layout dimensions (1440x900 baseline) */
-  --header-height: 68px;
-  --footer-height: 74px;
+  --header-height: 44px;
+  --footer-height: 40px;
   --rail-left-width: clamp(180px, 15.2vw, 250px);
   --rail-right-width: clamp(390px, 32vw, 520px);
 
@@ -344,8 +347,8 @@ button:disabled {
 
 @media (max-height: 790px) {
   :root {
-    --header-height: 60px;
-    --footer-height: 66px;
+    --header-height: 44px;
+    --footer-height: 40px;
   }
 }
 

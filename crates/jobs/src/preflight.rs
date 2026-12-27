@@ -191,9 +191,9 @@ impl JobManager {
             let last = events.last();
             self.record_event(
                 id,
-                "recovery",
+                last.map_or("preflight", |e| e.stage.as_str()),
                 "failed",
-                None,
+                last.and_then(|e| e.unit_id.as_deref()),
                 last.map_or(0, |e| e.done),
                 last.and_then(|e| e.total),
                 "PRODUCTION_INTERRUPTED",
@@ -203,6 +203,20 @@ impl JobManager {
         Ok(ids.len())
     }
 
+    /// Reopen a failed task as a history record only, never as a live worker or media receipt.
+    pub async fn latest_failed_production(
+        &self,
+        project: &str,
+        rev: u32,
+        seq: u32,
+    ) -> Option<JobSnapshot> {
+        let id=sqlx::query_scalar::<_,String>("SELECT j.id FROM jobs j JOIN job_units u ON u.job_id=j.id AND u.stage='preflight' AND u.unit_id='course' AND u.attempt=j.attempt WHERE j.project_id=?1 AND j.rev=?2 AND j.kind='full_render' AND u.ord=?3 ORDER BY j.started_at DESC,j.rowid DESC LIMIT 1")
+            .bind(project).bind(i64::from(rev)).bind(i64::from(seq)).fetch_optional(self.store.pool()).await.ok()??;
+        self.current_production_job(&id, project, rev, seq)
+            .await
+            .ok()
+            .filter(|j| j.state == "failed")
+    }
     /// Reject cross-project, obsolete and same-revision-but-edited receipts.
     pub async fn current_production_job(
         &self,

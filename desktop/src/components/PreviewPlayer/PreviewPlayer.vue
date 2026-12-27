@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { containRect, imagePoint, annotationStyle, type Rect } from './imageGeometry';
+import { wavPeak } from './pcmPeak';
 import { computeKaraokeSplit } from './karaokeSync';
 import type { AnnotationBox, AnnotationKind, DemoSlideMeta, DemoUnitExtended } from '../../fixtures/demoCourse';
 import { useEditorStore } from '../../stores/editor';
@@ -191,21 +192,8 @@ watch(
   { flush: 'post' },
 );
 
-const eqBars = computed(() => {
-  const count = 12;
-  const span = currentSpan.value;
-  const peaks = props.unit?.peaks ?? [];
-  if (!props.isPlaying || !span || peaks.length === 0) {
-    return Array.from({ length: count }, (_, i) => 18 + (i % 3) * 8);
-  }
-  const ratio = Math.max(0, Math.min(1, (editor.timeMs - span.startMs) / Math.max(1, span.durationMs)));
-  const idx = Math.min(peaks.length - 1, Math.floor(ratio * peaks.length));
-  const amp = peaks[idx] ?? 0.3;
-  return Array.from({ length: count }, (_, i) => {
-    const mod = 0.55 + 0.45 * Math.abs(Math.sin(editor.timeMs * 0.012 + i * 0.65));
-    return Math.max(18, Math.min(100, Math.round(amp * mod * 115)));
-  });
-});
+// Computed only on sample source changes. Never infer a measurement from timeline/demo peaks.
+const clipPeak = computed(() => props.mode === 'sample' ? wavPeak(props.unit?.audioDataUrl) : null);
 
 const brushTools: Array<{ kind: AnnotationKind; label: string }> = [
   { kind: 'circle', label: '红圈' },
@@ -513,18 +501,9 @@ onBeforeUnmount(() => {
         <span class="stage-title">{{ slide?.title ?? '纯配音工作区' }}</span>
       </div>
       <div class="stage-controls">
-        <div v-if="mode === 'sample'" class="eq-hud" :aria-label="isPlaying ? '正在监测输出声谱' : '声谱待机'">
-          <span class="eq-text">{{ isPlaying ? `声谱 · ${playbackRate}x` : '声谱待机' }}</span>
-          <div class="eq-bars" aria-hidden="true">
-            <span
-              v-for="(h, i) in eqBars"
-              :key="i"
-              class="eq-bar"
-              :class="{ live: isPlaying }"
-              :style="{ height: `${h}%` }"
-            />
-          </div>
-        </div>
+        <span v-if="mode === 'sample'" class="clip-measure" title="当前语段原始音频的最大采样幅度，不是扬声器音量">
+          {{ clipPeak === null ? '音频峰值：暂无数据' : `本段峰值：${+(clipPeak * 100).toFixed(2)}% 满幅` }}
+        </span>
         <div v-if="mode === 'script'" class="quick-brush-group" role="group" aria-label="画笔工具">
           <button
             v-for="tool in brushTools"
@@ -1258,43 +1237,7 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
-.eq-hud {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 3px 9px;
-  border-radius: 8px;
-  background: #f4f9ff;
-  border: 1px solid #d4e7fa;
-}
-
-.eq-text {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  white-space: nowrap;
-}
-
-.eq-bars {
-  display: flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 18px;
-  width: 68px;
-}
-
-.eq-bar {
-  flex: 1;
-  border-radius: 2px 2px 0 0;
-  background: linear-gradient(180deg, #06b6d4, #0284c7);
-  opacity: 0.35;
-  transition: height 80ms linear, opacity 150ms ease;
-}
-
-.eq-bar.live {
-  opacity: 1;
-}
-
+.clip-measure { font-size: 12px; color: var(--text-secondary); }
 .sample-preview .stage-frame {
   flex: 1 1 0;
   min-height: 150px;

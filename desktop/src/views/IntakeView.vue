@@ -1,16 +1,32 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed,ref,watch } from 'vue';
 import { useEditorStore } from '../stores/editor';
 import { useImportSessionStore, type ScriptSourceProvider } from '../stores/session';
 
 const session = useImportSessionStore();
 const editor = useEditorStore();
+import ModelAssistant from '../components/ModelAssistant.vue';
+import {deckOfficeStatus} from '../ipc/client';
+const officeStatus=ref('');
+watch(()=>session.sourceSlug,()=>{officeStatus.value='';});
+async function inspectOffice(){const slug=session.sourceSlug;if(!slug)return;try{const r=await deckOfficeStatus(slug,session.deckSha256);
+ if(slug===session.sourceSlug)officeStatus.value=r.ok?r.data:'原件或状态不可核对。';}catch{if(slug===session.sourceSlug)officeStatus.value='未能读取本机诊断。';}}
+const packInput=ref<HTMLInputElement|null>(null);
+async function choosePack(e:Event){const t=e.target as HTMLInputElement,f=t.files?.[0];t.value='';if(f)await session.offerPack(f)}
+async function acceptPack(page:number){if(await session.applyPackPage(page)){editor.pageImageChanged(page);await editor.saveCurrentDraft();}}
+const selectedPage=ref(1),filter=ref<'all'|'missing'|'notes'>('all');
+const visible=computed(()=>session.slides.filter(s=>filter.value==='all'||(filter.value==='missing'?s.missingImage:!s.sourceNotes)));
+const picked=computed(()=>visible.value.find(s=>s.page===selectedPage.value)??visible.value[0]);
+const pending=ref<{slug:string;page:number;file?:File;restore?:boolean}|null>(null);
+watch(()=>session.sourceSlug,()=>{selectedPage.value=1;pending.value=null;filter.value='all'});
+watch(()=>picked.value?.page,()=>{pending.value=null});
 const showAdvanced = ref(false);
 const imagePicker = ref<HTMLInputElement | null>(null);
 let imageTarget: { page: number; slug: string } | null = null;
 
 function chooseImage(page: number) {
   if (editor.readOnly || !session.canStageImage(page) || !session.sourceSlug) return;
+  selectedPage.value = page;pending.value=null;
   imageTarget = { page, slug: session.sourceSlug };
   imagePicker.value?.click();
 }
@@ -22,7 +38,13 @@ async function applyImage(event: Event) {
   input.value = '';
   imageTarget = null;
   if (!file || !target || editor.readOnly || session.sourceSlug !== target.slug) return;
-  if (await session.addSlideImage(target.page, file)) {
+  if (!session.slides[target.page-1]?.missingImage) {pending.value={...target,file};return;}
+  await commitPage({...target,file});
+}
+async function commitPage(target:{slug:string;page:number;file?:File;restore?:boolean}){
+  if(session.sourceSlug!==target.slug||editor.readOnly)return;
+  pending.value=null;
+  if (target.restore ? await session.restoreOriginalImage(target.page) : target.file && await session.addSlideImage(target.page, target.file)) {
     editor.pageImageChanged(target.page);
     await editor.saveCurrentDraft();
   }
@@ -64,6 +86,52 @@ function onProviderChange(event: Event) {
       </div>
 
       <template v-else>
+        <div v-if="session.sourceSlug && !session.readOnly" class="page-actions">
+          <button type="button" class="btn-secondary" @click="inspectOffice">查看 Office 导页状态</button><span role="status">{{officeStatus}}</span>
+          <button type="button" class="btn-secondary" @click="packInput?.click()">读取受信页图包</button>
+          <button type="button" class="btn-secondary" @click="session.exportPagePack()">导出原件页图包</button>
+          <input type="file" ref="packInput" hidden accept=".studiopages" aria-label="选择受信页图包" @change="choosePack">
+        </div>
+        <label for="page-filter">课件逐页核对</label>
+        <select class="select-input" id="page-filter" v-model="filter"><option value="all">全部页面</option><option value="missing">仅缺图</option><option value="notes">仅缺备注</option></select>
+        <div class="page-list" role="group" aria-label="选择核对页面">
+          <button v-for="sl in visible" :key="sl.page" type="button" :aria-pressed="picked?.page===sl.page" @click="selectedPage=sl.page">
+            <b>P{{ sl.page }}</b><span>{{sl.title || '无标题'}}</span><small>{{sl.missingImage?'缺图':'有图'}} · {{sl.sourceNotes?'有备注':'无备注'}}</small>
+          </button>
+          <p v-if="!visible.length">没有符合条件的页。</p>
+        </div>
+        <!-- Slide thumbnail overview -->
+        <div class="slide-grid" aria-label="课件页面概览">
+          <article v-for="slide in picked ? [picked] : []" :key="slide.page" class="slide-card">
+            <div class="slide-thumb">
+              <img
+                v-if="slide.imageDataUrl"
+                :src="slide.imageDataUrl"
+                :alt="`第 ${slide.page} 页：${slide.title}`"
+                class="slide-thumb-img"
+              />
+              <div v-else class="slide-thumb-text">
+                {{ slide.bodyText || slide.title }}
+              </div>
+              <span class="page-num tabular-nums">P{{ slide.page }}</span>
+              <span v-if="slide.missingImage" class="status-pill warn thumb-badge">缺画面图</span>
+              <span v-else-if="slide.hasChart" class="status-pill thumb-badge">图表页</span>
+              <span v-else-if="slide.hasStaticizedAnimation" class="status-pill thumb-badge">已静态化</span>
+            </div>
+            <button v-if="session.packRows.some(p=>p.page===slide.page)" type="button" :disabled="!session.canStageImage(slide.page)" @click="acceptPack(slide.page)">确认应用受信包第 {{slide.page}} 页</button>
+            <div class="slide-title" :title="slide.title">{{ slide.title }}</div>
+            <button v-if="!slide.missingImage" type="button" :disabled="!session.canStageImage(slide.page)" @click="chooseImage(slide.page)">更换本页图片</button>
+            <button v-if="session.slideImages[slide.page] && session.sourceSlug" type="button" :disabled="!session.canStageImage(slide.page)" @click="pending={slug:session.sourceSlug,page:slide.page,restore:true}">恢复原页图</button>
+            <div v-if="pending && pending.page===slide.page" role="group" aria-label="确认页图修改">
+              <p>{{pending.restore?'恢复原件画面（没有原图时恢复待补）':'以 '+pending.file?.name+' 替换本页'}}？只影响第 {{slide.page}} 页。</p>
+              <button type="button" @click="commitPage(pending)">确认本页更改</button><button type="button" @click="pending=null">取消</button>
+            </div>
+            <div class="slide-note-hint">
+              {{ session.sourceMissing ? '无原页快照' : slide.sourceNotes ? '含备注' : '无备注（保留页内文字）' }}
+            </div>
+          </article>
+        </div>
+
         <!-- Deck health summary chips -->
         <div class="health-grid">
           <div class="health-card">
@@ -73,10 +141,11 @@ function onProviderChange(event: Event) {
               {{
                 session.sourceMissing ? '原课件快照不可用，无法读取页面备注' :
                 session.missingNotePages.length > 0
-                  ? `第 ${session.missingNotePages.map((p) => p.page).join('、')} 页无备注，已保留页内文字`
+                  ? `第 ${session.missingNotePages.slice(0,4).map((p) => p.page).join('、')} ${session.missingNotePages.length>4?'等页':'页'}无备注，已保留页内文字`
                   : '全部页面均含原始备注'
               }}
             </span>
+            <button v-if="session.missingNotePages.length>4" class="btn-secondary" type="button" @click="filter='notes'">查看全部缺备注页</button>
           </div>
           <div class="health-card">
             <span class="health-label">图表页</span>
@@ -98,12 +167,13 @@ function onProviderChange(event: Event) {
             <div>
               <strong>{{ session.sourceMissing ? '原课件快照不可用' : '已读出文字，仍缺实际页面' }}</strong>
               <p class="missing-desc">
-                第 {{ session.missingImagePages.map((p) => p.page).join('、') }} 页尚未获得画面图，当前只显示可用文字。
+                第 {{ session.missingImagePages.slice(0,4).map((p) => p.page).join('、') }} {{ session.missingImagePages.length>4 ? '等页' : '页' }}尚未获得画面图，当前只显示可用文字。
               </p>
             </div>
           </div>
+          <button v-if="session.missingImagePages.length>4" type="button" class="btn-secondary" @click="filter='missing'">查看全部缺图页</button>
           <ul class="missing-list">
-            <li v-for="slide in session.missingImagePages" :key="slide.page" class="missing-item">
+            <li v-for="slide in session.missingImagePages.length<=4?session.missingImagePages:session.missingImagePages.filter(p=>p.page===picked?.page)" :key="slide.page" class="missing-item">
               <span class="tabular-nums">第 {{ slide.page }} 页 · {{ slide.title }}</span>
               <button
                 type="button"
@@ -119,30 +189,6 @@ function onProviderChange(event: Event) {
           </ul>
         </div>
 
-        <!-- Slide thumbnail overview -->
-        <div class="slide-grid" aria-label="课件页面概览">
-          <article v-for="slide in session.slides" :key="slide.page" class="slide-card">
-            <div class="slide-thumb">
-              <img
-                v-if="slide.imageDataUrl"
-                :src="slide.imageDataUrl"
-                :alt="`第 ${slide.page} 页：${slide.title}`"
-                class="slide-thumb-img"
-              />
-              <div v-else class="slide-thumb-text">
-                {{ slide.bodyText || slide.title }}
-              </div>
-              <span class="page-num tabular-nums">P{{ slide.page }}</span>
-              <span v-if="slide.missingImage" class="status-pill warn thumb-badge">缺画面图</span>
-              <span v-else-if="slide.hasChart" class="status-pill thumb-badge">图表页</span>
-              <span v-else-if="slide.hasStaticizedAnimation" class="status-pill thumb-badge">已静态化</span>
-            </div>
-            <div class="slide-title" :title="slide.title">{{ slide.title }}</div>
-            <div class="slide-note-hint">
-              {{ session.sourceMissing ? '无原页快照' : slide.sourceNotes ? '含备注' : '无备注（保留页内文字）' }}
-            </div>
-          </article>
-        </div>
       </template>
     </div>
 
@@ -272,20 +318,24 @@ function onProviderChange(event: Event) {
             />
           </div>
           <div class="field-group">
-            <label class="field-label" for="intake-glossary">保护术语（逗号分隔）</label>
+            <label class="field-label" for="intake-glossary">模型参考术语（不改变本机配音读法）</label>
             <input id="intake-glossary" v-model="session.glossaryTerms" :readonly="session.readOnly" type="text" class="text-input" />
           </div>
-          <div class="field-group">
-            <label class="field-label" for="intake-outdir">输出目录</label>
-            <input id="intake-outdir" v-model="session.outputDir" :readonly="session.readOnly" type="text" class="text-input" />
-          </div>
+
         </div>
       </div>
+      <ModelAssistant v-if="session.scriptSource!=='local_notes'" area="intake" />
     </aside>
   </section>
 </template>
 
 <style scoped>
+.page-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem}
+.page-list{display:grid;max-height:13rem;overflow:auto;margin:.5rem 0;gap:2px}
+.page-list button{display:grid;grid-template-columns:3em minmax(0,1fr) auto;font:inherit;color:var(--text-primary);background:var(--surface-track);border:1px solid var(--border-subtle);border-inline-start:3px solid transparent;border-radius:var(--radius-input);text-align:left;gap:.5rem;padding:.4rem;align-items:center}
+.page-list button[aria-pressed=true]{border-inline-start:3px solid var(--accent-primary);font-weight:600}
+.page-list span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
 .intake-view {
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(304px, 29vw, 420px);
@@ -591,7 +641,7 @@ function onProviderChange(event: Event) {
 .health-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .health-card { padding: 14px 12px; }
 .health-val { font-size: 22px; line-height: 1.3; }
-.slide-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 173px), 1fr)); gap: 14px; }
+.slide-grid { grid-template-columns: minmax(0, min(100%, 32rem)); gap: 14px; }
 .label-row, .missing-item, .speaker-actions, .cloud-actions { flex-wrap: wrap; gap: 8px 12px; }
 .field-label { overflow-wrap: anywhere; }
 .text-input, .select-input { min-height: 43px; background: var(--control-bg); }

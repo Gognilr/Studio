@@ -459,6 +459,30 @@ impl JobManager {
         Ok(ev)
     }
 
+    /// Last twenty positive, adjacent boundary/end pairs per cache class on this local
+    /// account, from other jobs in this project only. Never expose historical job/unit IDs.
+    pub async fn prior_render_samples(
+        &self,
+        project: &str,
+        current: &str,
+        kind: &str,
+    ) -> Result<Vec<i64>, JobError> {
+        if !matches!(kind, "unit_reused" | "unit_computed") {
+            return Ok(vec![]);
+        }
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT json_extract(b.safe_payload,'$.at_ms') - json_extract(a.safe_payload,'$.at_ms') AS elapsed
+             FROM events b JOIN events a ON a.job_id=b.job_id AND a.seq+1=b.seq
+             WHERE b.project_id=?1 AND b.job_id<>?2 AND b.event_type=?3 AND a.event_type='processing_unit'
+             AND json_extract(a.safe_payload,'$.stage')='render' AND json_extract(b.safe_payload,'$.stage')='render'
+             AND json_extract(a.safe_payload,'$.status')='running' AND json_extract(b.safe_payload,'$.status')='running'
+             AND json_extract(a.safe_payload,'$.unit_id')=json_extract(b.safe_payload,'$.unit_id')
+             AND json_extract(b.safe_payload,'$.at_ms')>json_extract(a.safe_payload,'$.at_ms')
+             ORDER BY b.created_at DESC,b.rowid DESC LIMIT 20"
+        ).bind(project).bind(current).bind(kind).fetch_all(self.store.pool()).await?;
+        Ok(rows.into_iter().rev().collect())
+    }
+
     /// Fetch missing events strictly after `after_seq` for UI gap recovery.
     pub async fn events_after(
         &self,

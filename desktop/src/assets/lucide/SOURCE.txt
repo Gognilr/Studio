@@ -1,0 +1,1 @@
+lucide-static 0.468.0 | https://www.npmjs.com/package/lucide-static | Original SVG files under included LICENSE. Offline bundled.

@@ -50,6 +50,20 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
 
   let epoch = 0;
   let activeRunId = 0;
+  const waitingFor = ref('');
+  let cancelQueued: (()=>void)|null=null;
+  function cancelWaiting(){cancelQueued?.();}
+  function stopAfterCurrent(){if(isSynthesizing.value){epoch++;synthStatus.value='停止后续试听，当前在途进程退出后交接。';}}
+  function waitForRelease(label:string):Promise<boolean>{
+    if(!isSynthesizing.value)return Promise.resolve(true);
+    if(cancelQueued)return Promise.resolve(false);
+    waitingFor.value=label;
+    return new Promise(resolve=>{
+      const settle=(ok:boolean)=>{unwatch();cancelQueued=null;waitingFor.value='';resolve(ok);};
+      const unwatch=watch(isSynthesizing,busy=>{if(!busy)settle(true);},{flush:'sync'});
+      cancelQueued=()=>settle(false);
+    });
+  }
 
   // 当项目、版本、讲稿内容、讲师授权或只读状态变化时，递增 epoch 以丢弃过期响应。
   // 切换页面/步骤不会触发失效，从而允许试听合成在后台继续并在返回时自动接续状态。
@@ -65,7 +79,7 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
       session.sourceMissing,
     ],
     () => {
-      epoch++;
+      cancelWaiting();epoch++;
       playedSources.value = {};
       batchResult.value = null;
       synthError.value = '';
@@ -113,6 +127,7 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
       unit_id: u.id,
       page: u.page,
       text,
+      source_text: u.narration,
       speed,
     });
     if (
@@ -126,6 +141,7 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
       return null;
     }
     if (!res.ok) {
+      editor.selectUnit(u.id);
       synthError.value = '第 ' + u.page + ' 页语音合成失败：' + res.error.message;
       return null;
     }
@@ -397,7 +413,7 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
   }
 
   return {
-    isSynthesizing,
+    isSynthesizing, waitingFor, waitForRelease, cancelWaiting, stopAfterCurrent,
     synthStatus,
     synthError,
     synthElapsedSec,

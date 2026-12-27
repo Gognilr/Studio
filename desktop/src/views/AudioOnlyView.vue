@@ -1,15 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useVoiceDraftStore } from '../stores/voiceDraft';
-import { exportStandaloneAudio, type AudioExportReceiptResult } from '../ipc/client';
+import { planStandaloneAudio,type AudioPlanUnit,stageStandaloneAudio,readStandaloneSegment,attestStandaloneSegment,publishStandaloneStage,discardStandaloneStage, type StandaloneStage, type AudioExportReceiptResult } from '../ipc/client';
 import { useImportSessionStore } from '../stores/session';
 
 const session = useImportSessionStore();
 const draft = useVoiceDraftStore();
 const { script: rawScript, glossary: glossaryNote } = storeToRefs(draft);
 const confirmDiscard = ref(false);
-const closeWarning = ref('');
+
 void draft.open();
 
 function saveShortcut(event: KeyboardEvent) {
@@ -28,43 +28,72 @@ function discard() {
 }
 
 watch([rawScript, glossaryNote, () => draft.error], () => { confirmDiscard.value = false; });
-let stopClose: (() => void) | undefined;
-let disposed = false;
-onMounted(async () => {
-  window.addEventListener('keydown', saveShortcut);
-  if (!('__TAURI_INTERNALS__' in window)) return;
-  try {
-    const { getCurrentWindow } = await import('@tauri-apps/api/window');
-    if (disposed) return;
-    // Tauri awaits this callback, then destroys the window unless we cancel.
-    const off = await getCurrentWindow().onCloseRequested(async event => {
-      if (disposed || !draft.dirty) return;
-      if (!await draft.flush() || draft.dirty) event.preventDefault();
-    });
-    if (disposed) off();
-    else stopClose = off;
-  } catch {
-    closeWarning.value = '关闭保护不可用，请确认草稿已保存再退出。';
-  }
-});
-onBeforeUnmount(() => {
-  disposed = true;
-  stopClose?.();
-  window.removeEventListener('keydown', saveShortcut);
-});
-const running = ref(false);
+onMounted(()=>window.addEventListener('keydown',saveShortcut));
+onBeforeUnmount(()=>window.removeEventListener('keydown',saveShortcut));
+const running = computed({get:()=>draft.working,set:(v:boolean)=>{draft.working=v}});
 const receipt = ref<AudioExportReceiptResult | null>(null);
 const errorMessage = ref<string | null>(null);
+const stage=ref<StandaloneStage|null>(null), heard=ref<string[]>([]);
+let element:HTMLAudioElement|null=null, playEpoch=0;
+const listening=ref(''), finished=ref<{id:string;nonce:string}|null>(null);
+function stopListen(){++playEpoch;if(element){element.onended=null;element.onseeking=null;element.onerror=null;element.pause();element.removeAttribute('src');element.load();element=null;}listening.value='';finished.value=null;}
+let previous='';
+function resetStage(keep=false){stopListen();const token=stage.value?.token||previous;previous=keep?token:'';if(token&&!keep)void discardStandaloneStage(token);stage.value=null;heard.value=[];}
+async function listen(id:string){
+ const current=stage.value;if(!current)return;stopListen();const n=playEpoch;
+ const r=await readStandaloneSegment(current.token,id);if(n!==playEpoch||stage.value?.token!==current.token)return;
+ if(!r.ok){errorMessage.value=r.error.message;return;}
+ const player=new Audio(r.data.url);element=player;listening.value=id;
+ player.onended=()=>{if(n===playEpoch && player.played.length===1 && player.played.start(0)<0.1 && player.played.end(0)>=player.duration-0.1){finished.value={id,nonce:r.data.nonce};listening.value='';}};
+ player.onseeking=()=>{stopListen();errorMessage.value='已改变播放位置，请从头核听本句。';};
+ player.onerror=()=>{stopListen();errorMessage.value='无法播放该句，未记作核听。';};
+ try{await player.play();}catch{if(n===playEpoch){stopListen();errorMessage.value='未能播放本句，请重试。';}}
+}
+async function attest(){
+ const x=finished.value,st=stage.value;if(!x||!st)return;
+ const r=await attestStandaloneSegment(st.token,x.id,x.nonce);if(stage.value?.token!==st.token)return;
+ if(r.ok&&r.data===true){heard.value=[...new Set([...heard.value,x.id])];stopListen();}
+ else errorMessage.value=r.ok?'未收到本句核听凭据。':r.error.message;
+}
+async function publish(){
+ const st=stage.value;if(!st||heard.value.length!==st.segments.length||running.value)return;
+ running.value=true;const n=revision;
+ try{const r=await publishStandaloneStage(st.token);if(n!==revision)return;
+ if(!r.ok){errorMessage.value=r.error.message;return;}const x=r.data,speaker=session.selectedSpeaker,expected=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(rawScript.value))),b=>b.toString(16).padStart(2,'0')).join('');
+ if(n!==revision)return;
+ if(x.verified!==true||!speaker||x.speaker_id!==speaker.id||x.speaker_rev!==speaker.speakerRev||x.script_sha256!==expected||x.script_chars!==Array.from(rawScript.value).length||x.unit_count!==st.segments.length||!x.output_dir?.trim()||!Number.isSafeInteger(x.duration_ms)||x.duration_ms<=0||Math.abs(x.duration_ms-st.segments[st.segments.length-1]!.end_frame/48)>2||![x.audio_sha256,x.mp3_sha256].every(k=>/^[0-9a-f]{64}$/.test(k))){errorMessage.value='正式回执与当前草稿不符，请查看原生导出记录。';return;}
+ receipt.value=r.data;stage.value=null;stopListen();}finally{running.value=false;}
+}
 let revision = 0;
+const plan=ref<AudioPlanUnit[]>([]);
+const planError=ref('');
+const blockedReading=ref('');
+function focusBlockedReading(){
+ if(!session.canDeliverVoice||!plan.value.some(u=>u.id===blockedReading.value))return;
+ document.getElementById('reading-'+blockedReading.value)?.focus();
+}
+async function inspectPlan(){
+ const n=revision,r=await planStandaloneAudio(rawScript.value,glossaryNote.value,draft.readings);
+ if(n!==revision)return;
+ if(r.ok){plan.value=r.data;planError.value='';}else{plan.value=[];planError.value=r.error.message;}
+}
+function editReading(id:string,value:string){
+ const old=plan.value.find(s=>s.id===id);if(!old)return;
+ const next={...draft.readings};if(!value.trim()||value===old.narration)delete next[id];else next[id]=value;
+ draft.readings=next;
+}
+watch([rawScript,glossaryNote],()=>{plan.value=[];planError.value='';},{flush:'sync'});
 const segments = computed(() => rawScript.value.split(/\r\n?|\n/).filter((s) => s.trim()));
-watch([rawScript, glossaryNote, () => session.selectedSpeaker, () => session.canSynthesizeVoice],
+watch([()=>session.selectedSpeakerId,()=>session.selectedSpeaker?.speakerRev,()=>session.canDeliverVoice],()=>{revision++;blockedReading.value='';resetStage();receipt.value=null;},{flush:'sync'});
+watch([rawScript, glossaryNote, () => draft.readings],
   () => {
-    revision++;
+    revision++;blockedReading.value='';resetStage(true);
     receipt.value = null;
     errorMessage.value = null;
   }, { flush: 'sync' });
-onBeforeUnmount(() => { revision++; });
+onBeforeUnmount(() => { revision++;resetStage(); });
 
+const importedFilename = ref('');
 async function loadText(event: Event) {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
@@ -76,7 +105,7 @@ async function loadText(event: Event) {
     if (file.size > 120000) throw new Error();
     const script = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
     if (script.includes('\0') || !script.trim() || Array.from(script).length > 30000) throw new Error();
-    if (ticket === revision) rawScript.value = script;
+    if (ticket === revision) { rawScript.value = script; importedFilename.value = file.name; }
   } catch {
     if (ticket === revision) errorMessage.value = '请选择 1 至 30000 字的 UTF-8 纯文本文件，原稿未改动。';
   } finally {
@@ -86,8 +115,8 @@ async function loadText(event: Event) {
 
 async function runStandalonePipeline() {
   const speaker = session.selectedSpeaker;
-  if (!draft.ready || running.value || !session.canSynthesizeVoice || !speaker || !segments.value.length) return;
-  const ticket = ++revision;
+  if (!draft.ready || running.value || !session.canDeliverVoice || !speaker || !segments.value.length) return;
+  const ticket = ++revision;blockedReading.value='';
   const script = rawScript.value;
   const payload = {
     speaker_id: speaker.id, speaker_rev: speaker.speakerRev,
@@ -97,25 +126,23 @@ async function runStandalonePipeline() {
   receipt.value = null;
   errorMessage.value = null;
   try {
-    const res = await exportStandaloneAudio(payload);
-    if (ticket !== revision) return;
-    if (!res.ok) {
-      errorMessage.value = res.error.message;
+    if(!await draft.flush()||ticket!==revision) return;
+    resetStage(true);const restore=previous;previous='';
+    const res=await stageStandaloneAudio({...payload,...(restore?{previous_token:restore}:{})});
+    if(ticket!==revision){if(res.ok)void discardStandaloneStage(res.data.token);return;}
+    if(!res.ok){
+      errorMessage.value=res.error.message;
+      const id=res.error.unit_id;
+      if(res.error.code==='STANDALONE_READING_MISMATCH'&&typeof id==='string'&&/^u[0-9]{4}$/.test(id)&&session.canDeliverVoice){
+        await inspectPlan();
+        if(ticket===revision&&plan.value.some(u=>u.id===id)){blockedReading.value=id;await nextTick();}
+      }
       return;
     }
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(script));
-    if (ticket !== revision) return;
-    const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-    const data = res.data;
-    if (data.verified !== true || data.speaker_id !== speaker.id || data.speaker_rev !== speaker.speakerRev ||
-        !data.output_dir?.trim() || !Number.isSafeInteger(data.duration_ms) || data.duration_ms <= 0 ||
-        !Number.isSafeInteger(data.unit_count) || data.unit_count <= 0 ||
-        data.script_sha256 !== hash || data.script_chars !== Array.from(script).length ||
-        !/^[0-9a-f]{64}$/.test(data.audio_sha256) || !/^[0-9a-f]{64}$/.test(data.mp3_sha256)) {
-      errorMessage.value = '回执与当前讲稿或讲师不一致，请核对本机输出。';
-      return;
-    }
-    receipt.value = data;
+    if(!res.data.token || !Array.isArray(res.data.segments) || !res.data.segments.length || res.data.segments.some((s,i,a)=>!s.id || !s.original?.trim() || !s.reading?.trim() || !Number.isSafeInteger(s.start_frame) || !Number.isSafeInteger(s.end_frame) || s.end_frame<=s.start_frame || s.start_frame!==(i?a[i-1]!.end_frame:0))){errorMessage.value='暂存凭据无效；没有导出文件。';return;}
+    const seen=res.data.heard??[];
+    if(new Set(res.data.segments.map(s=>s.id)).size!==res.data.segments.length || new Set(seen).size!==seen.length || !seen.every(id=>res.data.segments.some(s=>s.id===id))){errorMessage.value='分段核听凭据不完整。';void discardStandaloneStage(res.data.token);return;}
+    stage.value=res.data;heard.value=seen;
   } catch {
     if (ticket === revision) errorMessage.value = '未能核对本次配音结果，请检查桌面端和本机输出。';
   } finally {
@@ -133,9 +160,9 @@ async function runStandalonePipeline() {
           导入或粘贴讲稿，使用已授权的讲师录音在本机生成 WAV、MP3 和完整讲稿。
         </p>
       </div>
-      <div class="draft-status" :class="{ warn: draft.error || closeWarning }">
+      <div class="draft-status" :class="{ warn: draft.error }">
         <span role="status" aria-live="polite">{{ draft.status }}</span>
-        <span v-if="closeWarning">{{ closeWarning }}</span>
+
         <button v-if="draft.error" type="button" class="btn-ghost" @click="draft.ready ? draft.flush() : draft.open()">重试</button>
         <button v-if="draft.error && draft.dirty" type="button" class="btn-ghost" @click="discard">
           {{ confirmDiscard ? '确认放弃并重新读取' : '放弃本次修改' }}
@@ -148,7 +175,7 @@ async function runStandalonePipeline() {
       <div class="panel studio-panel">
         <h2 class="panel-title">编辑讲稿</h2>
         <label class="label" for="audio-import">导入 UTF-8 文本（最多 30000 字）</label>
-        <input id="audio-import" type="file" accept=".txt,text/plain" :disabled="running || !draft.ready" @change="loadText" />
+        <div class="file-row"><label class="file-trigger" :class="{ unavailable: running || !draft.ready }">选择文本文件<input aria-label="选择文本文件" id="audio-import" type="file" accept=".txt,text/plain" :disabled="running || !draft.ready" @change="loadText" /></label><span class="file-name">{{ importedFilename ? `上次导入：${importedFilename}` : '未选择文件' }}</span></div>
         <label class="label" for="audio-script">完整讲稿（合成时按语义分段，导出保留原文）</label>
         <textarea id="audio-script" v-model="rawScript" :disabled="running || !draft.ready" rows="8" placeholder="粘贴讲稿或在上方选择文本文件" class="textarea" />
         <label class="label" for="audio-glossary">发音词表（可选）</label>
@@ -156,24 +183,48 @@ async function runStandalonePipeline() {
       </div>
 
       <div class="panel studio-panel">
-        <h2 class="panel-title">原稿预览（{{ segments.length }} 行）</h2>
-        <ol class="seg-list">
+        <button type="button" class="btn-secondary" :disabled="running || !rawScript.trim()" @click="inspectPlan">查看实际分段与替读</button>
+        <p v-if="planError" role="alert">{{planError}}</p>
+        <ol v-if="plan.length" aria-label="实际送读分段">
+          <li v-for="u in plan" :key="u.id"><strong>{{u.id}}</strong> {{u.narration}}
+            <span v-if="blockedReading===u.id" class="status-pill warn">待核对</span>
+            <label>本句替读<input :id="'reading-'+u.id" :value="draft.readings[u.id]??''" :placeholder="u.tts_input" maxlength="240" :disabled="running" @change="editReading(u.id,($event.target as HTMLInputElement).value)"/></label>
+          </li>
+        </ol>
+        <h2 v-else class="panel-title">原稿预览（{{ segments.length }} 行）</h2>
+        <ol v-if="!plan.length" class="seg-list">
           <li v-for="(seg, idx) in segments" :key="idx" class="seg-item">{{ seg }}</li>
         </ol>
         <div class="action-bar">
           <button
             type="button"
             class="btn-primary"
-            :disabled="!draft.ready || !session.canSynthesizeVoice || segments.length === 0 || running"
+            :disabled="!draft.ready || !session.canDeliverVoice || segments.length === 0 || running"
             @click="runStandalonePipeline"
           >
-            {{ running ? '正在本机合成并校验…' : '执行配音与回执校验' }}
+            {{ running ? '正在本机合成并校验…' : '生成待核听配音' }}
           </button>
+          <section v-if="stage" aria-label="配音核听" class="review-stage">
+            <h3>逐段核听</h3><p>以下是本次正式生成的声音，还没有导出。</p>
+            <ol><li v-for="seg in stage.segments" :key="seg.id">
+              <strong>{{seg.id}}</strong> {{seg.original}}
+              <small v-if="seg.reading!==seg.original">实际送读：{{seg.reading}}</small>
+              <button type="button" @click="listen(seg.id)">{{listening===seg.id?'从头播放':'播放本句'}}</button>
+              <button v-if="finished?.id===seg.id" type="button" @click="attest">我已核听，本句可用</button>
+              <span v-if="heard.includes(seg.id)">已核听</span>
+            </li></ol>
+            <button type="button" :disabled="running || heard.length!==stage.segments.length" @click="publish">确认导出 WAV 和 MP3</button>
+            <button type="button" @click="resetStage(false)">放弃暂存</button>
+          </section>
           <span v-if="errorMessage" class="status-pill warn" role="alert">{{ errorMessage }}</span>
-          <span v-else-if="!session.canSynthesizeVoice" class="status-pill warn">请先在声音中心授权讲师</span>
+          <div v-if="blockedReading && session.canDeliverVoice" role="group" aria-label="核对失败句">
+            <button type="button" data-fix-reading @click="focusBlockedReading">修正 {{ blockedReading }} 本句替读</button>
+            <p>只修改送读，不改原稿。下次生成时整稿重新核验；本次没有可导出的音频。</p>
+          </div>
+          <span v-else-if="!errorMessage && !session.canDeliverVoice" class="status-pill warn">请在声音中心选择允许本机导出的讲师</span>
           <div v-else-if="receipt" class="result" role="status">
             <strong>已导出 {{ receipt.unit_count }} 段，合计 {{ (receipt.duration_ms / 1000).toFixed(1) }} 秒</strong>
-            <p>WAV、MP3、讲稿和校验回执已保存，请试听确认自然度。</p>
+            <p>WAV、MP3、讲稿和校验回执已保存，已按本次逐段确认交付。</p>
             <code>{{ receipt.output_dir }}</code>
           </div>
         </div>
@@ -198,7 +249,12 @@ async function runStandalonePipeline() {
 .textarea, .input, #audio-import { width: 100%; min-width: 0; }
 .textarea, .input { min-height: 42px; padding: 8px 12px; border-radius: var(--radius-input); border: 1px solid var(--border-subtle); background: var(--surface-chrome); }
 .textarea { font-size: var(--text-script); line-height: 1.6; resize: vertical; }
-#audio-import::file-selector-button { padding: 6px 10px; margin-inline-end: 8px; color: var(--text-primary); background: var(--surface-panel); border: 1px solid var(--border-subtle); border-radius: var(--radius-input); }
+.file-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.file-trigger { position:relative; padding:6px 10px; border:1px solid var(--border-control); border-radius:4px; cursor:pointer; color:var(--text-primary); }
+.file-trigger:focus-within { outline:2px solid var(--focus-ring); outline-offset:2px; }
+.file-trigger.unavailable { color:var(--text-muted); cursor:not-allowed; }
+.file-trigger #audio-import { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:inherit; }
+.file-name { overflow-wrap:anywhere; color:var(--text-secondary); }
 .result { overflow-wrap: anywhere; user-select: text; }
 .seg-list { max-height: 42vh; min-height: 100px; overflow-y: auto; overflow-wrap: anywhere; margin: 0; padding: 8px 12px 8px 34px; display: grid; align-content: start; gap: 6px; border-radius: var(--radius-input); background: var(--surface-chrome); }
 .seg-item { padding-block: 5px; }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { handleModalKeydown } from '../components/shell/modalKeyboard';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { isTauriRuntime } from '../ipc/client';
+import { isTauriRuntime, type LocalVoiceGrant } from '../ipc/client';
 import { useImportSessionStore } from '../stores/session';
 
 const props = defineProps<{
@@ -23,11 +23,17 @@ const desktop = isTauriRuntime();
 const recording = ref<File | null>(null);
 const previewUrl = ref('');
 const operatorName = ref('');
+const scope = ref<LocalVoiceGrant['scope']>('production');
+const keepPlayback=ref(false);
+const expires=ref('');
+const expiry= computed(()=>expires.value ? Math.floor(new Date(expires.value).getTime()/1000):null);
+const labels={audition:'仅试听',production:'试听与制作',delivery:'试听、制作与本机导出'};
 const saving = ref(false);
+const withdrawing=ref('');
 const errorMessage = ref('');
 const ready = computed(() => Boolean(desktop && !saving.value && recording.value &&
-  newName.value.trim() && newRefText.value.trim() && operatorName.value.trim() && authorizedConfirm.value));
-watch([recording, newName, newRefText, operatorName], () => { authorizedConfirm.value = false; }, { flush: 'sync' });
+  newName.value.trim() && newRefText.value.trim() && operatorName.value.trim() && (!expires.value || (expiry.value??0)>Date.now()/1000) && authorizedConfirm.value));
+watch([recording, newName, newRefText, operatorName, scope, keepPlayback, expires], () => { authorizedConfirm.value = false; }, { flush: 'sync' });
 
 function chooseRecording(event: Event) {
   const input = event.target as HTMLInputElement;
@@ -66,7 +72,7 @@ async function saveNewSpeaker() {
     saved = await session.syncSpeakerImportToBackend({
       name: newName.value.trim(), role: '本次会话 · 本机授权录音',
       authorized: authorizedConfirm.value, referenceText: newRefText.value.trim(), noiseWarning: false,
-    }, operatorName.value.trim(), Array.from(new Uint8Array(bytes)));
+    }, operatorName.value.trim(), Array.from(new Uint8Array(bytes)), {scope:scope.value,keep_playback:keepPlayback.value,expires_unix:expiry.value});
     if (!saved) errorMessage.value = session.lastBackendError ?? '未保存授权录音，请重新核对。';
   } catch {
     errorMessage.value = '无法读取录音或确认授权，请重新选择本机 WAV 文件。';
@@ -77,6 +83,7 @@ async function saveNewSpeaker() {
 }
 
 async function revoke(id: string) {
+  withdrawing.value=id;
   if (saving.value) return;
   saving.value = true;
   errorMessage.value = '';
@@ -85,14 +92,13 @@ async function revoke(id: string) {
       errorMessage.value = session.lastBackendError ?? '撤销失败，请重试。';
     }
   } finally {
-    saving.value = false;
+    withdrawing.value=''; saving.value = false;
   }
 }
 
 function chooseExisting(id: string) {
   if (saving.value || !session.speakers.some(s => s.id === id && s.authorized)) return;
-  session.selectedSpeakerId = id;
-  session.speakerDeferred = false;
+  session.selectSpeaker(id);
   closeAndRestoreFocus();
 }
 
@@ -103,11 +109,13 @@ function handleVoiceOnly() {
 }
 
 onMounted(() => {
+  void session.inspectHistoricPlayback();
   window.addEventListener('keydown', handleKeydown, true);
   dialogRef.value?.focus();
 });
 
 onBeforeUnmount(() => {
+  session.invalidatePermission();
   if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
   window.removeEventListener('keydown', handleKeydown, true);
 });
@@ -127,7 +135,7 @@ onBeforeUnmount(() => {
       <header class="modal-header">
         <div>
           <h2 id="speaker-sheet-title" class="modal-title">声音中心</h2>
-          <p class="modal-sub">已内置预置讲师与标准普通话音色；也可导入本人或已授权的 3~10 秒录音。</p>
+          <p class="modal-sub">只列本机登记的声音。预置音色缺少授权，暂不提供。</p>
         </div>
         <button type="button" class="btn-ghost" aria-label="关闭声音中心" @click="closeAndRestoreFocus">
           关闭
@@ -137,6 +145,7 @@ onBeforeUnmount(() => {
       <div class="modal-body" :inert="saving">
         <p v-if="!desktop" class="warn-box" role="status">浏览器仅供预览。录音授权和离线合成请使用桌面端。</p>
         <p v-if="errorMessage" class="warn-box" role="alert">{{ errorMessage }}</p>
+        <p v-if="withdrawing" role="status">正在撤回授权，停止该声音正在运行的任务…</p>
         <div class="step-tabs" role="tablist">
           <button type="button" class="btn-ghost" :class="{ active: step === 'choose' }" @click="step = 'choose'">
             1. 已有讲师
@@ -153,7 +162,11 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="step === 'choose'" class="speaker-list">
-          <p v-if="!session.speakers.length" class="muted">尚未添加讲师。请选「录音导入」，准备一段 3 至 10 秒的完整参考句。</p>
+          <section v-if="session.historicPlayback" class="speaker-row">
+            <div><strong>本课程旧片 · 仅回放</strong><p class="muted">本账号可查看原版本。不能试听新内容、制作、签署或导出。</p></div>
+            <button type="button" class="btn-ghost" @click="revoke(session.historicPlayback.id)">撤回旧片回放许可</button>
+          </section>
+          <p v-if="!session.speakers.length" class="muted">当前未选声音，可先编稿。需要配音时请选「录音导入」，准备一段 3 至 10 秒的完整参考句。</p>
           <div
             v-for="spk in session.speakers"
             :key="spk.id"
@@ -166,14 +179,14 @@ onBeforeUnmount(() => {
                 <span v-if="spk.id.startsWith('preset-')" class="status-pill demo">内置预置</span>
                 <span v-if="session.selectedSpeakerId === spk.id" class="status-pill ok">当前使用</span>
               </div>
-              <p class="muted">{{ spk.role }} · 参考句：{{ spk.referenceText }}</p>
+              <p class="muted">{{ spk.role }} · {{ spk.grant ? labels[spk.grant.scope] : "未经核实" }} · {{ spk.grant?.expires_unix ? new Date(spk.grant.expires_unix*1000).toLocaleString("zh-CN")+" 到期" : "未设截止时间" }}<br>{{ spk.grant?.keep_playback ? "重开可查看原片，不可凭旧授权重新交付" : "仅限此次会话" }}</p>
             </div>
             <div class="speaker-actions">
               <button v-if="!spk.id.startsWith('preset-')" type="button" class="btn-ghost" @click="revoke(spk.id)">撤销授权</button>
               <button
                 type="button"
                 :class="session.selectedSpeakerId === spk.id ? 'btn-primary' : 'btn-secondary'"
-                @click="chooseExisting(spk.id)"
+                :disabled="!spk.authorized" @click="chooseExisting(spk.id)"
               >
                 {{ session.selectedSpeakerId === spk.id ? '已选用' : '选用此声音' }}
               </button>
@@ -207,9 +220,15 @@ onBeforeUnmount(() => {
           <p v-else class="muted">请先导入录音并填写讲师名称。</p>
           <label class="field-label" for="spk-operator">授权确认人</label>
           <input id="spk-operator" v-model="operatorName" type="text" class="text-input" maxlength="80" />
+          <label class="field-label" for="spk-scope">本次授权用途</label>
+          <select id="spk-scope" v-model="scope"><option v-for="(label,key) in labels" :key="key" :value="key">{{ label }}</option></select>
+          <label class="field-label" for="spk-expiry">到期时间（可不填）</label>
+          <input id="spk-expiry" v-model="expires" type="datetime-local" />
+          <label class="field-label" for="spk-replay">下次打开</label>
+          <select id="spk-replay" v-model="keepPlayback"><option :value="false">不保留旧片回放许可</option><option :value="true">允许本账号查看该版本旧片</option></select>
           <label class="checkbox-row">
             <input v-model="authorizedConfirm" type="checkbox" />
-            <span>我确认文字与录音一致，录音为本人或已获明确授权，仅用于本机配音</span>
+            <span>我确认文字与录音一致，录音为本人或已获明确授权，按上述用途在本机使用，不含商业许可或原声再分发</span>
           </label>
         </div>
       </div>

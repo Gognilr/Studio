@@ -27,7 +27,12 @@ serde_json.workspace = true
 tokio.workspace = true
 chrono.workspace = true
 
-[dev-dependencies]
 tempfile.workspace = true
+
+[dev-dependencies]
 crc32fast = "1.5.6"
 flate2 = "1.1.11"
+
+[features]
+# Opt-in native acceptance harness only. No code is exposed by a production build.
+s02-native-f1 = ["studio-engine/s02-review-test"]

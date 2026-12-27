@@ -105,7 +105,7 @@ pub fn peaks(ffmpeg: &Path, movie: &Path, duration_ms: u64) -> Result<Vec<f32>, 
     let result = (|| {
         let mut rd = child.stdout.take().ok_or("波形管道不可用")?;
         let expected = duration_ms * 8;
-        let mut high = vec![0u16; 720.min(((duration_ms + 39) / 40) as usize).max(1)];
+        let mut high = vec![0u16; 720.min(duration_ms.div_ceil(40) as usize).max(1)];
         let n = high.len();
         let mut buf = [0u8; 16384];
         let mut carry = None;

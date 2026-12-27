@@ -23,14 +23,14 @@ pub(crate) struct PreparedCourse {
     pub plan_sha: String,
 }
 
-struct Inputs {
-    draft: DraftCourse,
+pub(crate) struct Inputs {
+    pub(crate) draft: DraftCourse,
     images: BTreeMap<u32, Vec<u8>>,
     motion: BTreeMap<String, MotionSpec>,
-    speaker_id: String,
-    speaker_rev: u32,
-    snapshot_sha: String,
-    plan_sha: String,
+    pub(crate) speaker_id: String,
+    pub(crate) speaker_rev: u32,
+    pub(crate) snapshot_sha: String,
+    pub(crate) plan_sha: String,
 }
 
 fn support(draft: &DraftCourse) -> Result<(), String> {
@@ -80,26 +80,13 @@ fn support(draft: &DraftCourse) -> Result<(), String> {
                 u.page, u.id
             ));
         }
-        if u.tts_input
-            .as_deref()
-            .unwrap_or(&u.narration)
-            .trim()
-            .is_empty()
-        {
-            return Err(format!("第 {} 页语段 {} 的配音文本为空", u.page, u.id));
-        }
-        if u.tts_input
-            .as_deref()
-            .unwrap_or(&u.narration)
-            .chars()
-            .count()
-            > 1800
-        {
-            return Err(format!(
-                "第 {} 页语段 {} 的配音超过 1800 字，请拆分",
-                u.page, u.id
-            ));
-        }
+        studio_media::speech::plan_course_text(
+            &u.narration,
+            u.tts_input.as_deref().unwrap_or(&u.narration),
+            "",
+            u.speed,
+        )
+        .map_err(|e| format!("第 {} 页语段 {}：{e}", u.page, u.id))?;
     }
     Ok(())
 }
@@ -230,21 +217,32 @@ fn motion_spec(
     {
         return Err("问答卡与原页标注或板书不能混用，请拆分语段".into());
     }
-    Ok(MotionSpec { marks, board, manual_mark_offset })
+    Ok(MotionSpec {
+        marks,
+        board,
+        manual_mark_offset,
+    })
 }
 
 /// Workspace marks have no editable draw duration. A default segment-head
 /// mark must fit even a short narration; use genuine ASR times rather than a
 /// fabricated anchor or silently dropping a mark. Explicit model-authored
 /// durations remain untouched and subject to the renderer's strict checks.
-fn fit_manual_marks(spec: &mut MotionSpec, narration: &str, times: &[u64], total: u64) -> Result<(), String> {
+fn fit_manual_marks(
+    spec: &mut MotionSpec,
+    narration: &str,
+    times: &[u64],
+    total: u64,
+) -> Result<(), String> {
     for mark in &mut spec.marks[spec.manual_mark_offset..] {
         let start = match mark.start_ms {
             Some(ms) => u64::from(ms),
             None => {
                 let anchor = mark.anchor.as_deref().ok_or("标注缺少起点")?;
                 let byte = narration.find(anchor).ok_or("标注词不在当前语段")?;
-                *times.get(narration[..byte].chars().count()).ok_or("标注词缺少实际对齐")?
+                *times
+                    .get(narration[..byte].chars().count())
+                    .ok_or("标注词缺少实际对齐")?
             }
         };
         // course.scene caps retention at duration - 0.1s and requires the
@@ -267,7 +265,15 @@ fn fit_manual_marks(spec: &mut MotionSpec, narration: &str, times: &[u64], total
 
 fn voice_hash(state: &AppState, id: &str, rev: u32, playback_only: bool) -> Result<String, String> {
     let reg = state.speakers.lock().map_err(|_| "讲师授权不可用")?;
-    let active = reg.verify_active_for_job(id, rev);
+    let active = reg.verify_use(
+        id,
+        rev,
+        if playback_only {
+            studio_engine::speaker::LocalUse::Audition
+        } else {
+            studio_engine::speaker::LocalUse::Production
+        },
+    );
     if playback_only
         && matches!(
             active,
@@ -282,18 +288,22 @@ fn voice_hash(state: &AppState, id: &str, rev: u32, playback_only: bool) -> Resu
     Ok(super::native_checkpoint::voice_fingerprint(profile))
 }
 
-fn source_plan_digest<T: serde::Serialize>(binding: &T, selected: Option<&BTreeSet<String>>) -> Result<String, String> {
+fn source_plan_digest<T: serde::Serialize>(
+    binding: &T,
+    selected: Option<&BTreeSet<String>>,
+) -> Result<String, String> {
     // Keep the established full-course digest unchanged. A representative
     // artifact is bound both to its exact subset and the full saved revision.
     let bytes = if let Some(ids) = selected {
         serde_json::to_vec(&("representative-source/v1", ids, binding))
     } else {
         serde_json::to_vec(binding)
-    }.map_err(|e| e.to_string())?;
+    }
+    .map_err(|e| e.to_string())?;
     Ok(sha256_hex(&bytes))
 }
 
-async fn inputs(
+pub(crate) async fn inputs(
     state: &AppState,
     id: &str,
     rev: u32,
@@ -306,7 +316,8 @@ async fn inputs(
     support(&draft)?;
     let chosen = chosen_units(&draft, selected)?;
     let pages: BTreeSet<_> = chosen.iter().map(|u| u.page).collect();
-    let motion = chosen.iter()
+    let motion = chosen
+        .iter()
         .map(|u| {
             motion_spec(u, &workspace.annotations)
                 .map(|m| (u.id.clone(), m))
@@ -322,10 +333,22 @@ async fn inputs(
         .ok_or("讲师授权版本缺失，请重新选择并保存")?;
     let voice = voice_hash(state, &speaker_id, speaker_rev, playback_only)?;
     let images = project::render_selected_images(
-        &state.data_dir, &workspace, &draft, selected.map(|_| &pages),
+        &state.data_dir,
+        &workspace,
+        &draft,
+        selected.map(|_| &pages),
     )?;
     let hashes: BTreeMap<_, _> = images.iter().map(|(&p, b)| (p, sha256_hex(b))).collect();
-    let binding = (id, rev, seq, &snapshot_sha, &speaker_id, speaker_rev, voice, hashes);
+    let binding = (
+        id,
+        rev,
+        seq,
+        &snapshot_sha,
+        &speaker_id,
+        speaker_rev,
+        voice,
+        hashes,
+    );
     let plan_sha = source_plan_digest(&binding, selected)?;
     Ok(Inputs {
         draft,
@@ -418,7 +441,7 @@ pub(crate) async fn prepare(
     job_dir: &Path,
     on_boundary: impl FnMut(usize, Option<String>) -> Result<(), String>,
 ) -> Result<PreparedCourse, String> {
-    prepare_selected(state, resources, id, rev, seq, job_dir, None, on_boundary).await
+    prepare_selected(state, resources, (id, rev, seq), job_dir, None, on_boundary).await
 }
 
 fn chosen_units(
@@ -462,16 +485,57 @@ fn chosen_units(
 
 /// Representative preview uses the exact same trusted full snapshot binding
 /// but does not generate speech or copy page images for unselected units.
-pub(crate) async fn prepare_selected(
+#[allow(clippy::too_many_arguments)] // Explicit native identity and revision binding.
+pub(crate) fn speech_binding(
     state: &AppState,
-    resources: &Path,
     id: &str,
     rev: u32,
     seq: u32,
+    source_sha: &str,
+    snapshot_sha: &str,
+    plan_sha: &str,
+    u: &studio_domain::DraftUnit,
+    speaker_id: &str,
+    speaker_rev: u32,
+) -> Result<
+    (
+        studio_engine::voice::voice_review::ReviewBinding,
+        studio_engine::VerifiedSpeakerProfile,
+    ),
+    String,
+> {
+    let reg = state.speakers.lock().map_err(|_| "讲师授权不可用")?;
+    let profile = reg
+        .verify_active_for_job(speaker_id, speaker_rev)
+        .map_err(|_| "当前讲师没有授权")?
+        .clone();
+    let epoch = super::native_checkpoint::review_epoch(state, &profile)?;
+    Ok((
+        studio_engine::voice::voice_review::ReviewBinding {
+            project_id: id.into(),
+            revision: rev,
+            draft_seq: seq,
+            source_sha: source_sha.into(),
+            snapshot_sha: snapshot_sha.into(),
+            plan_sha: plan_sha.into(),
+            unit_id: u.id.clone(),
+            page: u.page,
+            unit_sha: sha256_hex(&serde_json::to_vec(u).map_err(|_| "语段绑定失败")?),
+            consent_epoch: epoch,
+        },
+        profile,
+    ))
+}
+
+pub(crate) async fn prepare_selected(
+    state: &AppState,
+    resources: &Path,
+    version: (&str, u32, u32),
     job_dir: &Path,
     selected: Option<&BTreeSet<String>>,
     mut on_boundary: impl FnMut(usize, Option<String>) -> Result<(), String>,
 ) -> Result<PreparedCourse, String> {
+    let (id, rev, seq) = version;
     let input = inputs(state, id, rev, seq, false, selected).await?;
     let Inputs {
         draft,
@@ -548,10 +612,49 @@ pub(crate) async fn prepare_selected(
             } else {
                 work.join(format!("page-{:04}.png", u.page))
             };
-            let voice_cache_scope = sha256_hex(
-                &serde_json::to_vec(&("project-source-unit/v2", id, &draft.source_sha256, &u))
+            // Only reuse machine-passed speech within the same source/project/unit.
+            // The engine separately binds original+sent text, ASR policy/keywords,
+            // speed, seed, model, voice reference and grant. Human decisions keep
+            // the full original binding and are never promoted to machine passes.
+            let voice_cache_scope = if std::env::var_os("STUDIO_S12_VOICE_LAYERS").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                sha256_hex(
+                    &serde_json::to_vec(&(
+                        "project-source-voice-unit/v3",
+                        id,
+                        &draft.source_sha256,
+                        &u.id,
+                        &u.reference,
+                        &u.kind,
+                    ))
                     .map_err(|e| e.to_string())?,
-            );
+                )
+            } else {
+                sha256_hex(
+                    &serde_json::to_vec(&("project-source-unit/v2", id, &draft.source_sha256, &u))
+                        .map_err(|e| e.to_string())?,
+                )
+            };
+            let review_binding = if selected.is_none() {
+                Some(
+                    speech_binding(
+                        state,
+                        id,
+                        rev,
+                        seq,
+                        &draft.source_sha256,
+                        &snapshot_sha,
+                        &plan_sha,
+                        &u,
+                        &speaker_id,
+                        speaker_rev,
+                    )?
+                    .0,
+                )
+            } else {
+                None
+            };
             let rendered = synthesize_course_unit(
                 resources,
                 &state.data_dir,
@@ -571,6 +674,7 @@ pub(crate) async fn prepare_selected(
                     seed: u.seed,
                     critical_phrases: &draft.critical_phrases,
                     protected_terms: &draft.protected_terms,
+                    review_binding: review_binding.as_ref(),
                 },
             )
             .await
@@ -581,6 +685,7 @@ pub(crate) async fn prepare_selected(
                 cues,
                 char_times_ms,
                 duration_ms,
+                review_id,
             } = rendered
             else {
                 return Err(format!(
@@ -588,6 +693,25 @@ pub(crate) async fn prepare_selected(
                     u.page, u.id
                 ));
             };
+            if let Some(ref review_id) = review_id {
+                let record = serde_json::to_vec(&(
+                    review_binding.as_ref().ok_or("疑音复核绑定缺失")?,
+                    review_id,
+                    &wav_sha256,
+                    "human-reviewed-not-machine-passed",
+                ))
+                .map_err(|_| "疑音复核回执无法编码")?;
+                let bytes = studio_media::protected_cache::seal(
+                    b"studio/v1/formal-speech-review-job-link",
+                    &record,
+                )
+                .ok_or("无法保护疑音复核回执")?;
+                studio_store::atomic_write(
+                    &work.join(format!("speech-review-{i:04}.dpapi")),
+                    &bytes,
+                )
+                .map_err(|e| e.to_string())?;
+            }
             if sha256_hex(&wav) != wav_sha256 {
                 return Err(format!(
                     "第 {} 页语段 {} 的 ASR 回执对应音频已变化",
@@ -705,7 +829,16 @@ mod tests {
     #[test]
     fn representative_binding_cannot_be_reused_as_full_or_different_scene_set() {
         let images = BTreeMap::from([(1u32, "verified-page-one")]);
-        let binding = ("id", 1u32, 3u32, "saved-snapshot", "speaker", 1u32, "voice", images);
+        let binding = (
+            "id",
+            1u32,
+            3u32,
+            "saved-snapshot",
+            "speaker",
+            1u32,
+            "voice",
+            images,
+        );
         let legacy = sha256_hex(&serde_json::to_vec(&binding).unwrap());
         assert_eq!(source_plan_digest(&binding, None).unwrap(), legacy);
         let first = BTreeSet::from(["u1".to_owned()]);
@@ -799,8 +932,11 @@ mod tests {
         fit_manual_marks(&mut start, &d.units[0].narration, &[], 360).unwrap();
         assert_eq!(start.marks[0].draw_ms, 40);
         start.marks[0].start_ms = Some(201);
-        assert!(fit_manual_marks(&mut start, &d.units[0].narration, &[], 360)
-            .unwrap_err().contains("不足一个绘制帧"));
+        assert!(
+            fit_manual_marks(&mut start, &d.units[0].narration, &[], 360)
+                .unwrap_err()
+                .contains("不足一个绘制帧")
+        );
         start.marks[0].start_ms = Some(0);
         assert!(fit_manual_marks(&mut start, &d.units[0].narration, &[], 140).is_err());
         ann.trigger_word = "不存在".into();
@@ -819,7 +955,8 @@ mod tests {
         use std::process::Command;
         fn tool(name: &str) -> PathBuf {
             PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} required")))
-                .canonicalize().unwrap()
+                .canonicalize()
+                .unwrap()
         }
         let python = tool("STUDIO_TEST_PYTHON");
         let ffmpeg = tool("STUDIO_TEST_FFMPEG");
@@ -835,9 +972,17 @@ mod tests {
         let mut d = draft();
         d.units[0].narration = "ABCD".into();
         let ann = project::Annotation {
-            id: "test-mark".into(), kind: Some("circle".into()), page: 1,
-            unit_id: "u".into(), label: "虚构标注".into(), trigger_word: String::new(),
-            coordinate_space: Some("image-v1".into()), x: 0.1, y: 0.3, w: 0.2, h: 0.1,
+            id: "test-mark".into(),
+            kind: Some("circle".into()),
+            page: 1,
+            unit_id: "u".into(),
+            label: "虚构标注".into(),
+            trigger_word: String::new(),
+            coordinate_space: Some("image-v1".into()),
+            x: 0.1,
+            y: 0.3,
+            w: 0.2,
+            h: 0.1,
         };
         let mut spec = motion_spec(&d.units[0], &[ann]).unwrap();
         let times = vec![0, 80, 160, 200, 320];
@@ -845,25 +990,50 @@ mod tests {
         fit_manual_marks(&mut spec, &d.units[0].narration, &times, total).unwrap();
         assert_eq!(spec.marks[0].draw_ms, 240);
         let scene = MotionScene {
-            unit_id: "u".into(), narration: d.units[0].narration.clone(),
-            char_times_ms: times, speech_ms: 320, pause_ms: 40, thinking_ms: 0,
-            duration_ms: total, marks: spec.marks, board: spec.board,
+            unit_id: "u".into(),
+            narration: d.units[0].narration.clone(),
+            char_times_ms: times,
+            speech_ms: 320,
+            pause_ms: 40,
+            thinking_ms: 0,
+            duration_ms: total,
+            marks: spec.marks,
+            board: spec.board,
         };
         let actual = dir.join("actual.mp4");
         // Calls the REAL embedded motion_adapter.py / course.scene / pen.py
         // and installed FFmpeg; nothing in the rendering path is mocked.
         render_motion(&python, &font, &font, &ffmpeg, &source, &actual, &scene).unwrap();
-        let probe = Command::new(ffprobe).args([
-            "-v", "error", "-select_streams", "v:0", "-count_frames",
-            "-show_entries", "stream=width,height,nb_read_frames:format=duration",
-            "-of", "json",
-        ]).arg(&actual).output().unwrap();
+        let probe = Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_frames",
+                "-show_entries",
+                "stream=width,height,nb_read_frames:format=duration",
+                "-of",
+                "json",
+            ])
+            .arg(&actual)
+            .output()
+            .unwrap();
         assert!(probe.status.success());
         let json: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
         assert_eq!(json["streams"][0]["width"], 1920);
         assert_eq!(json["streams"][0]["height"], 1080);
         assert_eq!(json["streams"][0]["nb_read_frames"], "9");
-        let duration: f64 = json["format"]["duration"].as_str().unwrap().parse().unwrap();
+        let duration: f64 = json["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        if let Some(dir) = std::env::var_os("STUDIO_S02_EVIDENCE") {
+            let dir = std::path::PathBuf::from(dir).join("manual-short");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::copy(&actual, dir.join("motion.mp4")).unwrap();
+        }
         assert!((duration - 0.36).abs() < 0.001, "{duration}");
         // Old cap passed the Rust input gate but was rejected by course.scene.
         let mut old = scene.clone();
@@ -875,8 +1045,17 @@ mod tests {
         let mut overlap = scene;
         overlap.marks.push(overlap.marks[0].clone());
         let overlap_out = dir.join("overlap-invalid.mp4");
-        assert!(render_motion(&python, &font, &font, &ffmpeg, &source, &overlap_out, &overlap)
-            .unwrap_err().contains("时间重叠"));
+        assert!(render_motion(
+            &python,
+            &font,
+            &font,
+            &ffmpeg,
+            &source,
+            &overlap_out,
+            &overlap
+        )
+        .unwrap_err()
+        .contains("时间重叠"));
         assert!(!overlap_out.exists());
     }
 
@@ -908,3 +1087,19 @@ mod tests {
         assert!(motion_spec(&d.units[0], &[]).unwrap().has_motion());
     }
 }
+
+#[cfg(all(test, windows, feature = "s02-native-f1"))]
+#[path = "s02_native_fixture.rs"]
+mod s02_native_fixture;
+
+#[cfg(all(test, windows, feature = "s02-native-f1"))]
+#[path = "s02_native_recovery_fixture.rs"]
+mod s02_native_recovery_fixture;
+
+#[cfg(all(test, windows, feature = "s02-native-f1"))]
+#[path = "s07_native_fixture.rs"]
+mod s07_native_fixture;
+
+#[cfg(all(test, windows, feature = "s02-native-f1"))]
+#[path = "s12_native_perf_fixture.rs"]
+mod s12_native_perf_fixture;

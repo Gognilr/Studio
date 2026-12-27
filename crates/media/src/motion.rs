@@ -241,8 +241,7 @@ pub fn render_motion(
     .map_err(|_| "无法准备动效")?;
     let mut cmd = Command::new(python);
     crate::hide_window(&mut cmd);
-    let o = cmd
-        .env_remove("PYTHONPATH")
+    cmd.env_remove("PYTHONPATH")
         .env_remove("PYTHONHOME")
         .env("OMP_NUM_THREADS", "1")
         .args(["-I", "-B"])
@@ -251,9 +250,13 @@ pub fn render_motion(
         .arg(font)
         .arg(bold)
         .arg(ffmpeg)
-        .current_dir(root)
-        .output()
-        .map_err(|_| "无法启动已验证的离线动效组件")?;
+        .current_dir(root);
+    let o = crate::bounded_tool::output(&mut cmd, std::time::Duration::from_secs(30 * 60))
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::TimedOut => "MEDIA_TOOL_TIMEOUT",
+            std::io::ErrorKind::Interrupted => "CANCELLED",
+            _ => "无法启动已验证的离线动效组件",
+        })?;
     if !o.status.success() {
         let msg = String::from_utf8_lossy(&o.stderr);
         return Err(if msg.contains("Two pens overlap") {
@@ -332,15 +335,18 @@ mod tests {
     fn source_timed_mark_and_board_change_actual_frames() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let exe = Path::new("/usr/bin/ffmpeg");
-        let probe = Path::new("/usr/bin/ffprobe");
-        let py = PathBuf::from(
-            std::env::var_os("STUDIO_TEST_PYTHON").expect("point at actual offline Python"),
-        )
-        .canonicalize()
-        .unwrap();
-        let font = Path::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc");
-        let bold = Path::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc");
+        let tool = |name: &str| {
+            PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("set {name}")))
+                .canonicalize()
+                .unwrap()
+        };
+        let ffmpeg = tool("STUDIO_TEST_FFMPEG");
+        let ffprobe = tool("STUDIO_TEST_FFPROBE");
+        let regular = tool("STUDIO_TEST_FONT");
+        let heavy = tool("STUDIO_TEST_BOLD_FONT");
+        let (exe, probe) = (ffmpeg.as_path(), ffprobe.as_path());
+        let (font, bold) = (regular.as_path(), heavy.as_path());
+        let py = tool("STUDIO_TEST_PYTHON");
         let src = dir.join("source.png");
         let wav = dir.join("voice.wav");
         let status = Command::new(exe)
@@ -417,14 +423,32 @@ mod tests {
             }
             let out = dir.join(format!("{kind}.mp4"));
             render_motion(&py, font, bold, exe, &src, &out, &s).unwrap();
-            let diff = frame(&out, "0.08")
-                .iter()
-                .zip(frame(&out, "1.52"))
-                .filter(|(a, b)| (*a).abs_diff(*b) > 15)
-                .count();
+            let before = frame(&out, "0.08");
+            let middle = frame(&out, "0.72");
+            let after = frame(&out, "1.52");
+            if let Some(dir) = std::env::var_os("STUDIO_S02_EVIDENCE") {
+                let dir = std::path::PathBuf::from(dir).join(kind);
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::copy(&out, dir.join("motion.mp4")).unwrap();
+                for (name, rgb) in [("early", &before), ("middle", &middle), ("late", &after)] {
+                    let mut ppm = b"P6\n480 270\n255\n".to_vec();
+                    ppm.extend_from_slice(rgb);
+                    std::fs::write(dir.join(format!("{name}.ppm")), ppm).unwrap();
+                }
+            }
+            let changed = |a: &[u8], b: &[u8]| {
+                a.iter()
+                    .zip(b)
+                    .filter(|(x, y)| x.abs_diff(**y) > 15)
+                    .count()
+            };
             assert!(
-                diff > 250,
-                "motion action must actually change displayed pixels: {kind} {diff}"
+                changed(&before, &after) > 250,
+                "{kind} shows no visible final stroke"
+            );
+            assert!(
+                changed(&before, &middle) > 10 && changed(&middle, &after) > 10,
+                "{kind} must show an actual intermediate frame"
             );
             if kind == "mark" {
                 use crate::native_render::{render_course, RelativeCue, RenderScene};

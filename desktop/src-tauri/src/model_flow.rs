@@ -22,7 +22,7 @@ pub struct Runtime {
 #[derive(Default)]
 struct Entries {
     pending: HashMap<String, (Instant, Prepared)>,
-    running: HashMap<String, (String, oneshot::Sender<()>)>,
+    running: HashMap<String, (String, Option<oneshot::Sender<()>>)>,
 }
 struct Guard<'a>(&'a Runtime, String);
 impl Drop for Guard<'_> {
@@ -76,13 +76,35 @@ pub async fn model_prepare_send(
 }
 
 #[tauri::command]
-pub async fn model_prepare_probe(state: State<'_,Arc<AppState>>, runtime:State<'_, Runtime>, req:IpcRequest<studio_models::dispatch::probe::Probe>) -> Api<Quote> {
-    if req.v != IPC_PROTOCOL_VERSION { return no("请求版本不匹配。"); }
-    let p = match req.body.prepare(&req.request_id) { Ok(p) => p, Err(e) => return no(e) };
+pub async fn model_prepare_probe(
+    state: State<'_, Arc<AppState>>,
+    runtime: State<'_, Runtime>,
+    req: IpcRequest<studio_models::dispatch::probe::Probe>,
+) -> Api<Quote> {
+    if req.v != IPC_PROTOCOL_VERSION {
+        return no("请求版本不匹配。");
+    }
+    let p = match req.body.prepare(&req.request_id) {
+        Ok(p) => p,
+        Err(e) => return no(e),
+    };
     stage(&state, &runtime, p).await
 }
 
-async fn stage(state:&AppState, runtime:&Runtime, p:Prepared) -> Api<Quote> {
+// No cloud service has a verified grant in this personal/offline candidate.
+const GRANTED_ENDPOINTS: &[(&str, &str, &str)] = &[];
+fn admitted(p: &Prepared) -> bool {
+    GRANTED_ENDPOINTS.iter().any(|&(provider, base, model)| {
+        provider == p.input.scope.provider
+            && base == p.input.scope.base_url
+            && model == p.input.scope.model
+    })
+}
+fn current_ticket(age: Duration) -> bool {
+    age < Duration::from_secs(300)
+}
+
+async fn stage(state: &AppState, runtime: &Runtime, p: Prepared) -> Api<Quote> {
     let (spent, calls, prior) = match inspect(
         state.store.pool(),
         state.store.is_read_only(),
@@ -119,6 +141,9 @@ async fn stage(state:&AppState, runtime:&Runtime, p:Prepared) -> Api<Quote> {
             return no("该页窗已到重试上限，不会重复收费。");
         }
     }
+    if !admitted(&p) {
+        return no("本机候选未准用此服务；未出票、未发送、未扣费。");
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let q = Quote {
         ticket: id.clone(),
@@ -135,7 +160,7 @@ async fn stage(state:&AppState, runtime:&Runtime, p:Prepared) -> Api<Quote> {
         .map_err(|_| "无法准备请求。".to_string())?;
     entries
         .pending
-        .retain(|_, (t, _)| t.elapsed() < Duration::from_secs(300));
+        .retain(|_, (t, _)| current_ticket(t.elapsed()));
     let bytes = entries
         .pending
         .values()
@@ -170,7 +195,11 @@ pub fn model_drop_ticket(runtime: State<'_, Runtime>, req: IpcRequest<Token>) ->
         .lock()
         .map_err(|_| "无法撤回请求。".to_string())?;
     entries.pending.remove(&req.body.ticket);
-    if let Some((_, cancel)) = entries.running.remove(&req.body.ticket) {
+    if let Some(cancel) = entries
+        .running
+        .get_mut(&req.body.ticket)
+        .and_then(|(_, sender)| sender.take())
+    {
         let _ = cancel.send(());
     }
     Ok(IpcResponse::success(true, None, None))
@@ -193,15 +222,18 @@ pub async fn model_dispatch(
         let Some((when, p)) = entries.pending.remove(&id) else {
             return no("授权已用或已撤回。");
         };
-        if when.elapsed() > Duration::from_secs(300) {
+        if !current_ticket(when.elapsed()) {
             return no("授权已过期，请重新预览。");
+        }
+        if !admitted(&p) {
+            return no("当前候选未准用此服务，授权已作废，未发送。");
         }
         let key = checkpoint::key(&p).map_err(String::from)?;
         if entries.running.values().any(|(k, _)| *k == key) {
             return no("同一页窗仍在运行，不会重复发送。");
         }
         let (tx, rx) = oneshot::channel();
-        entries.running.insert(id.clone(), (key, tx));
+        entries.running.insert(id.clone(), (key, Some(tx)));
         (p, rx)
     };
     let _guard = Guard(&runtime, id.clone());
@@ -243,14 +275,35 @@ pub async fn model_dispatch(
                 .cost(u.prompt_tokens, u.completion_tokens, p.images)
         })
         .and_then(|v| i64::try_from(v).ok());
+    let received = reply.is_ok();
     let result = reply.and_then(|r| r.content).and_then(|content| {
         let answer = validated(&p, &content, actual, p.worst, id.clone())?;
-        Ok((answer, if p.input.scope.task == studio_models::dispatch::probe::TASK {"STUDIO_OK".to_owned()} else {content}))
+        Ok((
+            answer,
+            if p.input.scope.task == studio_models::dispatch::probe::TASK {
+                "STUDIO_OK".to_owned()
+            } else {
+                content
+            },
+        ))
     });
     let status = match &result {
         Ok(_) if actual.is_none() => "usage_unknown",
         Ok(_) => "completed",
         Err(e) if e.contains("中止") => "cancelled_unknown",
+        Err(_) if received => "response_invalid",
+        Err(e)
+            if matches!(
+                *e,
+                "服务限流，未自动重试。"
+                    | "服务拒绝凭据，请检查 Key。"
+                    | "未找到服务或模型。"
+                    | "服务要求重定向，已停止。"
+                    | "服务请求失败，未自动重试。"
+            ) =>
+        {
+            "service_rejected"
+        }
         Err(_) => "error",
     };
     if let Err(e) = checkpoint::finish(
@@ -259,8 +312,7 @@ pub async fn model_dispatch(
         result.as_ref().ok().map(|(_, s)| s.as_str()),
         status,
         actual,
-        prompt_tokens,
-        completion_tokens,
+        (prompt_tokens, completion_tokens),
         elapsed_ms,
     )
     .await
@@ -320,6 +372,30 @@ pub fn model_saved_key(req: IpcRequest<Profile>) -> Api<bool> {
     // Never send, reveal the secret, or put the service's auth state in the UI.
     Ok(IpcResponse::success(os_key::read(&t).is_ok(), None, None))
 }
+#[tauri::command]
+pub fn model_clear_key(runtime: State<'_, Runtime>, req: IpcRequest<Profile>) -> Api<bool> {
+    if req.v != IPC_PROTOCOL_VERSION {
+        return no("请求版本不匹配。");
+    }
+    let target = match os_key::target(&req.body.profile, &req.body.base_url) {
+        Ok(v) => v,
+        Err(e) => return no(e),
+    };
+    let mut entries = runtime
+        .entries
+        .lock()
+        .map_err(|_| "凭据尚未清除。".to_owned())?;
+    if let Err(e) = os_key::remove(&target) {
+        return no(e);
+    }
+    entries.pending.retain(|_, (_, p)| {
+        os_key::target(&p.input.scope.provider, &p.input.scope.base_url)
+            .ok()
+            .as_ref()
+            != Some(&target)
+    });
+    Ok(IpcResponse::success(true, None, None))
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
@@ -357,5 +433,17 @@ pub async fn model_receipts(
     }
     match sqlx::query_as::<_,LogRow>("SELECT request_id,created_at,model,provider,held,actual,state,scope_sha FROM model_call_receipts_v1 WHERE project=? ORDER BY rowid DESC LIMIT 50").bind(&req.body.project).fetch_all(db).await{
         Ok(rows)=>Ok(IpcResponse::success(rows,None,None)),Err(_)=>no("无法读取本机回执。")
+    }
+}
+
+#[cfg(test)]
+mod s11_acceptance {
+    use super::*;
+    #[test]
+    fn frozen_offline_candidate_denies_all_and_ticket_expiry_is_independent_of_http_timeout() {
+        assert!(GRANTED_ENDPOINTS.is_empty());
+        assert!(current_ticket(Duration::from_secs(299)));
+        assert!(!current_ticket(Duration::from_secs(300)));
+        assert!(!current_ticket(Duration::from_secs(301)));
     }
 }

@@ -8,7 +8,7 @@
     "typecheck": "vue-tsc --noEmit",
     "build": "vite build",
     "test:unit": "vitest run",
-    "test:e2e": "echo \"NOT_RUN: Playwright E2E requires M1 views (ZK-05..ZK-08)\" && exit 0"
+    "test:e2e": "node e2e/workbench.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.1.0",

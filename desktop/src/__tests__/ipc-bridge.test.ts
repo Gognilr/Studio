@@ -109,9 +109,10 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
         reference_audio_bytes: [1, 2, 3, 4],
       },
       operator_confirmed: true,
+      grant:{scope:"audition",keep_playback:false,expires_unix:null},
       operator_name: '管理员',
     });
-    await revokeSpeaker('spk-1');
+    await revokeSpeaker('spk-1',1);
     await storeModelKey('deepseek', 'https://api.deepseek.com/v1', 'sk-test-9999');
     await authorizeOutboundScope({
       source_sha256: 'a'.repeat(64),

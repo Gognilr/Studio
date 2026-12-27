@@ -6,13 +6,14 @@ import { useImportSessionStore } from '../stores/session';
 import { prepare,local,cropForPreview,type Crop,type Quote,type Answer,type Rates,type Suggestion,type ReviewUnit,type ReviewIssue } from '../ipc/modelDispatch';
 import {windows,contextHash,redact} from '../ipc/windowPlan';
 import type { ScopeDraft } from '../ipc/scope';
+const props=defineProps<{area?:'intake'|'review'}>();
 const session=useImportSessionStore(),editor=useEditorStore();
 const rates=ref<Rates>({max_context:0,input_cents_per_million:0,output_cents_per_million:0,effective_date:'',image_cents_each:null});
 const redactText=ref(''),includeImages=ref(true),visionCap=ref(false),maskOn=ref(false);const mask=ref<Crop>({left:0,top:0,width:15,height:15});
 const crop=ref<Crop>({left:0,top:0,width:50,height:50});
 type WindowItem={scope:ScopeDraft;quote:Quote;pages:number[];reviewUnits:ReviewUnit[];answer?:Answer};
 const batch=ref<WindowItem[]>([]),busy=ref(false),notice=ref(''),active=ref(''),done=ref(0);
-const planKind=ref('course_draft'),long=ref(false),perWindow=ref(4),retry=ref(false);
+const planKind=ref(props.area==='review'?'course_review':'course_draft'),long=ref(false),perWindow=ref(4),retry=ref(false);
 const first=computed(()=>batch.value[0]);
 const missing=computed(()=>batch.value.filter(w=>!w.answer));
 const total=computed(()=>missing.value.reduce((n,w)=>n+w.quote.worst_cents,0));
@@ -92,6 +93,22 @@ async function preview(){
     if(fresh())notice.value=e instanceof Error?e.message:'预览失败。';
   }finally{if(fresh())busy.value=false;}
 }
+async function requoteMissing(){
+ if(busy.value||!missing.value.length||session.requiresCloudAuth||session.offlineMode||editor.readOnly)return;
+ const n=epoch;busy.value=true;retry.value=false;
+ try{
+  for(const w of [...missing.value]){
+    if(w.quote.ticket)await local('model_drop_ticket',{ticket:w.quote.ticket});
+    if(n!==epoch||dead)return;
+    w.quote.ticket='';
+    const next=await prepare(w.scope,{project:editor.projectId,revision:editor.activeRevision,seq:editor.draftSeq},rates.value,()=>n===epoch&&!dead,await contextHash(w.pages,editor.units),planKind.value,w.reviewUnits);
+    if(n!==epoch||dead){if(next.ticket)await local('model_drop_ticket',{ticket:next.ticket});return;}
+    w.quote=next;if(next.cached){w.answer=next.cached;targets(next.cached);}
+  }
+  notice.value='仅重新核对缺失页窗，没有发送；请核对新费用后决定。';
+ }catch(e){if(n===epoch)notice.value=e instanceof Error?e.message:'重新报价失败，未发送。';}
+ finally{if(n===epoch)busy.value=false;}
+}
 function targets(a:Answer){for(const s of a.pages)target.value[s.page]=editor.units.find(u=>u.page===s.page&&!u.locked)?.id??'';}
 async function send(){
   if(busy.value||!missing.value.length||budgetExceeded.value||session.requiresCloudAuth||editor.readOnly||session.offlineMode)return;
@@ -108,7 +125,12 @@ async function send(){
   }catch(e){if(n===epoch&&!dead){notice.value=(e instanceof Error?e.message:'发送失败。')+' 已完成页窗保存在本机，请重新预览，仅继续缺失页窗。';for(const w of missing.value){if(w.quote.ticket)void local('model_drop_ticket',{ticket:w.quote.ticket}).catch(()=>{});w.quote.ticket='';}}}
   finally{if(n===epoch&&!dead){busy.value=false;active.value='';}}
 }
-function stop(){discard();notice.value='已停止后续页窗并中止当前网络请求。已完成的页窗可重新预览恢复；已送达的材料无法撤回。';}
+function stop(){
+ epoch++;const id=active.value;
+ for(const w of missing.value){if(w.quote.ticket)void local('model_drop_ticket',{ticket:w.quote.ticket}).catch(()=>{});w.quote.ticket='';}
+ busy.value=false;active.value='';retry.value=false;
+ notice.value=id?'已请求中止。正在发送的页窗是否送达、如何计费待核；尚未开始的后续页窗未发送。':'已停止，未开始的后续页窗未发送。';
+}
 function stageIssue(i:ReviewIssue,a:Answer){
  const u=editor.units.find(u=>u.id===i.unit_key&&u.page===i.page);
  if(!u||editor.readOnly||u.locked||baseUnits.get(u.id)!==u.narration){notice.value='锁定或已变化的讲稿仅可对照。';return;}
@@ -127,7 +149,7 @@ function stage(s:Suggestion,a:Answer){
  <details class="assist"><summary>模型备课与逐页稿</summary>
   <p>先核对范围和费用，再单独确认发送。没有 Key 可照常用本机稿。</p>
   <fieldset :disabled="busy"><legend>从已经确认的材料中再缩小范围</legend>
-   <label>模型任务<select v-model="planKind"><option value="course_draft">逐页备课与简稿</option><option value="draft_plain">更通俗</option><option value="draft_example">加虚构示例</option><option value="draft_concise">精简</option><option value="course_review">二次审稿（将额外发送选中页的现行讲稿）</option><option value="teaching_plan">课程方案、题卡与画面计划</option></select></label>
+   <label>模型任务<select v-model="planKind"><option v-if="area!=='review'" value="course_draft">逐页备课与简稿</option><option v-if="area!=='review'" value="draft_plain">更通俗</option><option v-if="area!=='review'" value="draft_example">加虚构示例</option><option v-if="area!=='review'" value="draft_concise">精简</option><option v-if="area!=='intake'" value="course_review">二次审稿（将额外发送选中页的现行讲稿）</option><option v-if="area!=='review'" value="teaching_plan">课程方案、题卡与画面计划</option></select></label>
    <label><span><input v-model="long" type="checkbox" @change="toPage=long?session.parsedPages:Math.min(24,session.parsedPages)"> 长课分窗并检查已完成项</span></label>
    <label v-if="long">每窗最多页数<input v-model.number="perWindow" type="number" min="1" max="24"></label>
    <label>起始页<input v-model.number="fromPage" type="number" min="1" :max="session.parsedPages"></label>
@@ -163,6 +185,7 @@ function stage(s:Suggestion,a:Answer){
      <p v-for="(v,i) in p.text||[]" :key="i">{{v}}</p><img v-if="p.image" :src="p.image" :alt="'第 '+p.page+' 页实际外发区域'">
     </details>
    </details>
+   <button v-if="missing.some(w=>!w.quote.ticket) && !busy" type="button" @click="requoteMissing">仅重新报价未完成页窗</button>
    <p v-if="budgetExceeded">所选缺失页窗合计超过课程剩余额度或次数，请缩小范围。</p>
    <label v-if="missing.some(w=>w.quote.prior_status)"><input type="checkbox" v-model="retry"> 上次尝试可能已计费。我确认对所选失败页窗重试一次。</label>
    <button v-if="missing.length&&!busy" class="btn-primary" type="button" :disabled="budgetExceeded||missing.some(w=>!w.quote.ticket)" @click="send">{{missing.length===1?'确认发送一次（可能计费）':'确认依次发送 '+missing.length+' 个缺失页窗（可能计费）'}}</button>

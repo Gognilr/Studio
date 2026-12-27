@@ -11,7 +11,7 @@ function fixture(){
   const editor=useEditorStore(),session=useImportSessionStore();
   editor.loadStressFixture(3);
   editor.projectId='project-1'; editor.activeRevision=3; editor.draftSeq=9;
-  session.speakers=[{id:'speaker-1',name:'虚构',role:'虚构',authorized:true,referenceText:'虚构文字',noiseWarning:false,sampleDurationMs:4000,speakerRev:1}];
+  session.speakers=[{id:'speaker-1',name:'虚构',role:'虚构',authorized:true,referenceText:'虚构文字',noiseWarning:false,sampleDurationMs:4000,grant:{scope:'delivery',keep_playback:true,expires_unix:null},speakerRev:1}];
   session.selectedSpeakerId='speaker-1';
   for(const u of editor.units)u.reviewed=true;
   editor.saveState='saved';
@@ -98,9 +98,11 @@ describe('native representative sample',()=>{
    await prod.playNativeCandidate();
    expect(prod.candidateOpened).toBe(true);
    for(const id of ids) prod.toggleNativeScene(id);
-   invoke.mockResolvedValueOnce(ack(true)).mockResolvedValueOnce(ack({job_id:job.job_id,qc_receipt_id:'new-qc',scene_ids:ids,reviewed:true}));
-   expect(await prod.confirmNativeReview('测试审核人',true,true)).toBe(true);
-   expect(prod.canExportNative).toBe(true);
+   // Existing review/playback remains available. It is never authority to sign or export.
+   const calls=invoke.mock.calls.length;
+   expect(await prod.confirmNativeReview('测试审核人',true,true)).toBe(false);
+   expect(prod.canExportNative).toBe(false);
+   expect(invoke.mock.calls.length).toBe(calls);
    expect(session.canSynthesizeVoice).toBe(false);
    expect(await prod.startBackendJob()).toBe(false);
    session.sourceMissing=true;
@@ -127,5 +129,23 @@ describe('native representative sample',()=>{
    expect(editor.hasUnsavedChanges).toBe(true);
    session.selectedSpeakerId=null;
    expect(editor.useAuthorizedNeutralReference(second.id)).toBe(false);
+ });
+});
+
+describe('representative range edit fencing',()=>{
+ beforeEach(()=>{setActivePinia(createPinia());invoke.mockReset();(window as any).__TAURI_INTERNALS__={};});
+ afterEach(()=>{delete (window as any).__TAURI_INTERNALS__;});
+ it('rejects an in-flight A after changing to B then A; even same range needs new receipt',async()=>{
+   const {ids,sample}=fixture(); let finish!:(v:unknown)=>void;
+   invoke.mockImplementationOnce(()=>new Promise(r=>{finish=r}));
+   const p=sample.prepare([ids[0]!]);
+   sample.setExtras([ids[1]!]); sample.setExtras([ids[0]!]);
+   finish(ack({job_id:'old',scene_ids:ids,duration_ms:4000}));
+   expect(await p).toBe(false); expect(sample.playable).toBe(false);
+ });
+ it('rejects a receipt with scenes in the wrong order',async()=>{
+   const {ids,sample}=fixture();
+   invoke.mockResolvedValueOnce(ack({job_id:'unordered',scene_ids:[...ids].reverse(),duration_ms:3000}));
+   expect(await sample.prepare([])).toBe(false);
  });
 });

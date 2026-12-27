@@ -2,6 +2,10 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import type { CourseStage } from '../../ipc/types';
 import { isTauriRuntime } from '../../ipc/client';
+const minusIcon = new URL('../../assets/lucide/minus.svg', import.meta.url).href;
+const squareIcon = new URL('../../assets/lucide/square.svg', import.meta.url).href;
+const copyIcon = new URL('../../assets/lucide/copy.svg', import.meta.url).href;
+const xIcon = new URL('../../assets/lucide/x.svg', import.meta.url).href;
 import BrandMark from './BrandMark.vue';
 
 export interface StepItem {
@@ -25,7 +29,7 @@ const props = defineProps<{
   demoMode: boolean;
   readOnlyStore: boolean;
   projectTitle: string | null;
-  theme?: 'light' | 'dark';
+  evidence?: Record<string,string>;
 }>();
 
 const emit = defineEmits<{
@@ -33,7 +37,7 @@ const emit = defineEmits<{
   selectStep: [step: CourseStage];
   openSpeaker: [trigger: HTMLElement | null];
   openSettings: [trigger: HTMLElement | null];
-  toggleTheme: [];
+
 }>();
 
 const desktopWindow = isTauriRuntime();
@@ -41,6 +45,7 @@ const hasNativeWindowApi =
   desktopWindow &&
   typeof (window as unknown as { __TAURI_INTERNALS__?: { metadata?: unknown } }).__TAURI_INTERNALS__?.metadata !== 'undefined';
 const isMaximized = ref(false);
+const windowNotice = ref('');
 let unlistenResize: (() => void) | null = null;
 
 async function syncMaximizedState() {
@@ -58,7 +63,7 @@ async function minimizeWindow() {
   try {
     const { getCurrentWindow } = await import('@tauri-apps/api/window');
     await getCurrentWindow().minimize();
-  } catch {}
+  } catch { windowNotice.value = '窗口最小化失败，请重试或使用系统窗口菜单。'; }
 }
 
 async function toggleMaximizeWindow() {
@@ -67,7 +72,7 @@ async function toggleMaximizeWindow() {
     const { getCurrentWindow } = await import('@tauri-apps/api/window');
     await getCurrentWindow().toggleMaximize();
     isMaximized.value = await getCurrentWindow().isMaximized();
-  } catch {}
+  } catch { windowNotice.value = '窗口最大化或还原失败，请重试或使用系统窗口菜单。'; }
 }
 
 async function closeWindow() {
@@ -75,7 +80,7 @@ async function closeWindow() {
   try {
     const { getCurrentWindow } = await import('@tauri-apps/api/window');
     await getCurrentWindow().close();
-  } catch {}
+  } catch { windowNotice.value = '窗口关闭失败，请重试或使用系统窗口菜单。'; }
 }
 
 function handleHeaderDblClick(e: MouseEvent) {
@@ -102,7 +107,7 @@ onBeforeUnmount(() => {
 
 function stepStatus(step: StepItem): 'active' | 'done' | 'locked' | 'available' {
   if (!props.inStartView && props.activeStep === step.id) return 'active';
-  if (step.index < props.maxUnlockedIndex) return 'done';
+  if (['已导入','已核对','可播放','有候选','主审已确认'].includes(props.evidence?.[step.id] ?? '')) return 'done';
   if (step.index <= props.maxUnlockedIndex) return 'available';
   return 'locked';
 }
@@ -134,7 +139,7 @@ function handleStepClick(step: StepItem) {
       </button>
     </div>
 
-    <nav class="step-nav" aria-label="五步制作进度">
+    <nav v-if="!inStartView" class="step-nav" aria-label="五步制作进度">
       <ol class="step-list">
         <li v-for="step in STUDIO_STEPS" :key="step.id" class="step-item">
           <button
@@ -142,11 +147,12 @@ function handleStepClick(step: StepItem) {
             class="step-btn"
             :class="stepStatus(step)"
             :disabled="inStartView || step.index > maxUnlockedIndex"
+            :title="step.label + '：' + (evidence?.[step.id] || '待处理')"
             :aria-current="!inStartView && activeStep === step.id ? 'step' : undefined"
             @click="handleStepClick(step)"
           >
             <span class="step-circle tabular-nums">{{ step.index }}</span>
-            <span class="step-label">{{ step.label }}</span>
+            <span class="step-label">{{ step.label }}</span><small class="step-evidence">{{ evidence?.[step.id] }}</small>
           </button>
         </li>
       </ol>
@@ -183,9 +189,7 @@ function handleStepClick(step: StepItem) {
           aria-label="最小化窗口"
           @click="minimizeWindow"
         >
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-            <path d="M2 6h8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-          </svg>
+          <img :src="minusIcon" alt="" width="14" height="14" />
         </button>
         <button
           type="button"
@@ -194,13 +198,7 @@ function handleStepClick(step: StepItem) {
           :aria-label="isMaximized ? '还原窗口' : '最大化窗口'"
           @click="toggleMaximizeWindow"
         >
-          <svg v-if="!isMaximized" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-            <rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2" stroke="currentColor" stroke-width="1.3" />
-          </svg>
-          <svg v-else width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-            <rect x="2" y="3.6" width="6.2" height="6.2" rx="1" stroke="currentColor" stroke-width="1.25" />
-            <path d="M3.8 3.6V2.6c0-.44.36-.8.8-.8h4.8c.44 0 .8.36.8.8v4.8c0 .44-.36.8-.8.8h-1.2" stroke="currentColor" stroke-width="1.25" />
-          </svg>
+          <img :src="isMaximized ? copyIcon : squareIcon" alt="" width="14" height="14" />
         </button>
         <button
           type="button"
@@ -209,12 +207,11 @@ function handleStepClick(step: StepItem) {
           aria-label="关闭窗口"
           @click="closeWindow"
         >
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-            <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-          </svg>
+          <img :src="xIcon" alt="" width="14" height="14" />
         </button>
       </div>
     </div>
+    <span v-if="windowNotice" class="window-note" role="alert">{{ windowNotice }}</span>
   </header>
 </template>
 
@@ -371,39 +368,12 @@ function handleStepClick(step: StepItem) {
   color: #ffffff;
 }
 
-@media (max-width: 1150px) {
-  .step-header {
-    grid-template-columns: minmax(0, 1fr) auto;
-    row-gap: 0;
-    padding-bottom: 0;
-  }
-  .header-right {
-    grid-column: 2;
-    grid-row: 1;
-  }
-  .step-nav {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    justify-self: stretch;
-    margin-top: 6px;
-    margin-inline: calc(var(--window-gutter) * -1);
-    padding: 7px var(--window-gutter) 8px;
-    border-top: 1px solid var(--border-subtle);
-  }
-  .step-list {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    width: 100%;
-  }
-}
-@media (max-height: 730px) {
-  .step-header { min-height: 52px; padding-block: 4px; }
-  .brand-home-btn { height: 40px; }
-  .step-btn { min-height: 32px; }
-}
-@media (max-width: 720px) {
-  .step-nav { overflow-x: auto; }
-  .step-list { min-width: 520px; }
-  .header-right { gap: 6px; }
-}
+/* One chrome row; keep longer labels available to keyboard users via title. */
+.step-header { position:relative;display:flex;min-height:44px;gap:12px;padding:2px 12px; }
+.header-left {flex:1;min-width:0}.brand-home-btn{height:36px}.step-nav{min-width:0}.header-right{margin-left:auto;flex-shrink:0}.step-btn{min-height:32px;padding:2px 5px}
+.step-evidence{font-size:11px;color:var(--text-muted)}.step-btn.active .step-evidence {color:inherit}
+.window-note{position:absolute;right:8px;top:100%;background:var(--surface-panel);border:1px solid var(--status-block);z-index:10}
+@media(max-width:1199px){.step-evidence{position:absolute;clip-path:inset(50%)}.step-header{gap:6px}}
+@media(max-width:820px){.step-circle{display:none}.step-header{padding-inline:4px}.header-right{gap:3px}.brand-home-btn{gap:3px}}
+@media(max-width:680px){.step-label{font-size:0}.step-circle{display:inline-flex}.header-left{min-width:45px}.brand-text{display:none}}
 </style>

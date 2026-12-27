@@ -50,18 +50,23 @@ export function validBox(b: Box | null): b is Box {
     b[0]+b[2]<=1920 && b[1]+b[3]<=1080;
 }
 function once(text:string,term:string) { return term.trim()!=='' && text.indexOf(term)>=0 && text.indexOf(term)===text.lastIndexOf(term); }
+export function quizProblem(question:string, options:string[], answer:string, takeaway:string, seconds:number, narration:string) {
+  const valid=(s:string)=>!!s.trim() && [...s].length<=1000 && !/[\x00-\x09\x0b-\x1f\x7f-\x9f]/u.test(s);
+  if(!valid(question)||options.length<2||options.length>12||options.some(o=>!valid(o))||
+     new Set(options.map(o=>o.trim())).size!==options.length) return '题干和选项各最多 1000 字，须有 2 至 12 个不同选项。';
+  if(!options.includes(answer)) return '请从当前选项中重新选择正确答案。';
+  if(takeaway && !valid(takeaway)) return '小结最多 1000 字。';
+  if(!Number.isInteger(seconds)||seconds<0||seconds>120) return '思考留白应为 0 到 120 秒的整数。';
+  if(narration.includes(answer)||question.includes(answer)||/(?:正确答案|答案(?:是|为|[：:])|正确选项(?:是|为|[：:]))\s*[^？?\s]/u.test(narration+' '+question))return '问题画面或问题旁白可能提前揭示答案，请分到讲评段。';
+  return '';
+}
 export function validateEdition(plan:TeachingProposal,group:Group,edits:Edition[]):string {
   const first=plan.units[group.key], lead=edits[group.key];
   if(!first || !lead) return '没有可采纳的语段。';
   if(first.kind==='question' || first.kind==='answer'){
     if(first.kind!=='question'||group.indices.length!==2||plan.units[group.indices[1]!]!.kind!=='answer') return '问题与讲评没有配对，不可写入。';
-    if(!lead.question.trim()||lead.question.length>2000||lead.options.length<2||
-       lead.options.some(o=>!o.trim()||o.length>2000)||new Set(lead.options.map(x=>x.trim())).size!==lead.options.length)
-       return '请填写题干和至少两个互不相同的选项。';
-    if(!lead.options.includes(lead.answer)) return '请从当前选项中重新选择正确答案。';
-    if(!Number.isInteger(lead.thinkSeconds)||lead.thinkSeconds<0||lead.thinkSeconds>120) return '思考留白应为 0 到 120 秒的整数。';
-    if(lead.narration.includes(lead.answer)||lead.question.includes(lead.answer)||
-       /(?:正确答案|答案(?:是|为|[：:])|正确选项(?:是|为|[：:]))\s*[^？?\s]/u.test(lead.narration+' '+lead.question))return '问题画面或问题旁白可能提前揭示答案，请分到讲评段。';
+    if(group.indices.some(i=>plan.units[i]?.chapter!==first.chapter))return '问题与讲评不能跨章。';
+    const defect=quizProblem(lead.question,lead.options,lead.answer,lead.takeaway,lead.thinkSeconds,lead.narration); if(defect)return defect;
   }
   for(const i of group.indices){
     const u=plan.units[i], e=edits[i]; if(!u||!e||!e.narration.trim())return '请填写旁白。';

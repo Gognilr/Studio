@@ -10,6 +10,7 @@ use studio_store::{atomic_write, ProjectSummary, StoreError, StudioStore};
 
 pub mod images;
 pub mod migration;
+pub mod page_pack;
 
 const MIB: u64 = 1024 * 1024;
 const MAX_WORKSPACE: u64 = 2 * MIB;
@@ -50,6 +51,9 @@ pub struct Workspace {
     last_step: String,
     teaching_style: String,
     reviewed_ids: Vec<String>,
+    // Evidence of the exact source/reading reviewed; the ID alone is not evidence.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    review_bindings: BTreeMap<String, String>,
     // Optional local provenance, never an approval or a model credential.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_sources: BTreeMap<String, String>,
@@ -213,6 +217,57 @@ fn restore_deck(
 }
 
 impl Workspace {
+    fn review_binding(
+        &self,
+        id: &str,
+        rev: u32,
+        seq: u32,
+        draft: &DraftCourse,
+        u: &studio_domain::DraftUnit,
+    ) -> String {
+        serde_json::json!([
+            id,
+            rev,
+            seq,
+            draft.source_sha256,
+            self.source_slug,
+            u.id,
+            u.page,
+            u.narration,
+            u.tts_input
+        ])
+        .to_string()
+    }
+
+    fn bound_ids(&self, id: &str, rev: u32, seq: u32, draft: &DraftCourse) -> BTreeSet<String> {
+        draft
+            .units
+            .iter()
+            .filter(|u| {
+                self.review_bindings.get(&u.id)
+                    == Some(&self.review_binding(id, rev, seq, draft, u))
+            })
+            .map(|u| u.id.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_test_reviews(
+        mut self,
+        id: &str,
+        rev: u32,
+        seq: u32,
+        draft: &DraftCourse,
+    ) -> Self {
+        for u in &draft.units {
+            if self.reviewed_ids.contains(&u.id) {
+                self.review_bindings
+                    .insert(u.id.clone(), self.review_binding(id, rev, seq, draft, u));
+            }
+        }
+        self
+    }
+
     fn matches(&self, draft: &DraftCourse) -> bool {
         let units: BTreeMap<&str, u32> = draft
             .units
@@ -260,7 +315,9 @@ impl Workspace {
                     && a.kind
                         .as_deref()
                         .is_none_or(|s| matches!(s, "circle" | "underline" | "highlight" | "arrow"))
-                    && a.coordinate_space.as_deref().is_none_or(|v| v == "image-v1")
+                    && a.coordinate_space
+                        .as_deref()
+                        .is_none_or(|v| v == "image-v1")
                     && [a.x, a.y, a.w, a.h].iter().all(|v| (0.0..=1.0).contains(v))
             })
     }
@@ -275,7 +332,14 @@ fn load_workspace(
 ) -> Option<Workspace> {
     let dir = revision_dir(store, id, rev)?;
     let bytes = bounded_read(&dir, &format!("editor.seq{seq}.json"), MAX_WORKSPACE)?;
-    let file: WorkspaceFile = serde_json::from_slice(&bytes).ok()?;
+    let mut file: WorkspaceFile = serde_json::from_slice(&bytes).ok()?;
+    let bound = file.workspace.bound_ids(id, rev, seq, draft);
+    file.workspace
+        .reviewed_ids
+        .retain(|unit| bound.contains(unit));
+    file.workspace
+        .review_bindings
+        .retain(|unit, _| bound.contains(unit));
     (file.project_id == id
         && file.revision == rev
         && file.seq == seq
@@ -322,6 +386,7 @@ pub(crate) async fn render_snapshot(
     Ok((draft, workspace, hash))
 }
 
+#[cfg(test)]
 pub(crate) fn render_images(
     root: &Path,
     workspace: &Workspace,
@@ -375,7 +440,14 @@ pub async fn open(store: &StudioStore, req: IpcRequest<OpenBody>) -> IpcResponse
         Ok(editable) => !editable,
         Err(e) => return error(e),
     };
-    let workspace = load_workspace(store, id, rev, seq, &draft);
+    let mut workspace = load_workspace(store, id, rev, seq, &draft);
+    // The saved cursor is view state only: never merge it into render_snapshot.
+    if let (Some(w), Some(dir)) = (workspace.as_mut(), revision_dir(store, id, rev)) {
+        if let Some((step, unit)) = saved_cursor(&dir, seq, &draft) {
+            w.last_step = step;
+            w.last_unit = unit;
+        }
+    }
     let deck = workspace
         .as_ref()
         .and_then(|w| restore_deck(store.data_root(), w, &draft));
@@ -396,8 +468,144 @@ pub async fn open(store: &StudioStore, req: IpcRequest<OpenBody>) -> IpcResponse
     )
 }
 
+fn saved_cursor(
+    dir: &std::path::Path,
+    seq: u32,
+    draft: &DraftCourse,
+) -> Option<(String, Option<String>)> {
+    let (step, unit) = serde_json::from_slice::<(String, Option<String>)>(&bounded_read(
+        dir,
+        &format!("cursor.seq{seq}.json"),
+        1024,
+    )?)
+    .ok()?;
+    (matches!(step.as_str(), "intake" | "script")
+        && unit
+            .as_ref()
+            .is_none_or(|u| draft.units.iter().any(|d| d.id == *u)))
+    .then_some((step, unit))
+}
+
+// The list is a navigation index, never a review or media authorization. Update it
+// only for the still-active committed context, without touching its edit timestamp.
+async fn index_cursor(
+    store: &StudioStore,
+    id: &str,
+    rev: u32,
+    seq: u32,
+    step: &str,
+    unit: Option<&str>,
+) -> IpcResponse<u32> {
+    let exact=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM projects p JOIN revisions r ON p.id=r.project_id AND p.active_rev=r.rev WHERE p.id=? AND p.active_rev=? AND r.draft_seq=? AND p.archived_at IS NULL AND r.state='draft' AND p.last_step=? AND p.last_unit IS ?)").bind(id).bind(rev).bind(seq).bind(step).bind(unit).fetch_one(store.pool()).await;
+    match exact {
+        Ok(true) => return IpcResponse::success(seq, Some(rev), Some(seq)),
+        Err(e) => {
+            return IpcResponse::failure(
+                "WORKSPACE_SAVE_FAILED",
+                format!("项目库恢复位置未确认：{e}"),
+                true,
+                None,
+            )
+        }
+        Ok(false) => (),
+    }
+    let indexed=sqlx::query("UPDATE projects SET last_step=?, last_unit=? WHERE id=? AND active_rev=? AND archived_at IS NULL AND EXISTS(SELECT 1 FROM revisions WHERE project_id=? AND rev=? AND draft_seq=? AND state='draft')")
+        .bind(step).bind(unit).bind(id).bind(rev).bind(id).bind(rev).bind(seq).execute(store.pool()).await;
+    match indexed {
+        Ok(row) if row.rows_affected() == 1 => IpcResponse::success(seq, Some(rev), Some(seq)),
+        Ok(_) => IpcResponse::failure(
+            "REVISION_CONFLICT",
+            "恢复位置对应的稿件已变化，请重新打开。",
+            false,
+            None,
+        ),
+        Err(e) => IpcResponse::failure(
+            "WORKSPACE_SAVE_FAILED",
+            format!("项目库恢复位置未确认：{e}"),
+            true,
+            None,
+        ),
+    }
+}
+
 // A second receipt keeps draft_save's contract intact. The editor only displays
 // "saved" after BOTH acknowledgements. A crash between them reopens unreviewed.
+pub async fn confirm_workspace(
+    store: &StudioStore,
+    req: IpcRequest<Workspace>,
+) -> IpcResponse<u32> {
+    let (Some(id), Some(rev), Some(seq)) =
+        (req.project_id.as_deref(), req.base_revision, req.draft_seq)
+    else {
+        return IpcResponse::failure("MISSING_VERSION_LOCK", "缺少项目、版本或序号", false, None);
+    };
+    if req.v != IPC_PROTOCOL_VERSION || !valid_id(id) {
+        return IpcResponse::failure("INVALID_PROJECT", "项目标识或协议无效", false, None);
+    }
+    match store.is_editable_revision(id, rev).await {
+        Ok(true) => (),
+        Ok(false) => {
+            return IpcResponse::failure("READ_ONLY_STORE", "项目已冻结、归档或切换", false, None)
+        }
+        Err(e) => return error(e),
+    }
+    let (draft, current) = match store.load_verified_draft(id, rev).await {
+        Ok(d) => d,
+        Err(e) => return error(e),
+    };
+    if current != seq {
+        return IpcResponse::failure("REVISION_CONFLICT", "另一窗口已保存更新的稿件", false, None);
+    }
+    let Some(mut stored) = load_workspace(store, id, rev, seq, &draft) else {
+        return IpcResponse::failure(
+            "WORKSPACE_SAVE_FAILED",
+            "已存编排记录缺失或不完整，请重新打开",
+            false,
+            None,
+        );
+    };
+    if !req.body.matches(&draft) {
+        return IpcResponse::failure(
+            "WORKSPACE_SAVE_FAILED",
+            "恢复位置与当前课程不符",
+            false,
+            None,
+        );
+    }
+    // A cursor is UI navigation, never media/proof input. Keep the production sidecar immutable.
+    stored.last_unit = req.body.last_unit.clone();
+    stored.last_step = req.body.last_step.clone();
+    let mut requested = req.body;
+    requested.review_bindings = stored.review_bindings.clone();
+    if serde_json::to_value(&stored).ok() != serde_json::to_value(&requested).ok() {
+        return IpcResponse::failure(
+            "REVISION_CONFLICT",
+            "本机已保存的编排与当前窗口不一致",
+            false,
+            None,
+        );
+    }
+    if let Some(dir) = revision_dir(store, id, rev) {
+        let name = format!("cursor.seq{seq}.json");
+        let bytes =
+            serde_json::to_vec(&(stored.last_step.as_str(), &stored.last_unit)).unwrap_or_default();
+        if !bytes.is_empty() && bounded_read(&dir, &name, 1024).as_deref() != Some(&bytes) {
+            if let Err(e) = atomic_write(&dir.join(name), &bytes) {
+                return error(e);
+            }
+        }
+    }
+    index_cursor(
+        store,
+        id,
+        rev,
+        seq,
+        &stored.last_step,
+        stored.last_unit.as_deref(),
+    )
+    .await
+}
+
 pub async fn save_workspace(store: &StudioStore, req: IpcRequest<Workspace>) -> IpcResponse<u32> {
     let (Some(id), Some(rev), Some(seq)) = (
         req.project_id
@@ -422,7 +630,15 @@ pub async fn save_workspace(store: &StudioStore, req: IpcRequest<Workspace>) -> 
     if current != seq {
         return IpcResponse::failure("REVISION_CONFLICT", "已有更高序号的讲稿", false, None);
     }
+    let cursor = (req.body.last_step.clone(), req.body.last_unit.clone());
     let write = || -> Result<(), String> {
+        let reviewed: BTreeSet<_> = req.body.reviewed_ids.iter().cloned().collect();
+        if reviewed.len() != req.body.reviewed_ids.len()
+            || req.body.review_bindings.len() != reviewed.len()
+            || req.body.bound_ids(id, rev, seq, &draft) != reviewed
+        {
+            return Err("本段核对记录与项目、版本、原稿或实际读法不匹配；请重新核对。".into());
+        }
         if !req.body.matches(&draft) {
             return Err("编排状态与当前草稿不匹配".into());
         }
@@ -439,10 +655,34 @@ pub async fn save_workspace(store: &StudioStore, req: IpcRequest<Workspace>) -> 
         if bytes.len() as u64 > MAX_WORKSPACE {
             return Err("编排状态超出大小限制".into());
         }
-        atomic_write(&dir.join(format!("editor.seq{seq}.json")), &bytes).map_err(|e| e.to_string())
+        // Publish once for this seq; a slow second window cannot silently replace a newer workspace.
+        use std::io::Write;
+        let path = dir.join(format!("editor.seq{seq}.json"));
+        let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+        temp.write_all(&bytes)
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|e| e.to_string())?;
+        match temp.persist_noclobber(&path) {
+            Ok(_) => Ok(()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if bounded_read(&dir, &format!("editor.seq{seq}.json"), MAX_WORKSPACE).as_deref()
+                    == Some(bytes.as_slice())
+                {
+                    Ok(())
+                } else {
+                    Err("同序号已有不同的编排记录；请重新打开项目。".into())
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        }
     };
     match write() {
-        Ok(()) => IpcResponse::success(seq, Some(rev), Some(seq)),
+        Ok(()) => {
+            let effective = revision_dir(store, id, rev)
+                .and_then(|dir| saved_cursor(&dir, seq, &draft))
+                .unwrap_or(cursor);
+            index_cursor(store, id, rev, seq, &effective.0, effective.1.as_deref()).await
+        }
         Err(e) => IpcResponse::failure("WORKSPACE_SAVE_FAILED", e, true, None),
     }
 }
@@ -616,6 +856,32 @@ mod tests {
             save_workspace(&store, request(id, 1, workspace())).await,
             "REVISION_CONFLICT",
         );
+        // Neither a raw historical ID, a wrong unit/source, nor a former revision/seq is proof.
+        for invalid_proof in [
+            workspace(),
+            workspace().bind_test_reviews("another-project", 1, 2, &draft),
+            workspace().bind_test_reviews(id, 2, 2, &draft),
+            workspace().bind_test_reviews(id, 1, 1, &draft),
+        ] {
+            failure(
+                save_workspace(&store, request(id, 2, invalid_proof)).await,
+                "WORKSPACE_SAVE_FAILED",
+            );
+        }
+        let mut wrong_reading = draft.clone();
+        wrong_reading.units[0].tts_input = Some("错误读法".to_string());
+        failure(
+            save_workspace(
+                &store,
+                request(
+                    id,
+                    2,
+                    workspace().bind_test_reviews(id, 1, 2, &wrong_reading),
+                ),
+            )
+            .await,
+            "WORKSPACE_SAVE_FAILED",
+        );
         let mut invalid = workspace();
         invalid.reviewed_ids.push("another-course".into());
         failure(
@@ -623,7 +889,90 @@ mod tests {
             "WORKSPACE_SAVE_FAILED",
         );
         assert_eq!(
-            ok(save_workspace(&store, request(id, 2, workspace())).await, 2),
+            ok(
+                save_workspace(
+                    &store,
+                    request(id, 2, workspace().bind_test_reviews(id, 1, 2, &draft))
+                )
+                .await,
+                2
+            ),
+            2
+        );
+        let listed = store.list_projects(false).await.unwrap().pop().unwrap();
+        assert_eq!(listed.last_step, workspace().last_step);
+        assert_eq!(listed.last_unit, workspace().last_unit);
+        let receipt_path = revision_dir(&store, id, 1)
+            .unwrap()
+            .join("editor.seq2.json");
+        let original = std::fs::read(&receipt_path).unwrap();
+        let (_, _, media_before) = render_snapshot(&store, id, 1, 2).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                ok(
+                    confirm_workspace(&store, request(id, 2, workspace())).await,
+                    2
+                ),
+                2
+            );
+        }
+        let mut cursor = workspace();
+        cursor.last_unit = None;
+        cursor.last_step = "intake".into();
+        assert_eq!(
+            ok(confirm_workspace(&store, request(id, 2, cursor)).await, 2),
+            2
+        );
+        let indexed = store.list_projects(false).await.unwrap().pop().unwrap();
+        assert_eq!(indexed.last_step, "intake");
+        assert_eq!(indexed.last_unit, None);
+        assert_eq!(indexed.updated_at, listed.updated_at);
+        let resumed = ok(open(&store, request(id, 0, OpenBody {})).await, 2);
+        assert_eq!(resumed.project.last_step, "intake");
+        assert_eq!(resumed.project.last_unit, None);
+        assert_eq!(
+            render_snapshot(&store, id, 1, 2).await.unwrap().2,
+            media_before
+        );
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), original);
+        failure(
+            confirm_workspace(&store, request(id, 1, workspace())).await,
+            "REVISION_CONFLICT",
+        );
+        // The first native write may have succeeded before the caller received its ack.
+        assert_eq!(
+            ok(
+                save_workspace(
+                    &store,
+                    request(id, 2, workspace().bind_test_reviews(id, 1, 2, &draft))
+                )
+                .await,
+                2
+            ),
+            2
+        );
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), original);
+        let repeated = store.list_projects(false).await.unwrap().pop().unwrap();
+        assert_eq!(
+            (repeated.last_step, repeated.last_unit),
+            ("intake".into(), None)
+        );
+        // A legacy receipt may supply placement, but not stale proof or eligibility.
+        let mut legacy: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        legacy["workspace"]
+            .as_object_mut()
+            .unwrap()
+            .remove("review_bindings");
+        std::fs::write(&receipt_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let old = ok(open(&store, request(id, 0, OpenBody {})).await, 2);
+        assert!(old.deck.is_some() && old.workspace.unwrap().reviewed_ids.is_empty());
+        assert!(render_snapshot(&store, id, 1, 2).await.is_err());
+        std::fs::write(&receipt_path, &original).unwrap();
+        assert_eq!(
+            ok(
+                confirm_workspace(&store, request(id, 2, workspace())).await,
+                2
+            ),
             2
         );
         close_fixture_store(store).await;
@@ -745,15 +1094,90 @@ mod tests {
         assert_eq!(parsed.slides[1].source_notes, "FIRST NOTES");
         assert!(!parsed.slides[0].missing_image);
         assert!(parsed.slides[1].missing_image);
-        assert!(parsed.slides.iter().all(|slide| slide.has_staticized_animation));
+        assert!(parsed
+            .slides
+            .iter()
+            .all(|slide| slide.has_staticized_animation));
         let dir = deck_dir(&root, "deck-test").unwrap();
         let first = BTreeSet::from([1u32]);
         let second = BTreeSet::from([2u32]);
         // Native verified static frame can be rendered even if another animated
         // page is missing or corrupt; entire course or that missing page fail.
         assert!(images::production_images(&dir, &parsed, &BTreeMap::new(), Some(&first)).is_ok());
-        assert!(images::production_images(&dir, &parsed, &BTreeMap::new(), Some(&second)).unwrap_err().contains("第 2 页"));
-        assert!(images::production_images(&dir, &parsed, &BTreeMap::new(), None).unwrap_err().contains("第 2 页"));
+        assert!(
+            images::production_images(&dir, &parsed, &BTreeMap::new(), Some(&second))
+                .unwrap_err()
+                .contains("第 2 页")
+        );
+        assert!(
+            images::production_images(&dir, &parsed, &BTreeMap::new(), None)
+                .unwrap_err()
+                .contains("第 2 页")
+        );
+        // An intact PNG is not proof that it belongs to this logical slide.
+        let original = dir.join("slides/slide_001.png");
+        std::fs::write(&original, decode_base64_std(STANDARD).unwrap()).unwrap();
+        let mut reopened = checked_deck(&dir, &sha).unwrap();
+        images::attach(&dir, &mut reopened, &BTreeMap::new());
+        assert!(reopened.slides[0].missing_image);
+        assert!(reopened.slides[0].image_data_url.is_none());
+        assert!(images::production_images(&dir, &parsed, &BTreeMap::new(), Some(&first)).is_err());
+        std::fs::write(&original, decode_base64_std(WIDE).unwrap()).unwrap();
+        images::attach(&dir, &mut reopened, &BTreeMap::new());
+        assert!(!reopened.slides[0].missing_image);
+        #[cfg(windows)]
+        {
+            // Stamp proof during a second, complete synthetic COM import. Do not
+            // mint proof for the reopened first import or manually chosen images.
+            let full = |slug: &str| {
+                request(
+                    "",
+                    0,
+                    DeckImportBytesBody {
+                        file_name: "虚构.pptx".into(),
+                        project_slug: slug.to_owned(),
+                        bytes_base64: encode_base64_std(&src),
+                    },
+                )
+            };
+            let IpcResponse::Ok { .. } = import_deck(&root, full("deck-full"), |dir, _| {
+                std::fs::create_dir(dir.join("slides")).unwrap();
+                for (name, data) in [("slide_001.png", WIDE), ("slide_002.png", STANDARD)] {
+                    std::fs::write(
+                        dir.join("slides").join(name),
+                        decode_base64_std(data).unwrap(),
+                    )
+                    .unwrap();
+                }
+            }) else {
+                panic!("full synthetic import failed");
+            };
+            let query = |slug: &str| {
+                serde_json::from_value(json!({"source_slug":slug,"source_sha256":sha})).unwrap()
+            };
+            let rawpack = page_pack::export(&root, query("deck-full")).unwrap();
+            assert!(page_pack::export(&root, query("deck-test")).is_err());
+            let import_pack = |pack: &str, digest: &str| {
+                page_pack::import(
+                    &root,
+                    serde_json::from_value(
+                        json!({"pack":pack,"source_slug":"deck-test","source_sha256":digest}),
+                    )
+                    .unwrap(),
+                )
+            };
+            assert!(import_pack(&rawpack, &"0".repeat(64)).is_err());
+            let mut tampered = decode_base64_std(&rawpack).unwrap();
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(import_pack(&encode_base64_std(&tampered), &sha).is_err());
+            let a = import_pack(&rawpack, &sha).unwrap();
+            assert_eq!(a.len(), 2);
+            assert_eq!((a[0].page, a[0].slide_id), (1, 822));
+            assert_eq!((a[1].page, a[1].slide_id), (2, 263));
+            let restored: BTreeMap<_, _> = a.iter().map(|a| (a.page, a.sha.clone())).collect();
+            assert!(images::production_images(&dir, &parsed, &restored, None).is_ok());
+            assert!(images::production_images(&dir, &parsed, &BTreeMap::new(), None).is_err());
+        }
         let image = |id: u32, page: u32, b64: &str, source: &str| {
             serde_json::from_value(json!({
             "source_slug":"deck-test", "source_sha256":source, "page":page, "slide_id":id, "bytes_base64":b64
@@ -790,7 +1214,7 @@ mod tests {
                     ProjectCreateBody {
                         title: draft.title.clone(),
                         source_sha256: sha.clone(),
-                        draft,
+                        draft: draft.clone(),
                     },
                 ),
             )
@@ -799,7 +1223,7 @@ mod tests {
             1,
         );
         let id = &project.id;
-        let mut selected = workspace();
+        let mut selected = workspace().bind_test_reviews(id, 1, 1, &draft);
         selected.slide_images.insert(1, png.sha256.clone());
         failure(
             save_workspace(&store, request(id, 1, selected.clone())).await,
@@ -837,7 +1261,8 @@ mod tests {
         let images = render_images(&root, &selected, &restored.draft).unwrap();
         assert_eq!(images[&1], decode_base64_std(WIDE).unwrap());
         assert_eq!(images[&2], decode_base64_std(STANDARD).unwrap());
-        let only = render_selected_images(&root, &selected, &restored.draft, Some(&second)).unwrap();
+        let only =
+            render_selected_images(&root, &selected, &restored.draft, Some(&second)).unwrap();
         assert_eq!(only.keys().copied().collect::<Vec<_>>(), vec![2]);
         let ordinary = dir.join("slides/slide_001.png");
         std::fs::write(&ordinary, decode_base64_std(STANDARD).unwrap()).unwrap();

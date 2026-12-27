@@ -147,6 +147,7 @@ impl Render {
         &self,
         tokens: &FileRefRegistry,
         body: &ExportDeliverBody,
+        publish: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
     ) -> Option<ExportDeliverResult> {
         if body.qc_receipt_id != self.machine.receipt_id {
             return None;
@@ -161,19 +162,29 @@ impl Render {
         if !target.is_dir() || target.canonicalize().ok()? != target {
             return None;
         }
-        let (target_dir, index) = deliver_bundle(&ExportRequest {
-            plan: self.plan.clone(),
-            source_files: self.files.clone(),
-            bundle_name: body.bundle_name.clone(),
-            output_parent_dir: target,
-            collision_policy: body.collision_policy,
-            confirmed_index_sha256: body.confirmed_index_sha256.clone(),
-            machine_review: self.machine.clone(),
-            primary_review: self.primary.clone()?,
-        })
+        let payload_bytes = self
+            .files
+            .iter()
+            .try_fold(0u64, |n, (_, p)| n.checked_add(p.metadata().ok()?.len()))?;
+        let _destination_reservation =
+            crate::volume_budget::Lease::take(&target, payload_bytes.checked_add(1024 * 1024)?)
+                .ok()?;
+        let (target_dir, index) = studio_export::deliver_bundle_guarded(
+            &ExportRequest {
+                plan: self.plan.clone(),
+                source_files: self.files.clone(),
+                bundle_name: body.bundle_name.clone(),
+                output_parent_dir: target,
+                collision_policy: body.collision_policy,
+                confirmed_index_sha256: body.confirmed_index_sha256.clone(),
+                machine_review: self.machine.clone(),
+                primary_review: self.primary.clone()?,
+            },
+            publish,
+        )
         .ok()?;
         Some(ExportDeliverResult {
-            history_recorded:false,
+            history_recorded: false,
             target_dir: target_dir.to_string_lossy().into_owned(),
             index,
         })
@@ -224,11 +235,12 @@ pub async fn recheck(
     }
 }
 
-pub async fn export(
+pub async fn export_guarded(
     jobs: &JobManager,
     receipts: &NativeReceipts,
     tokens: &FileRefRegistry,
     req: IpcRequest<ExportDeliverBody>,
+    publish: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
 ) -> IpcResponse<ExportDeliverResult> {
     let job = &req.body.job_id;
     let Some((id, rev, seq)) = current(jobs, &req, job).await else {
@@ -249,7 +261,7 @@ pub async fn export(
             None,
         );
     }
-    match render.deliver(tokens, &req.body) {
+    match render.deliver(tokens, &req.body, publish) {
         Some(result) => IpcResponse::success(result, Some(rev), Some(seq)),
         None => IpcResponse::failure(
             "EXPORT_BLOCKED",
@@ -353,7 +365,7 @@ mod tests {
                 60,
             )
             .unwrap();
-        let out = export(
+        let out = export_guarded(
             &jobs,
             &native,
             &tokens,
@@ -368,11 +380,17 @@ mod tests {
                     qc_receipt_id: "forged".into(),
                 },
             ),
+            |a, b| std::fs::rename(a, b),
         )
         .await;
         assert!(matches!(out,IpcResponse::Err{error,..} if error.code=="FULL_RENDER_UNAVAILABLE"));
         assert!(!root.join("must-not-exist").exists());
-        store.save_draft(id, 1, 1, &draft).await.unwrap();
+        // A no-op save retains the existing stream; only a true content change retires it.
+        assert_eq!(store.save_draft(id, 1, 1, &draft).await.unwrap(), 1);
+        assert!(matches!(events(&jobs, get()).await, IpcResponse::Ok { .. }));
+        let mut changed = draft.clone();
+        changed.units[0].narration.push_str(" (updated)");
+        assert_eq!(store.save_draft(id, 1, 1, &changed).await.unwrap(), 2);
         assert!(
             matches!(events(&jobs,get()).await,IpcResponse::Err{error,..} if error.code=="REVISION_CONFLICT")
         );

@@ -205,6 +205,232 @@ pub fn plan_offline_units(
     Ok(pieces)
 }
 
+/// Project original Unicode-scalar boundaries onto verified display-text boundaries.
+pub struct CourseTextPlan {
+    pub units: Vec<OfflineUnit>,
+    pub boundaries: Vec<usize>,
+}
+impl CourseTextPlan {
+    pub fn original_times(&self, verified: &[u64]) -> Result<Vec<u64>, String> {
+        if self
+            .boundaries
+            .last()
+            .copied()
+            .and_then(|v| v.checked_add(1))
+            != Some(verified.len())
+            || verified.windows(2).any(|t| t[0] > t[1])
+        {
+            return Err("字幕字符时间与原稿段落不符".into());
+        }
+        self.boundaries
+            .iter()
+            .map(|&i| {
+                verified
+                    .get(i)
+                    .copied()
+                    .ok_or_else(|| "字幕原文位置超界".into())
+            })
+            .collect()
+    }
+}
+// Spell only unambiguous, isolated single-digit page ordinals and minute counts.
+// Keep identifiers, decimals, ranges, padded and multi-digit numbers unchanged.
+fn spoken_course_numbers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut result = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+        let page = prev == Some('第') && chars.get(i + 1) == Some(&'页');
+        let minute = chars.get(i + 1..i + 3) == Some(&['分', '钟'][..])
+            && prev.is_none_or(|v| "待需共隔计续约时余，。；：、！？".contains(v));
+        if c.is_ascii_digit() && (page || minute) {
+            result.push(
+                ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九']
+                    [(c as u8 - b'0') as usize],
+            );
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
+pub fn plan_course_text(
+    source: &str,
+    spoken: &str,
+    glossary: &str,
+    speed: f64,
+) -> Result<CourseTextPlan, String> {
+    if source.trim().is_empty()
+        || source.chars().count() > 1800
+        || spoken.chars().count() > 1800
+        || source.contains('\0')
+        || spoken.contains('\0')
+    {
+        return Err("课程语段原文和读音均须为 1 至 1800 字的有效文本，请拆分当前语段".into());
+    }
+    let custom = source != spoken;
+    let mut units = Vec::new();
+    if custom {
+        // Explicit newline pairs are author-supplied anchors, not proportional guesses.
+        let originals = source.replace("\r\n", "\n").replace('\r', "\n");
+        let readings = spoken.replace("\r\n", "\n").replace('\r', "\n");
+        let left: Vec<_> = originals.split('\n').collect();
+        let right: Vec<_> = readings.split('\n').collect();
+        let problem = "请将当前原句和替读在对应位置换行，每行最多 120 字；原文与读音须逐行对应";
+        if left.len() != right.len() {
+            return Err(problem.into());
+        }
+        for (src, read) in left.into_iter().zip(right) {
+            if src.is_empty() && read.is_empty() {
+                continue;
+            }
+            if src.trim().is_empty()
+                || read.trim().is_empty()
+                || src.chars().count() > 120
+                || read.chars().count() > 120
+            {
+                return Err(problem.into());
+            }
+            let mut block = plan_offline_units(read, glossary, speed)?;
+            if block.len() != 1 {
+                return Err(problem.into());
+            }
+            block[0].narration = src.to_owned();
+            units.extend(block);
+        }
+    } else {
+        for line in source.split(['\r', '\n']).filter(|s| !s.is_empty()) {
+            if line.trim().is_empty() {
+                return Err("段内包含仅由空格组成的行，请核对后拆分当前语段".into());
+            }
+            let mut blocks = plan_offline_units(line, glossary, speed)?;
+            // Explicit alternate readings and glossary entries always take precedence.
+            if glossary.trim().is_empty() {
+                let reading = spoken_course_numbers(line);
+                let mut chars = reading.chars();
+                for block in &mut blocks {
+                    let part: String = chars
+                        .by_ref()
+                        .take(block.narration.chars().count())
+                        .collect();
+                    block.tts_input = part.trim().to_owned();
+                }
+            }
+            units.extend(blocks);
+        }
+    }
+    let mut visible = 0usize;
+    let mut boundaries = vec![0];
+    for c in source.chars() {
+        if c != '\n' && c != '\r' {
+            visible += 1;
+        }
+        boundaries.push(visible);
+    }
+    if units.is_empty()
+        || units
+            .iter()
+            .map(|u| u.narration.as_str())
+            .collect::<String>()
+            != source.replace(['\n', '\r'], "")
+    {
+        return Err("字幕块未能无损映射原文".into());
+    }
+    let count = units.len();
+    for (i, u) in units.iter_mut().enumerate() {
+        u.id = format!("u{:04}", i + 1);
+        u.pause_after = if i + 1 == count { 0.0 } else { 0.4 };
+    }
+    Ok(CourseTextPlan { units, boundaries })
+}
+
+#[cfg(test)]
+mod course_text_tests {
+    use super::*;
+    #[test]
+    fn common_editor_and_native_text_fixture() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/course-text.json")).unwrap();
+        for c in cases {
+            let src = c["source"]
+                .as_str()
+                .unwrap()
+                .repeat(c["repeat"].as_u64().unwrap_or(1) as usize);
+            let read = c["reading"].as_str().unwrap_or(&src);
+            let plan = plan_course_text(&src, read, "", 1.);
+            assert_eq!(plan.is_ok(), c["ok"].as_bool().unwrap(), "{}", c["id"]);
+            if let Ok(plan) = plan {
+                assert_eq!(
+                    plan.units
+                        .iter()
+                        .map(|u| u.narration.as_str())
+                        .collect::<String>(),
+                    src.replace(['\r', '\n'], "")
+                );
+            }
+            if src.chars().count() >= 30000 {
+                assert_eq!(
+                    plan_offline_units(&src, "", 1.).is_ok(),
+                    src.chars().count() <= 30000
+                );
+            }
+        }
+    }
+    #[test]
+    fn pronunciations_preserve_original_identifiers() {
+        let text = "第1页，等待6分钟；A6分钟、0.6分钟、06分钟、11分钟、三分钟。";
+        let plan = plan_course_text(text, text, "", 1.).unwrap();
+        assert_eq!(
+            plan.units
+                .iter()
+                .map(|u| u.narration.as_str())
+                .collect::<String>(),
+            text
+        );
+        assert_eq!(
+            plan.units
+                .iter()
+                .map(|u| u.tts_input.as_str())
+                .collect::<String>(),
+            "第一页，等待六分钟；A6分钟、0.6分钟、06分钟、11分钟、三分钟。"
+        );
+    }
+    #[test]
+    fn linked_paragraphs_and_substitute_boundaries() {
+        let raw = "甲𠮷。\r\n\n第二行MCP。\r尾。";
+        let plan = plan_course_text(raw, raw, "", 1.).unwrap();
+        assert_eq!(plan.units.len(), 3);
+        let joined = plan
+            .units
+            .iter()
+            .map(|x| x.narration.as_str())
+            .collect::<String>();
+        assert_eq!(joined, raw.replace(['\r', '\n'], ""));
+        let times = (0..=joined.chars().count() as u64).collect::<Vec<_>>();
+        let original = plan.original_times(&times).unwrap();
+        assert_eq!(original.len(), raw.chars().count() + 1);
+        assert_eq!(&original[3..=6], &[3, 3, 3, 3]);
+        assert!(plan.original_times(&times[1..]).is_err());
+        let long = format!("{}\r\n乙", "甲".repeat(120));
+        let pair = plan_course_text(&long, "甲。\n乙。", "", 1.).unwrap();
+        assert_eq!(pair.units.len(), 2);
+        assert_eq!(pair.units[1].narration, "乙");
+        assert!(plan_course_text(&long, "甲。", "", 1.).is_err());
+        for n in [120, 121, 600, 601, 1800, 1801] {
+            let src = "甲".repeat(n);
+            assert_eq!(plan_course_text(&src, &src, "", 1.).is_ok(), n <= 1800);
+            assert_eq!(plan_course_text(&src, "甲。", "", 1.).is_ok(), n <= 120);
+        }
+        for n in [30000, 30001] {
+            assert_eq!(
+                plan_offline_units(&"甲".repeat(n), "", 1.).is_ok(),
+                n <= 30000
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod offline_tests {
     use super::*;

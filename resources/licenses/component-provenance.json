@@ -1,0 +1,400 @@
+{
+  "schema": 1,
+  "revision": "S03-A",
+  "components": [
+    {
+      "id": "gpt-sovits-code",
+      "kind": "code",
+      "matches": [
+        "^runtime/GPT-SoVITS/.*\\.py$"
+      ],
+      "version": "local code commit unproven",
+      "sources": [
+        "https://github.com/RVC-Boss/GPT-SoVITS/blob/main/LICENSE"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {
+        "license": {
+          "path": "engines/TrainingVoiceOffline/licenses/GPT-SoVITS_MIT.txt",
+          "bytes": 1065,
+          "sha256": "8a064eada186601fc602e45feef61c6abb62246d5ae9c3764dd1fc92d946c3c6"
+        }
+      },
+      "next": "Reconcile actual commit, all embedded code headers and local changes."
+    },
+    {
+      "id": "gpt-sovits-t2s",
+      "kind": "weight",
+      "matches": [
+        "/gsv-v2final-pretrained/s1bert25hz"
+      ],
+      "version": "8f8857563c040d542de108a2c18b0425abd6c9c5",
+      "sources": [
+        "https://huggingface.co/lj1995/GPT-SoVITS/tree/8f8857563c040d542de108a2c18b0425abd6c9c5/gsv-v2final-pretrained",
+        "https://huggingface.co/lj1995/GPT-SoVITS/blob/7ff0a53d67970291b581d758e3dfeda938203949/gsv-v2final-pretrained/s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {
+        "license": {
+          "path": "engines/TrainingVoiceOffline/licenses/GPT-SoVITS_MIT.txt",
+          "bytes": 1065,
+          "sha256": "8a064eada186601fc602e45feef61c6abb62246d5ae9c3764dd1fc92d946c3c6"
+        }
+      },
+      "next": "Publisher immutable original upload 7ff0a53 SHA-256 matches shipped inventory; retain its card, attribution and candidate notices. No speaker grants or release decision.",
+      "publisher_file_sha256": "732f94e63b148066e24c7f9d2637f3374083e637635f07fbdb695dee20ddbe1f"
+    },
+    {
+      "id": "gpt-sovits-s2g",
+      "kind": "weight",
+      "matches": [
+        "/gsv-v2final-pretrained/s2G2333k"
+      ],
+      "version": "8f8857563c040d542de108a2c18b0425abd6c9c5",
+      "sources": [
+        "https://huggingface.co/lj1995/GPT-SoVITS/tree/8f8857563c040d542de108a2c18b0425abd6c9c5/gsv-v2final-pretrained",
+        "https://huggingface.co/lj1995/GPT-SoVITS/blob/7ff0a53d67970291b581d758e3dfeda938203949/gsv-v2final-pretrained/s2G2333k.pth"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {
+        "license": {
+          "path": "engines/TrainingVoiceOffline/licenses/GPT-SoVITS_MIT.txt",
+          "bytes": 1065,
+          "sha256": "8a064eada186601fc602e45feef61c6abb62246d5ae9c3764dd1fc92d946c3c6"
+        }
+      },
+      "next": "Publisher immutable original upload 7ff0a53 SHA-256 matches shipped inventory; retain its card, attribution and candidate notices. No speaker grants or release decision.",
+      "publisher_file_sha256": "924fdccaa3c574bf139c25c9759aa1ed3b3f99e19a7c529ee996c2bc17663695"
+    },
+    {
+      "id": "roberta",
+      "kind": "conversion",
+      "matches": [
+        "/chinese-roberta-wwm-ext-large/"
+      ],
+      "version": "a25cc9e05974bd9687e528edd516f2cfdb3f5db9",
+      "sources": [
+        "https://huggingface.co/hfl/chinese-roberta-wwm-ext-large/tree/a25cc9e05974bd9687e528edd516f2cfdb3f5db9",
+        "https://huggingface.co/hfl/chinese-roberta-wwm-ext-large/blob/a25cc9e05974bd9687e528edd516f2cfdb3f5db9/pytorch_model.bin"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {
+        "license": {
+          "path": "engines/TrainingVoiceOffline/licenses/Chinese_BERT_LICENSE.txt",
+          "bytes": 11357,
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      },
+      "next": "Upstream .bin does not attest local safetensors; require conversion input, tool, parameters, output and notices.",
+      "original_sha256": "4ac62d49144d770c5ca9a5d1d3039c4995665a080febe63198189857c6bd11cd"
+    },
+    {
+      "id": "hubert",
+      "kind": "conversion",
+      "matches": [
+        "/chinese-hubert-base/"
+      ],
+      "version": "fce0375452b1dd6c080ac3248d423d4d037bc831",
+      "sources": [
+        "https://huggingface.co/TencentGameMate/chinese-hubert-base/tree/fce0375452b1dd6c080ac3248d423d4d037bc831",
+        "https://huggingface.co/TencentGameMate/chinese-hubert-base/tree/9c04217413493a0d4aa884feafd3175f9867ef6b"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Released .pt/.bin and alternative conversion do not bind this .safetensors. Require author attribution and conversion evidence."
+    },
+    {
+      "id": "g2pw",
+      "kind": "dictionary",
+      "matches": [
+        "/G2PWModel/"
+      ],
+      "version": "v2.0",
+      "sources": [
+        "https://github.com/GitYCC/g2pW",
+        "https://huggingface.co/YC-Chen/g2pW",
+        "https://huggingface.co/YC-Chen/g2pW/tree/fb4784f"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {
+        "license": {
+          "path": "engines/TrainingVoiceOffline/licenses/G2PW_LICENSE.txt",
+          "bytes": 11356,
+          "sha256": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1"
+        }
+      },
+      "next": "Match original ZIP and each expanded ONNX and dictionary; retain attribution and base model provenance.",
+      "original_zip_sha256": "699f3c1fd7fb0e2c2d49ed2486826fd5bff233fee7759350a91c3b49aedc4ed2"
+    },
+    {
+      "id": "whisper-small",
+      "kind": "conversion",
+      "matches": [
+        "^runtime/asr_models/"
+      ],
+      "version": "536b0662742c02347bc0e980a01041f333bce120",
+      "sources": [
+        "https://github.com/openai/whisper#license",
+        "https://huggingface.co/openai/whisper-small/blob/358bfe95c5fa1a1bc953f29e7d36170006c40fbc/README.md",
+        "https://huggingface.co/Systran/faster-whisper-small/blob/536b0662742c02347bc0e980a01041f333bce120/README.md"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {
+        "license": {
+          "path": "engines/TrainingVoiceOffline/licenses/Whisper_LICENSE.txt",
+          "bytes": 1063,
+          "sha256": "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d"
+        }
+      },
+      "next": "Original code/weights MIT; original HF card Apache-2.0; converted FP16 from unspecified input revision. Fulfil applicable notices separately."
+    },
+    {
+      "id": "faster-whisper",
+      "kind": "code",
+      "matches": [
+        "/faster_whisper[^/]*/"
+      ],
+      "version": "1.2.1",
+      "sources": [
+        "https://github.com/SYSTRAN/faster-whisper/tree/v1.2.1"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {
+        "license": {
+          "path": "engines/TrainingVoiceOffline/licenses/FasterWhisper_LICENSE.txt",
+          "bytes": 1064,
+          "sha256": "af6798135e729f8aa6c853936d037dfdea449734d26b8ea6a89805fca758c0d5"
+        }
+      },
+      "next": "Keep original author notice; Silero separate."
+    },
+    {
+      "id": "gyan-ffmpeg",
+      "kind": "codec",
+      "matches": [
+        "^runtime/ffmpeg/"
+      ],
+      "version": "8.1.1 / 239f2c733d",
+      "sources": [
+        "https://www.gyan.dev/ffmpeg/builds/",
+        "https://github.com/FFmpeg/FFmpeg/commit/239f2c733d",
+        "https://ffmpeg.org/legal.html"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {
+        "license": {
+          "path": "engines/TrainingVoiceOffline/licenses/FFmpeg_GPLv3.txt",
+          "bytes": 35147,
+          "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+        }
+      },
+      "next": "Verify corresponding full build source archive, scripts, x264/x265 revisions and customer source availability. Gyan moving page is not immutable evidence."
+    },
+    {
+      "id": "pyav-wheel",
+      "kind": "codec",
+      "matches": [
+        "/av(?:\\.libs|[-\\.][^/]+|)/"
+      ],
+      "version": "19.0.1",
+      "sources": [
+        "https://github.com/PyAV-Org/PyAV/blob/v19.0.1/LICENSE.txt",
+        "https://github.com/PyAV-Org/PyAV/releases/tag/v19.0.1",
+        "https://ffmpeg.org/legal.html"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "BSD wrapper does not cover avcodec-63/libx264/libx265; obtain exact wheel build and corresponding source or rebuild separately."
+    },
+    {
+      "id": "ctranslate2",
+      "kind": "code",
+      "matches": [
+        "/ctranslate2[^/]*/"
+      ],
+      "version": "4.8.2",
+      "sources": [
+        "https://github.com/OpenNMT/CTranslate2/blob/v4.8.2/LICENSE"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Bind upstream MIT dual copyright."
+    },
+    {
+      "id": "onnxruntime",
+      "kind": "code",
+      "matches": [
+        "/onnxruntime[^/]*/"
+      ],
+      "version": "not frozen",
+      "sources": [
+        "https://github.com/microsoft/onnxruntime"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Freeze exact build and ThirdPartyNotices."
+    },
+    {
+      "id": "fasttext",
+      "kind": "data",
+      "matches": [
+        "/lid\\.176\\.(bin|ftz)$"
+      ],
+      "version": "lid.176",
+      "sources": [
+        "https://fasttext.cc/docs/en/language-identification.html"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Verify both data objects and CC-BY-SA 3.0 notices."
+    },
+    {
+      "id": "silero",
+      "kind": "weight",
+      "matches": [
+        "/silero_vad_v6.onnx$"
+      ],
+      "version": "v6 via faster-whisper 1.2.1",
+      "sources": [
+        "https://github.com/SYSTRAN/faster-whisper/blob/v1.2.1/faster_whisper/assets/silero_vad_v6.onnx"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Verify author MIT notice; disabled VAD is not redistribution permission."
+    },
+    {
+      "id": "g2p-en",
+      "kind": "weight",
+      "matches": [
+        "/checkpoint20.npz$"
+      ],
+      "version": "2.1.0",
+      "sources": [
+        "https://github.com/Kyubyong/g2p"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Obtain versioned weights and attribution."
+    },
+    {
+      "id": "nltk-data",
+      "kind": "data",
+      "matches": [
+        "^runtime/nltk_data/"
+      ],
+      "version": "three baseline packages",
+      "sources": [
+        "https://github.com/nltk/nltk_data"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Verify each source archive and dictionary copyright."
+    },
+    {
+      "id": "lpips",
+      "kind": "weight",
+      "matches": [
+        "/lpips_models/"
+      ],
+      "version": "TorchMetrics 1.5.0",
+      "sources": [
+        "https://github.com/Lightning-AI/torchmetrics/tree/v1.5.0"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Verify each weight and original LPIPS terms."
+    },
+    {
+      "id": "arphic",
+      "kind": "data",
+      "matches": [
+        "/handwriting/"
+      ],
+      "version": "unfrozen latest",
+      "sources": [
+        "https://github.com/chanind/hanzi-writer-data"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Freeze exact version, derivation, dates and full Arphic notice."
+    },
+    {
+      "id": "python",
+      "kind": "code",
+      "matches": [
+        "^runtime/python/[^/]+$"
+      ],
+      "version": "3.12",
+      "sources": [
+        "https://docs.python.org/3.12/license.html"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Verify patch level, build and all included PSF notices."
+    },
+    {
+      "id": "distance",
+      "kind": "code",
+      "matches": [
+        "/([Dd]istance)[-/]"
+      ],
+      "version": "0.1.3",
+      "sources": [
+        "https://github.com/doukremt/distance"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Verify corresponding source and GPLv2 obligations."
+    },
+    {
+      "id": "frozendict",
+      "kind": "code",
+      "matches": [
+        "/frozendict[-/]"
+      ],
+      "version": "not frozen",
+      "sources": [
+        "https://github.com/Marco-Sulla/python-frozendict"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Verify applicable version and LGPL conditions."
+    },
+    {
+      "id": "soxr",
+      "kind": "code",
+      "matches": [
+        "/soxr[-/]"
+      ],
+      "version": "not frozen",
+      "sources": [
+        "https://github.com/dofuuz/python-soxr"
+      ],
+      "checked": "2026-12-26",
+      "targets": [],
+      "proof": {},
+      "next": "Verify corresponding source and relinking mechanism."
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { displayStage } from './productionDisplay';
+import { nextTick, computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import {canLocate,type ReviewAnchor} from './ipc/reviewAnchor';
 import type { CourseStage, ProjectSummary } from './ipc/types';
 import { resumeProjectMedia, type OpenProjectResult } from './ipc/client';
 import { useVoiceDraftStore } from './stores/voiceDraft';
@@ -34,25 +36,17 @@ const previewAudio = usePreviewAudioStore();
 const voiceDraft = useVoiceDraftStore();
 
 const activeSurface = ref<'start' | 'workspace' | 'audio_only' | 'library'>('start');
-const theme = ref<'light' | 'dark'>(
-  typeof window !== 'undefined' && window.localStorage?.getItem('zhike_theme') === 'dark'
-    ? 'dark'
-    : 'light'
-);
-
-function applyTheme(next: 'light' | 'dark') {
-  theme.value = next;
-  if (typeof document !== 'undefined') {
-    document.documentElement.dataset.theme = next;
-  }
-  if (typeof window !== 'undefined' && window.localStorage) {
-    window.localStorage.setItem('zhike_theme', next);
-  }
-}
-
-function toggleTheme() {
-  applyTheme(theme.value === 'light' ? 'dark' : 'light');
-}
+if (typeof document !== 'undefined') document.documentElement.dataset.theme = 'light';
+const projectOrigin = ref<'start' | 'library'>('start');
+const startView = ref<InstanceType<typeof StartView> | null>(null);
+const skippedSample = ref(false);
+const stepEvidence = computed<Record<string,string>>(() => ({
+  intake: session.sourceMissing ? '缺原件' : session.deckLoaded ? '已导入' : '待导入',
+  script: editor.hasUnsavedChanges ? '未保存' : editor.unreviewedCount ? '待核' : editor.units.length ? '已核对' : '待编排',
+  sample: nativeSample.playable ? '可播放' : skippedSample.value ? '已跳过' : '待试听',
+  produce: prod.isActiveJob ? '制作中' : prod.canReview ? (prod.isDemo ? '演示结果' : '有候选') : '待制作',
+  review: prod.canExportNative ? '主审已确认' : '待复核'
+}));
 const maxUnlockedIndex = ref(1);
 
 const activeModal = ref<'speaker' | 'settings' | 'scope' | 'export' | null>(null);
@@ -91,6 +85,7 @@ const versionActionBusy = ref(false);
 const opening = computed(() => session.parsing || studio.opening || studio.updatingArchive || leaving.value || versionActionBusy.value);
 
 function resetProgress() {
+  skippedSample.value = false;
   maxUnlockedIndex.value = 1;
   studio.activeStep = 'intake';
   studio.jobStreams = {};
@@ -100,7 +95,7 @@ function resetProgress() {
 }
 
 async function canLeaveProject() {
-  if (opening.value) return false;
+  if (opening.value || nativeSample.busy || voiceDraft.working) return false;
   if (prod.isActiveJob) {
     prod.showCloseGuard = true;
     return false;
@@ -125,9 +120,10 @@ async function canLeaveProject() {
 
 async function goHome() {
   if (!await canLeaveProject()) return;
-  activeSurface.value = 'start';
+  activeSurface.value = activeSurface.value === 'workspace' ? projectOrigin.value : 'start';
   editor.clearProject();
   session.resetProject();
+  projectOrigin.value = 'start';
   resetProgress();
   studio.openError = '';
   await studio.refreshProjects();
@@ -141,6 +137,7 @@ function enterStep(step: CourseStage) {
   if (idx === 5 && !prod.canReview) return;
   if (idx > 2 && (editor.readOnly || session.sourceMissing || editor.unreviewedCount > 0 || (!session.demoMode && editor.annotationTriggerProblems.length > 0))) return;
   if (idx > maxUnlockedIndex.value) maxUnlockedIndex.value = idx;
+  if (step === 'produce' && studio.activeStep === 'sample' && !nativeSample.playable) skippedSample.value = true;
   studio.activeStep = step;
   activeSurface.value = 'workspace';
 }
@@ -159,6 +156,7 @@ async function handleResumeProject(project: ProjectSummary) {
   if (opening.value) return;
   const loaded = await studio.loadProject(project.id);
   if (!loaded) return;
+  projectOrigin.value = activeSurface.value === 'library' ? 'library' : 'start';
   session.restoreProject(loaded.data);
   resetProgress();
   editor.restoreProject(loaded.data, loaded.seq);
@@ -188,10 +186,16 @@ async function handleResumeProject(project: ProjectSummary) {
 }
 
 function applyVersionReceipt(data: OpenProjectResult, seq: number) {
+  // A proven successor with the same source can keep the editing cursor, never the
+  // QC receipt, old-authority scope, or the right to return to the reviewed candidate.
+  const predecessor=finding.value && matchesFinding(finding.value) && data.project.id===finding.value.project &&
+    data.project.active_rev===finding.value.revision+1 && data.draft.source_sha256===session.deckSha256
+    ? {...finding.value}:null;
   versionActionBusy.value = false;
   session.restoreProject(data);
   resetProgress();
   editor.restoreProject(data, seq);
+  if(predecessor && editor.units.some(u=>u.id===predecessor.unit&&u.page===predecessor.page))editor.selectUnit(predecessor.unit);
   studio.rememberProject(data.project);
   // No historical media, reviewed flags or speaker state is carried here.
   enterStep('script');
@@ -236,6 +240,12 @@ const workspaceWarning = computed(() => {
   return warnings.join('；');
 });
 
+const finding=ref<ReviewAnchor|null>(null);
+function matchesFinding(a:ReviewAnchor){return !editor.hasUnsavedChanges&&prod.canReview&&canLocate(a,{project:editor.projectId,revision:editor.activeRevision,seq:editor.draftSeq,
+  job:prod.activeJobId??'',receipt:prod.nativeReceipt?.qc_receipt_id??''},editor.units,prod.nativeReceipt?.scene_ids??[]);}
+function locateFinding(a:ReviewAnchor){if(!matchesFinding(a))return;finding.value=a;editor.selectUnit(a.unit);enterStep('script');}
+function returnToFinding(){if(finding.value&&matchesFinding(finding.value))enterStep('review');}
+watch(()=>editor.projectId,()=>{finding.value=null;});
 function handleJumpToScriptUnit(unitId: string) {
   editor.selectUnit(unitId);
   enterStep('script');
@@ -279,7 +289,7 @@ const footerConfig = computed(() => {
   if (activeSurface.value === 'audio_only') {
     return {
       statusText: session.canSynthesizeVoice
-        ? '独立配音模式：已授权讲师声音，可直接执行配音与回执核验'
+        ? '独立配音模式：已授权讲师声音，生成后逐段核听再导出'
         : '独立配音模式：请先在声音中心授权讲师',
       statusTone: session.canSynthesizeVoice ? ('ok' as const) : ('warn' as const),
       backLabel: '返回起点',
@@ -294,7 +304,7 @@ const footerConfig = computed(() => {
       statusText: `${studio.projects.length} 个活动项目 · ${studio.libraryRows.length - studio.projects.length} 个已归档`,
       statusTone: 'normal' as const,
       backLabel: '返回起点',
-      primaryLabel: '新建演示课程',
+      primaryLabel: '选择课件',
       primaryDisabled: opening.value,
       secondaryHint: null,
     };
@@ -323,7 +333,7 @@ const footerConfig = computed(() => {
         statusText: invalidMark
           ? `第 ${invalidMark.page} 页有无效标注触发词：${invalidMark.reason}，请编辑或留空设为段首`
           : remaining > 0
-            ? `还有 ${remaining} 句未核对，可继续逐句检查或进入样片`
+            ? `还有 ${remaining} 句未核对，请逐句核对后再进入样片`
             : '全部讲稿已逐句核对完成',
         statusTone: remaining > 0 || invalidMark ? ('warn' as const) : ('ok' as const),
         backLabel: '上一步：导入设置',
@@ -355,7 +365,7 @@ const footerConfig = computed(() => {
     }
     case 'produce':
       return {
-        statusText: !prod.isDemo ? prod.currentStage
+        statusText: !prod.isDemo ? displayStage(prod.currentStage)
           : prod.canReview ? '模拟制作已完成，可演示检查交付' : `演示：${prod.currentStage}`,
         statusTone: !prod.isDemo || prod.state === 'interrupted' ? ('warn' as const) : ('normal' as const),
         backLabel: '上一步：预览样片',
@@ -405,8 +415,8 @@ function handleFooterBack() {
 function handleFooterPrimary() {
   if (opening.value) return;
   if (activeSurface.value === 'start' || activeSurface.value === 'library') {
-    session.loadDemoDeck();
-    handleOpenIntake();
+    activeSurface.value = 'start';
+    void nextTick(() => startView.value?.triggerFileSelect());
     return;
   }
   if (activeSurface.value === 'audio_only') {
@@ -461,10 +471,37 @@ function beforeUnload(event: BeforeUnloadEvent) {
   event.returnValue = true;
 }
 
-onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload));
+let removeNativeClose: (()=>void)|undefined;
+let closeBusy=false, disposed=false;
+onBeforeUnmount(() => { disposed=true; removeNativeClose?.(); window.removeEventListener('beforeunload', beforeUnload); });
 onMounted(async () => {
   window.addEventListener('beforeunload', beforeUnload);
-  await Promise.all([studio.refreshDiagnostics(), studio.refreshProjects(), session.refreshSpeakers()]);
+  const initial=Promise.all([studio.refreshDiagnostics(), studio.refreshProjects(), session.refreshSpeakers()]);
+  if ('__TAURI_INTERNALS__' in window) {
+    try {
+      const {getCurrentWindow}=await import('@tauri-apps/api/window');
+      const off=await getCurrentWindow().onCloseRequested(async event=>{
+        if (disposed) return;
+        if(closeBusy || voiceDraft.working || nativeSample.busy || opening.value){ event.preventDefault(); return; }
+        if(prod.isActiveJob){event.preventDefault();prod.showCloseGuard=true;return;}
+        if(activeSurface.value==='audio_only'){
+          if(!voiceDraft.dirty)return;
+          closeBusy=true;
+          try{if(!await voiceDraft.flush() || voiceDraft.dirty)event.preventDefault();}
+          catch{event.preventDefault();}
+          finally{closeBusy=false;}
+          return;
+        }
+        if(!editor.hasUnsavedChanges)return;
+        closeBusy=true;
+        try {if(!await editor.saveCurrentDraft() || editor.hasUnsavedChanges)event.preventDefault();}
+        catch {event.preventDefault();}
+        finally {closeBusy=false;}
+      });
+      if(disposed)off();else removeNativeClose=off;
+    } catch { /* beforeunload fallback remains active */ }
+  }
+  await initial;
 });
 </script>
 
@@ -477,19 +514,23 @@ onMounted(async () => {
       :demo-mode="session.demoMode"
       :read-only-store="Boolean(studio.probe?.read_only_store)"
       :project-title="session.deckTitle || null"
-      :theme="theme"
+      :evidence="stepEvidence"
       @go-home="goHome"
       @select-step="enterStep"
       @open-speaker="(el) => openModal('speaker', el)"
       @open-settings="(el) => openModal('settings', el)"
-      @toggle-theme="toggleTheme"
     />
 
     <ProjectVersionActions v-if="activeSurface === 'workspace' && ['intake','script'].includes(studio.activeStep) && !session.demoMode"
       :store-read-only="Boolean(studio.probe?.read_only_store)" @busy="versionActionBusy = $event" @restore="applyVersionReceipt" />
 
     <main class="studio-main" role="main">
-      <StartView
+      <div v-if="previewAudio.waitingFor" role="status">正在等前一项试听结束，再开始{{ previewAudio.waitingFor }}。
+        <button type="button" @click="previewAudio.cancelWaiting()">取消排队</button>
+        <button type="button" @click="previewAudio.stopAfterCurrent()">本句结束后停止试听</button>
+      </div>
+      <p v-if="studio.listError && (activeSurface === 'start' || activeSurface === 'library')" role="alert">项目库未能读取：{{ studio.listError }} <button class="btn-secondary" @click="studio.refreshProjects()">重试</button></p>
+      <StartView ref="startView"
         v-if="activeSurface === 'start'"
         :projects="studio.projects"
         :read-only-store="Boolean(studio.probe?.read_only_store)"
@@ -536,12 +577,18 @@ onMounted(async () => {
       />
 
       <ReviewView
+        :return-to="finding" @locate-finding="locateFinding"
         v-else
         @jump-to-script-unit="handleJumpToScriptUnit"
         @open-export="(el) => openModal('export', el)"
       />
     </main>
 
+    <aside v-if="finding && studio.activeStep==='script' && activeSurface==='workspace'" aria-label="复核问题原句">
+      第 {{finding.page}} 页 · {{finding.label}} · 原成片 {{(finding.time/1000).toFixed(2)}} 秒
+      <button v-if="matchesFinding(finding)" class="btn-secondary" @click="returnToFinding">未改稿，返回此处复核</button>
+      <span v-else role="status">已改稿；旧问题位置仅供参考，请重新核验制作。</span>
+    </aside>
     <StatusFooter
       :class="{ 'footer-at-start': activeSurface === 'start' }"
       :status-text="workspaceWarning || (opening ? '正在读取或保存项目…' : footerConfig.statusText)"

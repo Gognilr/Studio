@@ -6,10 +6,16 @@ use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::Condvar;
 use studio_export::{MachineReview, MediaPlan};
-use studio_media::native_render::render_course_with_project_cache;
+use studio_media::native_render::{render_named_project_course_with_progress, RenderTools};
 use tokio::sync::mpsc::UnboundedSender;
 
-type Signal = (&'static str, &'static str, Option<String>, usize, &'static str);
+type Signal = (
+    &'static str,
+    &'static str,
+    Option<String>,
+    usize,
+    &'static str,
+);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Running,
@@ -87,6 +93,7 @@ impl Gate {
     }
 }
 pub(crate) struct WorkerState {
+    maintenance: Arc<std::sync::RwLock<()>>,
     _lease: Option<File>,
     workers: Mutex<HashMap<String, Arc<Gate>>>,
 }
@@ -142,6 +149,7 @@ impl WorkerState {
             })
             .flatten();
         Self {
+            maintenance: Default::default(),
             _lease: lease,
             workers: Mutex::new(HashMap::new()),
         }
@@ -193,6 +201,7 @@ pub(crate) async fn start(
         if let Ok(mut m) = owner.workers.lock() {
             m.insert(snap.job_id.clone(), gate.clone());
         }
+        let maintenance = owner.maintenance.clone();
         let total = first.total.unwrap_or_default();
         let _ = app.emit("studio://job", &first);
         let app = app.clone();
@@ -230,18 +239,33 @@ pub(crate) async fn start(
                         }
                     };
                     let (stage, status, unit_id, done, ev) = event;
-                    let entry = s
+                    let recorded = s
                         .jobs
                         .record_event(
                             &j,
                             stage,
                             status,
                             unit_id.as_deref(),
-                            done.min(total as usize) as u32,
-                            Some(total),
+                            if stage == "qc" {
+                                0
+                            } else {
+                                done.min(total as usize) as u32
+                            },
+                            if stage == "mux" || stage == "qc" {
+                                None
+                            } else {
+                                Some(total)
+                            },
                             ev,
                         )
-                        .await?;
+                        .await;
+                    let entry = match recorded {
+                        Ok(v) => v,
+                        Err(e) => {
+                            monitor.update("cancel");
+                            return Err(e);
+                        }
+                    };
                     let _ = a.emit("studio://job", &entry);
                 }
                 Ok::<(), studio_jobs::JobError>(())
@@ -250,9 +274,25 @@ pub(crate) async fn start(
             let (s, p, j, g) = (state.clone(), id.clone(), job.clone(), gate.clone());
             let result =
                 tokio::task::spawn_blocking(move || -> Result<delivery::Render, String> {
+                    let _active = maintenance
+                        .try_read()
+                        .map_err(|_| "正在执行缓存维护，请稍后重新制作")?;
+                    let cancel_gate = g.clone();
+                    let _cancel = studio_media::cancellation_scope(move || {
+                        cancel_gate.mode.lock().map_or(true, |m| *m == Mode::Cancel)
+                    });
                     let root = child(&s.data_dir, "productions")?;
                     let project_root = child(&root, &p)?;
                     let candidate = child(&project_root, &j)?;
+                    // Before any source images or generated speech are materialized. A page per unit
+                    // is conservative when several units refer to the same slide.
+                    let reserve_bytes = studio_jobs::graph::estimate_required_disk_mb(
+                        total as usize,
+                        total as usize,
+                    )
+                    .saturating_mul(1024 * 1024);
+                    let reservation = crate::volume_budget::Lease::take(&candidate, reserve_bytes)?;
+                    let floor = 16 * 1024 * 1024;
                     let prepared = handle.block_on(render_inputs::prepare(
                         &s,
                         &resources,
@@ -260,7 +300,10 @@ pub(crate) async fn start(
                         rev,
                         seq,
                         &candidate,
-                        |n, unit_id| g.at(&send, "voice", unit_id, n),
+                        |n, unit_id| {
+                            reservation.check_floor(&candidate, floor)?;
+                            g.at(&send, "voice", unit_id, n)
+                        },
                     ))?;
                     let scene_ids = prepared
                         .scenes
@@ -271,13 +314,42 @@ pub(crate) async fn start(
                     // a distinct output directory even for identical input or a retry after failure.
                     let render_root = child(&project_root, &format!("render-v{rev:04}"))?;
                     let cache_root = child(&project_root, "shared-unit-assets")?;
-                    let product = render_course_with_project_cache(
+                    let product = render_named_project_course_with_progress(
                         &render_root,
                         &cache_root,
-                        &prepared.ffmpeg,
-                        &prepared.ffprobe,
+                        &prepared
+                            .draft
+                            .chapters
+                            .iter()
+                            .map(|ch| (ch.id, ch.title.clone()))
+                            .collect(),
+                        RenderTools {
+                            ffmpeg: &prepared.ffmpeg,
+                            ffprobe: &prepared.ffprobe,
+                        },
                         &prepared.scenes,
-                        |n| g.at(&send, "render", scene_ids.get(n).cloned(), n),
+                        |n| {
+                            reservation.check_floor(&candidate, floor)?;
+                            if n == scene_ids.len() {
+                                g.at(&send, "mux", None, 0)
+                            } else {
+                                g.at(&send, "render", scene_ids.get(n).cloned(), n)
+                            }
+                        },
+                        |n, reused| {
+                            send.send((
+                                "render",
+                                "running",
+                                scene_ids.get(n).cloned(),
+                                n + 1,
+                                if reused {
+                                    "unit_reused"
+                                } else {
+                                    "unit_computed"
+                                },
+                            ))
+                            .map_err(|_| "任务记录器已关闭".to_owned())
+                        },
                     )?;
                     g.at(&send, "qc", None, scene_ids.len())?;
                     handle.block_on(render_inputs::validate_source(
@@ -350,39 +422,43 @@ pub(crate) async fn start(
                                 || older.plan.revision != rev
                                 || older.plan.draft_seq != seq
                         });
+                        let persisted =
+                            crate::native_checkpoint::persist_render(&state.data_dir, &render);
                         guard.insert(job.clone(), render);
-                        ("succeeded", "ready_for_primary_review".to_string())
+                        (
+                            "succeeded",
+                            if persisted {
+                                "ready_for_primary_review"
+                            } else {
+                                "ready_session_only_checkpoint_failed"
+                            }
+                            .to_string(),
+                        )
                     } else {
                         ("failed", "本次成片回执未能保存。".to_string())
                     }
                 }
                 Err(e) if e == "CANCELLED" => ("cancelled", "已在安全边界取消".to_string()),
-                Err(e) => ("failed", safe_reason(&e)),
+                Err(e) => ("failed", failure_code(&e).to_owned()),
             };
-            let done = if end == "succeeded" {
-                total
+            let prior = state
+                .jobs
+                .events_after(&job, 0)
+                .await
+                .ok()
+                .and_then(|mut events| events.pop());
+            let (stage, segment, done, end_total) = if end == "succeeded" {
+                ("completion", None, total, Some(total))
+            } else if let Some(ev) = prior.as_ref() {
+                (ev.stage.as_str(), ev.unit_id.as_deref(), ev.done, ev.total)
             } else {
-                state
-                    .jobs
-                    .events_after(&job, 0)
-                    .await
-                    .ok()
-                    .and_then(|v| v.last().map(|e| e.done))
-                    .unwrap_or_default()
+                ("preflight", None, 0, None)
             };
             if let Ok(e) = state
                 .jobs
-                .record_event(&job, "completion", end, None, done, Some(total), &detail)
+                .record_event(&job, stage, end, segment, done, end_total, &detail)
                 .await
             {
-                if end == "succeeded" {
-                    let receipts = app.state::<delivery::NativeReceipts>();
-                    if let Ok(map) = receipts.0.lock() {
-                        if let Some(r) = map.get(&job) {
-                            crate::native_checkpoint::persist_render(&state.data_dir, r);
-                        }
-                    };
-                }
                 let _ = app.emit("studio://job", &e);
             }
             if let Ok(mut w) = app.state::<WorkerState>().workers.lock() {
@@ -393,6 +469,36 @@ pub(crate) async fn start(
     IpcResponse::success(snap, Some(rev), Some(seq))
 }
 
+// Closed vocabulary. Arbitrary engine output, even short text without path separators, is not diagnostic data.
+fn failure_code(e: &str) -> &'static str {
+    const TOOL_CODES: [&str; 6] = [
+        "MEDIA_TOOL_OUTPUT_LIMIT",
+        "MEDIA_TOOL_NONZERO",
+        "MEDIA_TOOL_LAUNCH_FAILED",
+        "MEDIA_TOOL_IO_FAILED",
+        "MEDIA_TOOL_RECEIPT_MISSING",
+        "MEDIA_TOOL_BUSY",
+    ];
+    if let Some(code) = TOOL_CODES
+        .into_iter()
+        .find(|c| e.ends_with(&format!("[{c}]")))
+    {
+        return code;
+    }
+    if e.contains("疑音") {
+        "SPEECH_REVIEW_REQUIRED"
+    } else if e.contains("授权") {
+        "VOICE_AUTHORIZATION_REQUIRED"
+    } else if e.contains("磁盘") || e.contains("DISK_SPACE") {
+        "DISK_SPACE_UNAVAILABLE"
+    } else if e.contains("TIMEOUT") {
+        "MEDIA_TOOL_TIMEOUT"
+    } else if e.contains("机检") {
+        "MACHINE_CHECK_FAILED"
+    } else {
+        "PRODUCTION_STEP_FAILED"
+    }
+}
 // Never persist subprocess arguments, absolute local paths or raw tracebacks.
 pub(crate) fn safe_reason(e: &str) -> String {
     if e.len() > 450 || e.contains(['\\', '/', '\n', '\r']) {
@@ -452,4 +558,185 @@ pub(crate) async fn job_control(
         ));
     }
     Ok(IpcResponse::success(true, Some(rev), Some(seq)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheMaintenance {
+    retention_days: u32,
+    ticket: Option<String>,
+    #[serde(default)]
+    revoked_voice: bool,
+}
+#[derive(Serialize)]
+pub(crate) struct MaintenanceResult {
+    receipt: studio_media::clip_cleanup::CleanupResult,
+    ticket: Option<String>,
+}
+type PreviewTicket = (
+    String,
+    u32,
+    u32,
+    u32,
+    String,
+    std::time::Instant,
+    String,
+    bool,
+);
+static PREVIEW: std::sync::Mutex<Option<PreviewTicket>> = std::sync::Mutex::new(None);
+
+#[tauri::command]
+pub(crate) async fn production_manage_cache(
+    state: State<'_, Arc<AppState>>,
+    worker: State<'_, WorkerState>,
+    req: IpcRequest<CacheMaintenance>,
+) -> Result<IpcResponse<MaintenanceResult>, String> {
+    let Some((id, rev, seq)) = delivery::scope(&req) else {
+        return Ok(delivery::stale());
+    };
+    if state.store.is_read_only()
+        || worker._lease.is_none()
+        || project::render_snapshot(&state.store, id, rev, seq)
+            .await
+            .is_err()
+    {
+        return Ok(delivery::stale());
+    }
+    if !(1..=3650).contains(&req.body.retention_days) {
+        return Ok(IpcResponse::failure(
+            "RETENTION_UNSET",
+            "请先选择保留天数。未删除任何资料。",
+            true,
+            None,
+        ));
+    }
+    if worker.workers.lock().map_or(true, |m| !m.is_empty()) {
+        return Ok(IpcResponse::failure(
+            "WORKER_BUSY",
+            "活动制作期间不能清理缓存。",
+            true,
+            None,
+        ));
+    }
+    let voice = req.body.revoked_voice;
+    let days = req.body.retention_days;
+    let confirm = req.body.ticket.as_deref();
+    let digest = if let Some(token) = confirm {
+        let mut slot = PREVIEW.lock().map_err(|_| "无法读取清理预览")?;
+        let valid = slot.as_ref().is_some_and(|(p, r, s, d, _, t, k, v)| {
+            *v == voice
+                && p == id
+                && *r == rev
+                && *s == seq
+                && *d == days
+                && k == token
+                && t.elapsed() < std::time::Duration::from_secs(120)
+        });
+        if !valid {
+            return Ok(IpcResponse::failure(
+                "CACHE_PREVIEW_REQUIRED",
+                "预览已失效，请重新查看；未删除。",
+                true,
+                None,
+            ));
+        }
+        slot.take().map(|v| v.4)
+    } else {
+        None
+    };
+    let revoked = state
+        .speakers
+        .lock()
+        .map_err(|_| "无法核对撤权记录")?
+        .revoked_cache_grants();
+    let root = state.data_dir.clone();
+    let project = id.to_owned();
+    let lock = worker.maintenance.clone();
+    let answer = tokio::task::spawn_blocking(move || {
+        let _exclusive = lock.try_write().map_err(|_| "WORKER_BUSY".to_string())?;
+        if voice {
+            return studio_engine::voice::clean_revoked_generated_voice(
+                &root,
+                &project,
+                &revoked,
+                days,
+                digest.as_deref(),
+            );
+        }
+        let mut dir = root
+            .canonicalize()
+            .map_err(|_| "CACHE_ROOT_UNAVAILABLE".to_string())?;
+        for part in [
+            "productions",
+            project.as_str(),
+            "shared-unit-assets",
+            "native-unit-cache",
+        ] {
+            dir.push(part);
+            if !dir.exists() {
+                return Ok(studio_media::clip_cleanup::CleanupResult::default());
+            }
+            if dir.canonicalize().ok().as_deref() != Some(dir.as_path()) {
+                return Err("CACHE_ROOT_UNAVAILABLE".to_string());
+            }
+        }
+        studio_media::clip_cleanup::managed_clips(&dir, days, digest.as_deref())
+    })
+    .await
+    .map_err(|_| "清理预览未完成")?;
+    let Ok(receipt) = answer else {
+        return Ok(IpcResponse::failure(
+            "CACHE_UNCHANGED",
+            "不能确认缓存身份、任务状态或预览已变化，请重新预览。",
+            true,
+            None,
+        ));
+    };
+    let ticket = if confirm.is_none() && receipt.eligible > 0 {
+        let token = uuid::Uuid::new_v4().to_string();
+        PREVIEW.lock().map_err(|_| "无法保存清理预览")?.replace((
+            id.to_owned(),
+            rev,
+            seq,
+            days,
+            receipt.token.clone(),
+            std::time::Instant::now(),
+            token.clone(),
+            voice,
+        ));
+        Some(token)
+    } else {
+        None
+    };
+    Ok(IpcResponse::success(
+        MaintenanceResult { receipt, ticket },
+        Some(rev),
+        Some(seq),
+    ))
+}
+
+#[cfg(test)]
+mod s06_failure_codes {
+    use super::failure_code;
+    #[test]
+    fn stage_uses_closed_tool_failures_not_raw_model_output() {
+        for code in [
+            "MEDIA_TOOL_NONZERO",
+            "MEDIA_TOOL_IO_FAILED",
+            "MEDIA_TOOL_LAUNCH_FAILED",
+            "MEDIA_TOOL_OUTPUT_LIMIT",
+            "MEDIA_TOOL_RECEIPT_MISSING",
+            "MEDIA_TOOL_BUSY",
+            "MEDIA_TOOL_TIMEOUT",
+        ] {
+            assert_eq!(
+                failure_code(&format!("safe local stage failed [{code}]")),
+                code
+            );
+        }
+        assert_eq!(
+            failure_code("private text/host-recording-secret"),
+            "PRODUCTION_STEP_FAILED"
+        );
+    }
 }

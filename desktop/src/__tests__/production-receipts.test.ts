@@ -26,7 +26,7 @@ function realProject() {
   const editor = useEditorStore();
   editor.loadStressFixture(3);
   const session=useImportSessionStore();
-  session.speakers=[{id:'fixture-speaker',name:'虚构讲师',role:'虚构',authorized:true,referenceText:'虚构参考句',noiseWarning:false,sampleDurationMs:4000,speakerRev:1}];
+  session.speakers=[{id:'fixture-speaker',name:'虚构讲师',role:'虚构',authorized:true,referenceText:'虚构参考句',noiseWarning:false,sampleDurationMs:4000,grant:{scope:'delivery',keep_playback:true,expires_unix:null},speakerRev:1}];
   session.selectedSpeakerId='fixture-speaker';
   editor.saveState='saved';
   for (const unit of editor.units) unit.reviewed = true;
@@ -78,6 +78,37 @@ describe('production and review entry points', () => {
     view.unmount();
   });
 
+  it('formal speech review requires explicit complete playback and version-bound choice (mock IPC; no human signing)', async () => {
+    const prod=realProject();
+    prod.state='blocked';
+    const item={review_id:'formal-key',unit_id:'stress-u-001',page:1,segment_id:'u0002',source:'第1页第二句：等待6分钟。',spoken:'第一页第二句：等待六分钟。',recognized:'第一夜第二句 等待六分鐘',wav_sha:'a'.repeat(64),srt_sha:'b'.repeat(64),machine_receipt_sha:'c'.repeat(64),seconds:2.9,machine_reason:'原机器未通过',decision:'pending'};
+    let accepted=false;
+    invoke.mockImplementation(async (command:string) => {
+      if(command==='media_speech_review_list')return ack([{...item,decision:accepted?'accepted':'pending'}]);
+      if(command==='media_speech_review_play')return ack({item,ticket:'exact-ticket',audio_data_url:'data:audio/wav;base64,UklGRgAAAAA='});
+      if(command==='media_speech_review_decide'){accepted=true;return ack(true)}
+      throw new Error('unexpected command '+command);
+    });
+    const view=mount(ProductionView);
+    const button=(name:string)=>view.findAll('button').find(b=>b.text()===name)!;
+    await button('查看正式疑音复听').trigger('click');await flushPromises();
+    expect(view.text()).toContain(item.recognized);
+    await button('加载原始正式句音频').trigger('click');await flushPromises();
+    expect(button('接受此句（人工）').attributes('disabled')).toBeDefined();
+    expect(invoke).not.toHaveBeenCalledWith('media_speech_review_decide',expect.anything());
+    await view.get('audio[aria-label="原始正式疑音"]').trigger('ended');
+    await view.get('.speech-review-panel input[type="checkbox"]').setValue(true);
+    expect(button('接受此句（人工）').attributes('disabled')).toBeUndefined();
+    await button('接受此句（人工）').trigger('click');await flushPromises();
+    expect(invoke).toHaveBeenCalledWith('media_speech_review_decide',{req:expect.objectContaining({...lock,body:{unit_id:item.unit_id,review_id:item.review_id,segment_id:item.segment_id,ticket:'exact-ticket',accepted:true,heard:true}})});
+    expect(view.text()).toContain('人工接受（非机器通过）');
+    expect(button('从已复核断点续做')).toBeDefined();
+    useEditorStore().draftSeq+=1;await flushPromises();
+    expect(view.text()).not.toContain(item.recognized);
+    expect(button('从已复核断点续做')).toBeUndefined();
+    view.unmount();
+  });
+
   it('rejects gaps, a foreign job, stale sequence, and bare success', async () => {
     const prod = realProject();
     for (const reply of [ack([]), ack([{ ...event, job_id: 'j-2' }]),
@@ -111,9 +142,23 @@ describe('production and review entry points', () => {
     expect(invoke).toHaveBeenCalledTimes(1);
   });
 
+  it('rejects an incomplete, duplicate or reordered current scene list before any operator review', async () => {
+    const prod = realProject();
+    const ids=useEditorStore().units.map(u=>u.id);
+    for(const scenes of [ids.slice(0,2),[ids[0],ids[0],ids[2]],[...ids].reverse(),['old',...ids.slice(1)]]){
+      prod.resetForProject(false);
+      invoke.mockResolvedValueOnce(ack({...job,state:'succeeded'}))
+        .mockResolvedValueOnce(ack([{...event,status:'succeeded',done:3}]))
+        .mockResolvedValueOnce(ack({passed:true,checked_units:3,next_state:'review'}))
+        .mockResolvedValueOnce(ack({job_id:'j-1',qc_receipt_id:'qc-1',scene_ids:scenes,reviewed:false}));
+      expect(await prod.startBackendJob()).toBe(false);
+      expect(prod.canReview).toBe(false);
+    }
+  });
+
   it('accepts appended job events, requires current native QC, scene checks and explicit main review before export', async () => {
     const prod = realProject();
-    const receipt = { job_id: 'j-1', qc_receipt_id: 'qc-1', scene_ids: ['sc-1', 'sc-2'], reviewed: false };
+    const receipt = { job_id: 'j-1', qc_receipt_id: 'qc-1', scene_ids: useEditorStore().units.map(u=>u.id), reviewed: false };
     const hash = 'a'.repeat(64);
     invoke.mockResolvedValueOnce(ack({ ...job, state: 'running', error_code: null }))
       .mockResolvedValueOnce(ack([{ ...event, status: 'running' }, { ...event, seq: 2, status: 'succeeded', done: 3 }]))
@@ -125,23 +170,26 @@ describe('production and review entry points', () => {
     expect(prod.canExportNative).toBe(false);
     await prod.exportNative('课程');
     expect(invoke).toHaveBeenCalledTimes(4);
-    prod.toggleNativeScene('sc-1'); // not yet opened
+    prod.toggleNativeScene(receipt.scene_ids[0]!); // not yet opened
     expect(prod.nativeSceneChecks).toEqual([]);
     invoke.mockResolvedValueOnce(ack(true));
     await prod.playNativeCandidate();
-    prod.toggleNativeScene('sc-1');
+    prod.toggleNativeScene(receipt.scene_ids[0]!);
     expect(await prod.confirmNativeReview('审核人', true, true)).toBe(false);
-    prod.toggleNativeScene('sc-2');
+    prod.toggleNativeScene(receipt.scene_ids[1]!);
+    prod.toggleNativeScene(receipt.scene_ids[2]!);
     expect(await prod.confirmNativeReview('审核人', false, true)).toBe(false);
     expect(prod.canExportNative).toBe(false);
     invoke.mockResolvedValueOnce(ack(true)).mockResolvedValueOnce(ack({ ...receipt, reviewed: true }));
     expect(await prod.confirmNativeReview('审核人', true, true)).toBe(true);
     expect(invoke).toHaveBeenCalledWith('media_primary_review', { req: expect.objectContaining({
-      ...lock, body: { job_id: 'j-1', qc_receipt_id: 'qc-1', reviewed_scene_ids: ['sc-1','sc-2'],
+      ...lock, body: { job_id: 'j-1', qc_receipt_id: 'qc-1', reviewed_scene_ids: receipt.scene_ids,
         reviewer: '审核人', continuous_listening: true, continuous_watching: true }
     }) });
     expect(prod.canExportNative).toBe(true);
-    invoke.mockResolvedValueOnce(ack('native-dir-token')).mockResolvedValueOnce(ack({
+    invoke.mockResolvedValueOnce(ack({token:'native-dir-token',target:'C:/mock-delivery'}));
+    expect(await prod.exportNative('课程')).toBe(false);expect(prod.exportPlan?.target).toBe('C:/mock-delivery');
+    invoke.mockResolvedValueOnce(ack({
       target_dir: 'C:/mock-delivery', index: { bundle_name: '课程', reviewer: '审核人', media_bundle_sha256: hash,
       files: [{ relative_path: 'lesson.mp4', sha256: hash, bytes: 123 }] } }));
     expect(await prod.exportNative('课程')).toBe(true);

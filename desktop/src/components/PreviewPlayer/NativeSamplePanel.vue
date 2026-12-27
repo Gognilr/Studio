@@ -1,16 +1,15 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed } from 'vue';
 import { useNativeSampleStore } from '../../stores/sample';
 import { useEditorStore } from '../../stores/editor';
 import NativeSampleVideo from './NativeSampleVideo.vue';
 const sample = useNativeSampleStore(), editor = useEditorStore();
-const extras = ref<string[]>([]);
-watch(() => editor.contentVersion, () => { extras.value = []; });
+const extras = computed(()=>sample.extras);
 const selected = computed(() => editor.selectedUnit);
 function addCurrent() {
   const id = selected.value?.id;
   if (!id || sample.busy) return;
-  extras.value = extras.value.includes(id) ? extras.value.filter(x => x !== id) : [...extras.value, id];
+  sample.setExtras(extras.value.includes(id) ? extras.value.filter(x => x !== id) : [...extras.value, id]);
 }
 const duration = computed(() => Math.round((sample.result?.duration_ms ?? 0)/1000));
 </script>
@@ -21,7 +20,7 @@ const duration = computed(() => Math.round((sample.result?.duration_ms ?? 0)/100
         <h2 id="native-sample-title">本机代表片</h2>
         <p>自动选择开场、术语与问答等代表语段，可额外加入当前段。制作真实音画样片并在此内嵌播放；不支持解码或较大文件可使用系统播放器。代表片不代表全课制作、机检或主审通过。</p>
       </div>
-      <span class="status-pill" :class="sample.playable ? 'ok' : 'warn'">{{ sample.playable ? '样片回执已确认' : '待制作' }}</span>
+      <span class="status-pill" :class="sample.playable ? 'ok' : 'warn'">{{ sample.playable ? '已生成' : sample.status==='skipped' ? '已跳过，未核听' : sample.status==='stale' ? '原范围已过期' : '未生成' }}</span>
     </div>
     <div class="sample-actions">
       <button class="btn-secondary" type="button" :disabled="!selected || sample.busy" :aria-pressed="selected ? extras.includes(selected.id) : false" @click="addCurrent">
@@ -31,6 +30,7 @@ const duration = computed(() => Math.round((sample.result?.duration_ms ?? 0)/100
         {{ sample.busy ? '正在等待本机回执…' : '制作代表片' }}
       </button>
       <button class="btn-secondary" type="button" :disabled="!sample.playable || sample.busy" @click="sample.replay()">在系统播放器打开代表片</button>
+      <button v-if="!sample.playable && !sample.busy" class="btn-secondary" @click="sample.skip()">跳过本次样片</button>
     </div>
     <p v-if="extras.length">额外选段：{{ extras.join('、') }}</p>
     <p v-if="!sample.eligible">{{ sample.playable ? '已核验的原有代表片仍可播放；制作新样片须另行导入并授权讲师录音。' : '请先恢复课件来源、授权讲师并核对全部讲稿，再制作代表片。' }}</p>

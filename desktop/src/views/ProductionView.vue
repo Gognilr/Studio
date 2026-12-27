@@ -3,6 +3,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useProductionStore } from '../stores/production';
 import { useImportSessionStore } from '../stores/session';
 import { useEditorStore } from '../stores/editor';
+import { exportJobDiagnostics, manageClipCache, listSpeechReviews,playSpeechReview,decideSpeechReview,type SpeechReviewItem,type SpeechReviewPlayback,type ProductionLock } from '../ipc/client';
+
+import { displayStage, displayLogStage, displayStatus, unitStateText } from '../productionDisplay';
+import { diagnosticSummary, jobClock, phaseEstimate } from '../productionMetrics';
 
 const emit = defineEmits<{
   jumpToScriptUnit: [unitId: string];
@@ -18,6 +22,7 @@ const reelFilter = ref<'all' | 'running' | 'done' | 'error'>('all');
 const selectedUnitId = ref<string>('');
 const copiedTip = ref(false);
 const elapsedSec = ref(0);
+const stageEta = computed(() => phaseEstimate(prod.eventLog,prod.priorTimings));
 let elapsedTimer: ReturnType<typeof setInterval> | undefined;
 
 function formatElapsed(sec: number): string {
@@ -28,13 +33,13 @@ function formatElapsed(sec: number): string {
 }
 
 function updateElapsed() {
-  if (!prod.isDemo && typeof prod.startedAtMs === 'number' && prod.state === 'running') {
-    elapsedSec.value = Math.max(0, Math.floor((Date.now() - prod.startedAtMs) / 1000));
+  if (!prod.isDemo && typeof prod.startedAtMs === 'number') {
+    elapsedSec.value = Math.max(0, Math.floor(jobClock(prod.eventLog, Date.now()) / 1000));
   }
 }
 
 watch(
-  () => [prod.state, prod.startedAtMs, prod.isDemo],
+  () => [prod.state, prod.startedAtMs, prod.isDemo,prod.lastSeq],
   () => {
     clearInterval(elapsedTimer);
     elapsedTimer = undefined;
@@ -60,6 +65,53 @@ onBeforeUnmount(() => {
   clearInterval(elapsedTimer);
 });
 
+// Exact production-failure audio, never an audition or the final review.
+const speechItems=ref<SpeechReviewItem[]>([]);
+const speechPlayback=ref<SpeechReviewPlayback|null>(null);
+const speechHeard=ref(false);
+const speechConfirmed=ref(false);
+const speechBusy=ref(false);
+const speechMessage=ref('');
+let speechEpoch=0;
+const speechLock=():ProductionLock=>({project_id:editor.projectId,base_revision:editor.activeRevision,draft_seq:editor.draftSeq});
+const mayReviewSpeech=computed(()=>!prod.isDemo&&!prod.isActiveJob&&!editor.hasUnsavedChanges&&!editor.readOnly&&!!editor.projectId&&session.canSynthesizeVoice);
+const sameSpeechContext=(e:number,l:ProductionLock)=>e===speechEpoch&&mayReviewSpeech.value&&l.project_id===editor.projectId&&l.base_revision===editor.activeRevision&&l.draft_seq===editor.draftSeq;
+function clearSpeech(){speechEpoch++;speechItems.value=[];speechPlayback.value=null;speechHeard.value=false;speechConfirmed.value=false;speechBusy.value=false;speechMessage.value='';}
+watch(()=>[editor.projectId,editor.activeRevision,editor.draftSeq,editor.hasUnsavedChanges,editor.readOnly,session.selectedSpeaker?.id,session.selectedSpeaker?.speakerRev,session.canSynthesizeVoice,prod.isActiveJob],clearSpeech);
+onBeforeUnmount(clearSpeech);
+async function refreshSpeech(){
+  if(!mayReviewSpeech.value)return;
+  clearSpeech();const e=speechEpoch,l=speechLock();speechBusy.value=true;
+  try {const r=await listSpeechReviews(l);if(!sameSpeechContext(e,l))return;
+    if(!r.ok)throw new Error(r.error.message);
+    if(r.revision!==l.base_revision||r.draft_seq!==l.draft_seq)throw new Error("疑音回执版本已变化。");
+    speechItems.value=r.data;
+    if(!r.data.length)speechMessage.value='当前活跃授权与保存版本没有待复听的正式疑音。';
+  } catch(err){if(sameSpeechContext(e,l))speechMessage.value=err instanceof Error?err.message:'无法取得正式疑音。';}
+  finally {if(e===speechEpoch)speechBusy.value=false;}
+}
+async function loadSpeech(item:SpeechReviewItem){
+  if(!mayReviewSpeech.value||speechBusy.value)return;const e=++speechEpoch,l=speechLock();speechPlayback.value=null;speechHeard.value=false;speechConfirmed.value=false;speechBusy.value=true;speechMessage.value='';
+  try {const r=await playSpeechReview(l,item);if(!sameSpeechContext(e,l))return;
+    if(!r.ok)throw new Error(r.error.message);
+    if(r.revision!==l.base_revision||r.draft_seq!==l.draft_seq)throw new Error("疑音回执版本已变化。");
+    if(r.data.item.review_id!==item.review_id||r.data.item.segment_id!==item.segment_id||r.data.item.wav_sha!==item.wav_sha||!r.data.audio_data_url.startsWith('data:audio/wav;base64,UklGR'))throw new Error('疑音回放身份已变化。');
+    speechPlayback.value=r.data;
+  }catch(err){if(sameSpeechContext(e,l))speechMessage.value=err instanceof Error?err.message:'无法播放正式疑音。';}
+  finally{if(e===speechEpoch)speechBusy.value=false;}
+}
+async function markSpeech(accepted:boolean){
+  const p=speechPlayback.value;if(!p||!speechHeard.value||!speechConfirmed.value||speechBusy.value||!mayReviewSpeech.value)return;
+  const e=speechEpoch,l=speechLock();speechBusy.value=true;
+  try{const r=await decideSpeechReview(l,p.item,p.ticket,accepted,true);if(!sameSpeechContext(e,l))return;
+    if(!r.ok)throw new Error(r.error.message);
+    if(r.revision!==l.base_revision||r.draft_seq!==l.draft_seq)throw new Error("疑音回执版本已变化。");
+    await refreshSpeech();
+    if(l.project_id!==editor.projectId||l.base_revision!==editor.activeRevision||l.draft_seq!==editor.draftSeq)return;
+    speechMessage.value=accepted?'已记录当前正式句的人工接受；不是机器或全课签收。可点击从断点续做。':'已记录拒绝。请修正该段并保存，不会使用此音频。';
+  }catch(err){if(sameSpeechContext(e,l))speechMessage.value=err instanceof Error?err.message:'疑音判定未记录。';}
+  finally{if(e===speechEpoch)speechBusy.value=false;}
+}
 const nativeStateLabel = computed(() => ({
   idle: '待制作',
   checking: '准备中',
@@ -147,75 +199,43 @@ const safeEventLog = computed(() => (Array.isArray(prod.eventLog) ? prod.eventLo
 
 const stageIndex = computed(() => {
   const stageKey = prod.currentStageKey ?? 'preflight';
-  if (prod.state === 'completed' || prod.canReview) return 4;
+  if (prod.canReview) return 4;
   if (prod.state === 'blocked' && stageKey === 'preflight') return 0;
   if (stageKey === 'voice') return 1;
-  if (stageKey === 'render') return 2;
+  if (stageKey === 'render' || stageKey === 'mux') return 2;
   if (stageKey === 'qc' || stageKey === 'completion') return 3;
   return 0;
 });
 
 const pipelineDefs = computed(() => [
-  { idx: 0, label: '开跑预检', sub: '授权 · 版本 · 语气' },
-  { idx: 1, label: '语音与对齐', sub: 'GPT-SoVITS + ASR' },
-  { idx: 2, label: '视频合成', sub: 'FFmpeg 封装字幕' },
+  { idx: 0, label: '制作前检查', sub: '授权 · 版本 · 语气' },
+  { idx: 1, label: '语音与对齐', sub: '配音与字幕对齐' },
+  { idx: 2, label: '视频合成', sub: '合成画面与字幕' },
   { idx: 3, label: '机器质检', sub: '回执与时长核验' },
 ]);
 
 function pipelineState(idx: number): 'done' | 'active' | 'blocked' | 'pending' {
-  if (prod.state === 'completed' || prod.canReview) return 'done';
+  if (prod.canReview) return 'done';
   if ((prod.state === 'blocked' || hasPreflightBlocker.value) && idx === stageIndex.value) return 'blocked';
   if (stageIndex.value > idx) return 'done';
   if (stageIndex.value === idx && (prod.state === 'running' || prod.state === 'checking' || prod.state === 'paused' || prod.state === 'pausing')) return 'active';
   return 'pending';
 }
 
-const RING_CIRCUMFERENCE = 2 * Math.PI * 48;
-const ringStrokeOffset = computed(() => {
-  if (prod.state === 'completed' || prod.canReview) return 0;
-  if (prod.state === 'blocked' || hasPreflightBlocker.value) return RING_CIRCUMFERENCE * 0.9;
-  if (progressPercent.value !== null) {
-    return RING_CIRCUMFERENCE * (1 - progressPercent.value / 100);
-  }
-  if (prod.state === 'running' || prod.state === 'checking') return RING_CIRCUMFERENCE * 0.72;
-  return RING_CIRCUMFERENCE;
-});
-
-const ringGradientId = computed(() => {
-  if (prod.state === 'completed' || prod.canReview) return 'url(#prodRingDone)';
-  if (prod.state === 'blocked' || hasPreflightBlocker.value) return 'url(#prodRingErr)';
-  return 'url(#prodRingOk)';
-});
-
-const ringCenterBig = computed(() => {
-  if (prod.state === 'completed' || prod.canReview) return '100%';
-  if (prod.state === 'blocked' || hasPreflightBlocker.value) return '!';
-  if (progressPercent.value !== null) return `${progressPercent.value}%`;
-  return prod.state === 'running' || prod.state === 'checking' ? `${prod.doneCount}` : '0%';
-});
-
-const errorUnitId = computed(() => {
-  const err = prod.lastBackendError;
-  if (!err) return null;
-  const match = err.match(/\b(u-\d+|[a-zA-Z0-9_-]*-[a-f0-9-]{4,})\b/);
-  if (match && editor.units.some((u) => u.id === match[1])) {
-    return match[1]!;
-  }
-  return null;
-});
+const failedUnit = computed(() => [...safeEventLog.value].reverse().find(ev => ev.status === 'failed')?.unit_id ?? null);
+const errorUnitId = computed(() => editor.units.some(u => u.id === failedUnit.value) ? failedUnit.value : null);
 
 function unitStatus(unitId: string, index: number): 'done' | 'running' | 'queued' | 'error' {
   const unit = editor.units[index];
   if (unit && unit.reference !== 'neutral') return 'error';
   if (errorUnitId.value === unitId && prod.state === 'blocked') return 'error';
-  if (prod.state === 'completed' || prod.canReview) return 'done';
+  if (prod.canReview) return 'done';
+  const observed = [...safeEventLog.value].reverse().find(e => e.stage === prod.currentStageKey && e.unit_id === unitId);
+  if (observed?.event === 'unit_computed' || observed?.event === 'unit_reused') return 'done';
   if (prod.activeJobId && prod.currentUnitLabel === unitId && ['running', 'paused', 'pausing', 'checking'].includes(prod.state)) {
     return 'running';
   }
-  if (prod.activeJobId && (prod.currentStageKey ?? 'preflight') !== 'preflight') {
-    if (index < prod.doneCount) return 'done';
-    if (index === prod.doneCount && prod.state === 'running') return 'running';
-  }
+  // An ordinal is not proof that this particular unit finished.
   return 'queued';
 }
 
@@ -275,14 +295,40 @@ function formatLogStatusClass(status: string): string {
   return 'is-run';
 }
 
+const revokedVoice=ref(false);
+const retention=ref<number|null>(null), cleanupTicket=ref<string|null>(null), cleanupNote=ref(''),cleanupBusy=ref(false);
+let cleanupEpoch=0;
+watch(()=>[editor.projectId,editor.activeRevision,editor.draftSeq,retention.value,revokedVoice.value,prod.isActiveJob],()=>{cleanupEpoch++;cleanupTicket.value=null;cleanupNote.value='';cleanupBusy.value=false;});
+async function handleCleanup(commit:boolean) {
+  if(cleanupBusy.value||!retention.value||prod.isActiveJob||!editor.projectId||editor.readOnly||editor.hasUnsavedChanges||commit&&!cleanupTicket.value)return;
+  const epoch=++cleanupEpoch;cleanupBusy.value=true;
+  try{
+    const r=await manageClipCache(speechLock(),retention.value,commit?cleanupTicket.value:null,revokedVoice.value);
+    if(epoch!==cleanupEpoch)return;
+    cleanupTicket.value=null;
+    if(!r.ok)throw new Error(r.error.message);
+    const v=r.data.receipt;cleanupTicket.value=r.data.ticket;
+    cleanupNote.value=commit?`已清理 ${v.removed} 件（${v.removed_bytes} 字节），失败 ${v.failed} 件。`:`可清理 ${v.eligible} 件（${v.bytes} 字节）；保留 ${v.protected} 项。尚未删除。`;
+  }catch(e){if(epoch===cleanupEpoch){cleanupTicket.value=null;cleanupNote.value=e instanceof Error?e.message:'未完成，请重新预览。';}}
+  finally{if(epoch===cleanupEpoch)cleanupBusy.value=false;}
+}
+function eventTitle(code:string):string {
+  const label:Record<string,string>={production_queued:'任务已入队',processing_unit:'处理当前工作项',paused_at_boundary:'已在安全边界暂停',unit_reused:'本段已校验并复用',unit_computed:'本段重新制作完成',ready_for_primary_review:'候选已保存，待人工复核',ready_session_only_checkpoint_failed:'本次可用，检查点未保存',PRODUCTION_INTERRUPTED:'上次进程已中断',SPEECH_REVIEW_REQUIRED:'本句需要人工复听',DISK_SPACE_UNAVAILABLE:'磁盘空间不可用',MEDIA_TOOL_TIMEOUT:'本机工具超时',MEDIA_TOOL_OUTPUT_LIMIT:'工具输出超出限额',MEDIA_TOOL_NONZERO:'本机工具返回失败',MEDIA_TOOL_LAUNCH_FAILED:'本机工具未能启动',MEDIA_TOOL_IO_FAILED:'本机工具或管道读写失败',MEDIA_TOOL_RECEIPT_MISSING:'本机工具没有生成当前回执',MEDIA_TOOL_BUSY:'本机工具正忙',MACHINE_CHECK_FAILED:'机器检查失败',PRODUCTION_STEP_FAILED:'本阶段失败'};
+  return Object.hasOwn(label,code) ? label[code]! : '未识别的事件';
+}
+
+const exportNote=ref(''),diagnosticBusy=ref(false);
+async function saveDiagnostic(){
+  const job=prod.activeJobId;if(!job||diagnosticBusy.value)return;diagnosticBusy.value=true;
+  try{const r=await exportJobDiagnostics(speechLock(),job);if(job!==prod.activeJobId)return;
+    exportNote.value=r.ok?(r.data?'已写入脱敏诊断包。':'已取消，没有写入。'):'未写入诊断包，可重新选择目录。';
+  }catch{if(job===prod.activeJobId)exportNote.value='导出失败，原任务未改变。';}finally{diagnosticBusy.value=false;}
+}
 async function copyDiagnostics() {
-  const lines = safeEventLog.value.map(
-    (ev) => `#${ev.seq} ${ev.stage}/${ev.status} ${ev.unit_id ?? '-'} ${ev.event}`,
-  );
-  if (prod.lastBackendError) lines.push(`ERROR: ${prod.lastBackendError}`);
-  const summary = lines.length ? lines.join('\n') : `状态：${nativeStateLabel.value}；项目：${editor.projectId || '未建项'} R${editor.activeRevision}#${editor.draftSeq}`;
+  // A support export is not a transcript: never include backend strings, source IDs or paths.
+  const summary = diagnosticSummary(safeEventLog.value);
   try {
-    await navigator.clipboard?.writeText(summary);
+    await navigator.clipboard.writeText(summary);
     copiedTip.value = true;
     setTimeout(() => { copiedTip.value = false; }, 2200);
   } catch {
@@ -297,52 +343,18 @@ async function copyDiagnostics() {
       <!-- 1. Hero Glass Telemetry Deck -->
       <div class="glass-panel telemetry-deck">
         <div class="telemetry-left">
-          <div class="ring-wrap" :class="{ 'is-pulsing': prod.state === 'running' || prod.state === 'checking' }">
-            <svg viewBox="0 0 128 128" class="ring-svg" aria-hidden="true">
-              <defs>
-                <linearGradient id="prodRingOk" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stop-color="#0ea5e9" />
-                  <stop offset="55%" stop-color="#2563eb" />
-                  <stop offset="100%" stop-color="#06b6d4" />
-                </linearGradient>
-                <linearGradient id="prodRingDone" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stop-color="#10b981" />
-                  <stop offset="100%" stop-color="#14b8a6" />
-                </linearGradient>
-                <linearGradient id="prodRingErr" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stop-color="#f43f5e" />
-                  <stop offset="100%" stop-color="#f59e0b" />
-                </linearGradient>
-              </defs>
-              <circle cx="64" cy="64" r="56" fill="none" stroke="rgba(14,116,184,0.22)" stroke-width="2" stroke-dasharray="2 6" />
-              <circle cx="64" cy="64" r="48" fill="none" stroke="#e2eefb" stroke-width="10" />
-              <circle
-                cx="64" cy="64" r="48" fill="none"
-                :stroke="ringGradientId"
-                stroke-width="10"
-                stroke-linecap="round"
-                :stroke-dasharray="RING_CIRCUMFERENCE"
-                :stroke-dashoffset="ringStrokeOffset"
-                class="ring-arc"
-              />
-            </svg>
-            <div class="ring-center tabular-nums">
-              <span class="ring-big" :class="{ 'is-err': prod.state === 'blocked' || hasPreflightBlocker, 'is-ok': prod.state === 'completed' || prod.canReview }">{{ ringCenterBig }}</span>
-              <span class="ring-sub">{{ nativeStateLabel }}</span>
-            </div>
-          </div>
-
           <div class="telemetry-meta">
             <div class="meta-pills">
               <span class="status-pill" :class="prod.canReview ? 'ok' : (prod.state === 'blocked' || hasPreflightBlocker ? 'block' : 'demo')">{{ nativeStateLabel }}</span>
               <span v-if="editor.projectId" class="meta-chip tabular-nums">R{{ editor.activeRevision }} · 草稿 #{{ editor.draftSeq }}</span>
             </div>
-            <h1 id="prod-title" class="step-title">{{ prod.currentStage }}</h1>
+            <h1 id="prod-title" class="step-title">{{ displayStage(prod.currentStage) }}</h1>
             <p class="prod-sub">真实制作 · 仅显示本机当前讲稿版本的任务事件与机检回执。</p>
             <div class="meta-stats tabular-nums">
               <span>耗时 <strong>{{ formatElapsed(elapsedSec) }}</strong></span>
+              <span v-if="prod.activeJobId">本阶段剩余：{{ stageEta ? formatElapsed(stageEta.remaining/1000) + (stageEta.mode === 'unit_reused' ? '（按最近缓存段估算）' : '（按最近新制段估算）') : '估算中' }}</span>
               <span>事件 <strong>#{{ prod.lastSeq }}</strong></span>
-              <span><strong>{{ prod.doneCount }}/{{ prod.totalCount ?? editor.units.length }}</strong> 段</span>
+              <span v-if="prod.totalCount !== null">本阶段 <strong>{{ prod.doneCount }}/{{ prod.totalCount }}</strong></span><span v-else>本阶段总量待确定</span>
             </div>
           </div>
         </div>
@@ -358,12 +370,10 @@ async function copyDiagnostics() {
               <div class="pipe-node-top">
                 <span class="pipe-label">{{ p.label }}</span>
                 <span class="pipe-badge tabular-nums">
-                  {{ pipelineState(p.idx) === 'done' ? '✓' : pipelineState(p.idx) === 'blocked' ? '!' : pipelineState(p.idx) === 'active' ? '●' : p.idx + 1 }}
+                  {{ { done: '已完成', blocked: '需处理', active: nativeStateLabel, pending: '待处理' }[pipelineState(p.idx)] }}
                 </span>
               </div>
-              <div class="pipe-bar-track">
-                <div class="pipe-bar-fill" />
-              </div>
+
               <div class="pipe-sub">{{ p.sub }}</div>
             </div>
           </div>
@@ -375,9 +385,9 @@ async function copyDiagnostics() {
               <span v-else>本阶段已完成 {{ prod.doneCount }} 段，总量尚未确定</span>
               <span>当前语段：{{ prod.currentUnitLabel }}</span>
             </div>
-            <div class="progress-track" role="progressbar" :aria-valuenow="progressPercent ?? undefined" aria-valuemin="0" aria-valuemax="100">
+            <div :class="{ 'progress-track': progressPercent !== null }" role="progressbar" aria-label="本阶段制作进度" :aria-valuetext="progressPercent === null ? `已完成 ${prod.doneCount} 段，总量未知` : undefined" :aria-valuenow="progressPercent ?? undefined" aria-valuemin="0" aria-valuemax="100">
               <div v-if="progressPercent !== null" class="progress-fill" :style="{ width: `${progressPercent}%` }" />
-              <div v-else class="progress-indeterminate" />
+
             </div>
           </div>
 
@@ -399,7 +409,39 @@ async function copyDiagnostics() {
             <button v-if="prod.nativeSucceeded && !prod.canReview" type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.verifyNativeCandidate()">重新机检</button>
             <button v-if="!session.canSynthesizeVoice" type="button" class="btn-secondary" @click="emit('openSpeaker', $event.currentTarget as HTMLElement)">前往声音中心授权</button>
           </div>
+          <details v-if="editor.projectId && !editor.readOnly" class="cache-maintenance">
+            <summary>管理本课临时缓存</summary><p>只处理已核验、可重新生成的片段副本。历史成片、交付、未知文件和引用材料不动。</p>
+            <label>清理范围 <select v-model="revokedVoice"><option :value="false">临时视频副本</option><option :value="true">本次已撤权的语音副本</option></select></label>
+            <p v-if="revokedVoice">仅处理仍能证明已撤权且属于本课的缓存副本。旧版、无法证明来源与已导出的内容保留；撤权禁用立即生效，不依赖清理。</p>
+            <label>保留期 <select v-model.number="retention"><option :value="null">未设置，不清理</option><option :value="7">7 天</option><option :value="30">30 天</option><option :value="90">90 天</option></select></label>
+            <button type="button" :disabled="!retention||cleanupBusy||prod.isActiveJob||editor.hasUnsavedChanges" @click="handleCleanup(false)">预览可清理范围</button>
+            <button v-if="cleanupTicket" type="button" :disabled="cleanupBusy" @click="handleCleanup(true)">清理已预览的缓存</button><p role="status">{{ cleanupNote }}</p>
+          </details>
+          <section v-if="mayReviewSpeech" class="speech-review-panel" aria-label="正式疑音人工复听" style="border-top:1px solid var(--line,#dce3eb);padding:14px 0">
+            <button type="button" class="btn-secondary" :disabled="speechBusy" @click="refreshSpeech">查看正式疑音复听</button>
+            <p v-if="speechMessage" role="status">{{ speechMessage }}</p>
+            <div v-for="item in speechItems" :key="item.review_id+item.segment_id" style="margin:12px 0">
+              <strong>第 {{ item.page }} 页 · {{ item.unit_id }} / {{ item.segment_id }}</strong>
+              <p>原稿：{{ item.source }}</p><p>实际送读：{{ item.spoken }}</p><p>机器原转写：{{ item.recognized }}</p>
+              <p>{{ item.machine_reason }}；{{ item.decision==='pending'?'待人工复听':item.decision==='accepted'?'人工接受（非机器通过）':'人工拒绝' }}<span v-if="item.reviewer"> · {{ item.reviewer }}</span></p>
+              <details><summary>查看原始证据身份</summary><p>原始 WAV SHA-256：<code style="overflow-wrap:anywhere">{{ item.wav_sha }}</code></p><p>句级 SRT SHA-256：<code style="overflow-wrap:anywhere">{{ item.srt_sha }}</code></p><p>原机器回执 SHA-256：<code style="overflow-wrap:anywhere">{{ item.machine_receipt_sha }}</code></p></details>
+              <button v-if="item.decision==='pending'" type="button" class="btn-secondary" :disabled="speechBusy" @click="loadSpeech(item)">加载原始正式句音频</button>
+            </div>
+            <div v-if="speechPlayback">
+              <p>正式失败 WAV · {{ speechPlayback.item.seconds.toFixed(2) }} 秒</p>
+              <audio :key="speechPlayback.ticket" :src="speechPlayback.audio_data_url" controls preload="metadata" aria-label="原始正式疑音" @ended="speechHeard=true" @play="speechConfirmed=false" />
+              <label><input type="checkbox" v-model="speechConfirmed" :disabled="!speechHeard||speechBusy" /> 我已完整复听此原始正式句，并结合原稿与课程上下文确认实际读法。同音字不能只靠听觉区分；此判定不代表机器或全课通过。</label>
+              <div class="control-row">
+                <button type="button" class="btn-primary" :disabled="speechBusy||!speechHeard||!speechConfirmed" @click="markSpeech(true)">接受此句（人工）</button>
+                <button type="button" class="btn-secondary" :disabled="speechBusy||!speechHeard||!speechConfirmed" @click="markSpeech(false)">拒绝此句</button>
+              </div>
+            </div>
+            <button v-if="speechItems.length&&speechItems.every(x=>x.decision==='accepted')&&prod.canStartNative" type="button" class="btn-primary" :disabled="speechBusy" @click="prod.startBackendJob()">从已复核断点续做</button>
+          </section>
 
+
+          <p v-if="prod.lastPreservedNote" class="preserved-box" role="status">{{ prod.lastPreservedNote }}</p>
+          <button v-if="prod.nativeSucceeded && prod.lastPreservedNote?.includes('检查点未保存')" type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.retryCheckpoint()">补存当前候选</button>
           <p v-if="prod.nativeBusy" class="status-note" role="status">正在等待本机核验回执…</p>
           <div v-if="prod.lastBackendError" class="backend-alert" role="alert">
             <span>{{ prod.lastBackendError }}</span>
@@ -462,14 +504,14 @@ async function copyDiagnostics() {
         <div class="glass-panel reel-panel">
           <div class="panel-head">
             <div>
-              <h2 class="panel-title">全课 {{ reelCounts.all }} 段胶片热力矩阵</h2>
-              <p class="panel-sub">点击任意方块查看该段详情、页码与实时状态</p>
+              <h2 class="panel-title">全课语段（{{ reelCounts.all }}）</h2>
+              <p class="panel-sub">选择语段查看原句；可按状态突出显示，其他语段仍可选择。</p>
             </div>
-            <div class="reel-filters" role="group" aria-label="按状态筛选语段">
-              <button type="button" class="flt-btn" :class="{ active: reelFilter === 'all' }" @click="reelFilter = 'all'">全部 {{ reelCounts.all }}</button>
-              <button type="button" class="flt-btn" :class="{ active: reelFilter === 'running' }" @click="reelFilter = 'running'">处理中 {{ reelCounts.running }}</button>
-              <button type="button" class="flt-btn" :class="{ active: reelFilter === 'done' }" @click="reelFilter = 'done'">完成 {{ reelCounts.done }}</button>
-              <button type="button" class="flt-btn" :class="{ active: reelFilter === 'error' }" @click="reelFilter = 'error'">冲突 {{ reelCounts.error }}</button>
+            <div class="reel-filters" role="group" aria-label="按状态突出显示语段">
+              <button type="button" class="flt-btn" :class="{ active: reelFilter === 'all' }" :aria-pressed="reelFilter === 'all'" @click="reelFilter = 'all'">全部 {{ reelCounts.all }}</button>
+              <button type="button" class="flt-btn" :class="{ active: reelFilter === 'running' }" :aria-pressed="reelFilter === 'running'" @click="reelFilter = 'running'">处理中 {{ reelCounts.running }}</button>
+              <button type="button" class="flt-btn" :class="{ active: reelFilter === 'done' }" :aria-pressed="reelFilter === 'done'" @click="reelFilter = 'done'">完成 {{ reelCounts.done }}</button>
+              <button type="button" class="flt-btn" :class="{ active: reelFilter === 'error' }" :aria-pressed="reelFilter === 'error'" @click="reelFilter = 'error'">需处理 {{ reelCounts.error }}</button>
             </div>
           </div>
 
@@ -486,11 +528,12 @@ async function copyDiagnostics() {
                   dimmed: reelFilter !== 'all' && item.status !== reelFilter,
                 },
               ]"
+              :aria-pressed="inspectedItem?.unit.id === item.unit.id"
               :title="`第 ${item.unit.page} 页 · ${item.unit.id}（${item.unit.reference}）`"
               @click="selectedUnitId = item.unit.id"
             >
               <span class="cell-id">{{ item.shortId }}</span>
-              <span class="cell-page">P{{ item.unit.page }}</span>
+              <span class="cell-page">第{{ item.unit.page }}页</span><span class="cell-state">{{ unitStateText[item.status] }}</span>
             </button>
           </div>
           <p v-else class="muted">当前项目暂无语段。</p>
@@ -499,8 +542,8 @@ async function copyDiagnostics() {
             <span><i class="lg-dot is-done" />已完成</span>
             <span><i class="lg-dot is-running" />处理中</span>
             <span><i class="lg-dot is-queued" />排队中</span>
-            <span><i class="lg-dot is-error" />语气冲突</span>
-            <span class="lg-tip">按本机核心数动态留余量调度</span>
+            <span><i class="lg-dot is-error" />需处理</span>
+
           </div>
 
           <div v-if="inspectedItem" class="unit-inspector">
@@ -508,7 +551,7 @@ async function copyDiagnostics() {
               <div class="inspector-meta tabular-nums">
                 <strong>P{{ inspectedItem.unit.page }} · {{ inspectedItem.unit.id }}</strong>
                 <span class="insp-status" :class="`is-${inspectedItem.status}`">
-                  {{ { done: '已完成', running: '处理中…', queued: '排队中', error: '语气冲突' }[inspectedItem.status] }}
+                  {{ unitStateText[inspectedItem.status] }}
                 </span>
                 <span class="insp-extra">语气：{{ inspectedItem.unit.reference }} · {{ inspectedItem.chars }} 字 / 约 {{ inspectedItem.estSec }}s</span>
               </div>
@@ -538,26 +581,28 @@ async function copyDiagnostics() {
               <span>实时事件流</span>
               <span class="log-badge tabular-nums">{{ safeEventLog.length }}</span>
             </button>
+            <span role="status">{{ exportNote }}</span>
+            <button v-if="prod.activeJobId" type="button" class="btn-secondary compact" :disabled="diagnosticBusy" @click="saveDiagnostic">导出脱敏诊断包</button>
             <button type="button" class="btn-secondary compact" @click="copyDiagnostics">
               {{ copiedTip ? '已复制摘要' : '复制诊断摘要' }}
             </button>
           </div>
           <div v-if="logsOpen" class="log-body" :class="{ 'is-empty': safeEventLog.length === 0 }">
             <div v-if="safeEventLog.length === 0" class="log-empty">
-              暂无已接收的本机任务事件。点击「开始全课制作」后，此处将实时记录 `job_events`。
+              暂无已接收的本机任务事件。点击「开始全课制作」后，此处将显示实际制作记录。
             </div>
-            <div v-for="ev in safeEventLog" :key="ev.seq" class="log-row tabular-nums">
+            <div v-for="ev in safeEventLog.slice(-200)" :key="ev.seq" class="log-row tabular-nums">
               <span class="log-dot" :class="formatLogStatusClass(ev.status)" />
               <div class="log-content">
                 <span class="log-seq">#{{ String(ev.seq).padStart(2, '0') }}</span>
-                <span class="log-stage" :class="formatLogStatusClass(ev.status)">{{ ev.stage }}/{{ ev.status }}</span>
+                <span class="log-stage" :class="formatLogStatusClass(ev.status)">{{ displayLogStage(ev.stage) }} · {{ displayStatus(ev.status) }}</span>
                 <span v-if="ev.unit_id" class="log-unit">{{ ev.unit_id }}</span>
-                <span class="log-msg">{{ ev.event }}</span>
+                <span class="log-msg">{{ eventTitle(ev.event) }}</span>
               </div>
             </div>
           </div>
           <div class="log-foot">
-            <span>仅展示本机真实 `job_events` 回执</span>
+            <span>仅列出本机收到的任务记录</span>
             <span class="log-safe">● 离线安全</span>
           </div>
         </div>
@@ -754,25 +799,9 @@ async function copyDiagnostics() {
   flex-direction: column;
 }
 
-.sunny-console {
-  flex: 1 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  padding: 2px;
-  border-radius: 18px;
-  background-image:
-    radial-gradient(640px 260px at 8% 0%, rgba(14, 165, 233, 0.1), transparent 65%),
-    radial-gradient(520px 240px at 94% 6%, rgba(6, 182, 212, 0.08), transparent 65%);
-}
+.sunny-console { flex:1 0 auto; display:flex; flex-direction:column; gap:16px; padding:2px; }
 
-.glass-panel {
-  background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(10px);
-  border: 1px solid rgba(14, 165, 233, 0.22);
-  border-radius: 16px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 8px 24px rgba(14, 74, 134, 0.07);
-}
+.glass-panel { background:var(--surface-panel); border:1px solid var(--border-subtle); }
 
 /* Telemetry Deck */
 .telemetry-deck {
@@ -895,30 +924,17 @@ async function copyDiagnostics() {
 
 .pipe-node {
   padding: 10px 12px;
-  border-radius: 12px;
-  border: 1px solid #d8e7f6;
-  background: #f7fbff;
+  border-radius:4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-track);
   color: var(--text-secondary);
   display: grid;
   gap: 7px;
 }
 
-.pipe-node.is-done {
-  border-color: #6ee7b7;
-  background: linear-gradient(145deg, #ecfdf5, #ffffff);
-  color: #065f46;
-}
-.pipe-node.is-active {
-  border-color: #38bdf8;
-  background: linear-gradient(145deg, #e0f2fe, #ffffff);
-  color: #0c4a6e;
-  box-shadow: 0 4px 12px rgba(14, 165, 233, 0.14);
-}
-.pipe-node.is-blocked {
-  border-color: #fda4af;
-  background: linear-gradient(145deg, #fff1f2, #ffffff);
-  color: #9f1239;
-}
+.pipe-node.is-done { border-inline-start:3px solid var(--status-ok); color:var(--status-ok); }
+.pipe-node.is-active { border-inline-start:3px solid var(--status-running); color:var(--status-running); }
+.pipe-node.is-blocked { border-inline-start:3px solid var(--status-block); color:var(--status-block); }
 
 .pipe-node-top {
   display: flex;
@@ -929,38 +945,28 @@ async function copyDiagnostics() {
   font-weight: 700;
 }
 
-.pipe-badge {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
-  background: #dceafa;
-  color: var(--text-secondary);
-}
+.pipe-badge { font-weight:600; font-size:12px; color:inherit; }
 
-.pipe-node.is-done .pipe-badge { background: #10b981; color: #fff; }
-.pipe-node.is-active .pipe-badge { background: #0284c7; color: #fff; }
-.pipe-node.is-blocked .pipe-badge { background: #e11d48; color: #fff; }
+.pipe-node.is-done .pipe-badge { color:inherit; }
+.pipe-node.is-active .pipe-badge { color:inherit; }
+.pipe-node.is-blocked .pipe-badge { color:inherit; }
 
 .pipe-bar-track {
   height: 5px;
   border-radius: 999px;
-  background: #e6f0fc;
+  background: var(--surface-track);
   overflow: hidden;
 }
 
 .pipe-bar-fill {
   height: 100%;
   width: 100%;
-  background: #dbeafe;
+  background: var(--surface-track);
 }
 .pipe-node.is-done .pipe-bar-fill { background: #10b981; }
 .pipe-node.is-blocked .pipe-bar-fill { background: #f43f5e; }
 .pipe-node.is-active .pipe-bar-fill {
-  background: linear-gradient(90deg, #0ea5e9 0%, #2dd4bf 50%, #2563eb 100%);
+  background:var(--surface-track);
   background-size: 200% 100%;
   animation: pipeShift 1.5s linear infinite;
 }
@@ -970,7 +976,7 @@ async function copyDiagnostics() {
   to { background-position: 200% 0%; }
 }
 
-.pipe-sub { font-size: 11px; opacity: 0.85; }
+.pipe-sub { font-size:12px; color:var(--text-secondary); }
 
 /* Pre-flight Lamps & Conflict Bridge */
 .preflight-section { display: grid; gap: 12px; }
@@ -983,7 +989,7 @@ async function copyDiagnostics() {
 
 .lamp-card {
   padding: 10px 12px;
-  border-radius: 12px;
+  border-radius:4px;
   background: rgba(255, 255, 255, 0.92);
   border: 1px solid #cce6db;
   display: flex;
@@ -1011,8 +1017,8 @@ async function copyDiagnostics() {
   border-radius: 50%;
   flex-shrink: 0;
 }
-.lamp-dot.is-ok { background: #10b981; box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16); }
-.lamp-dot.is-bad { background: #e11d48; box-shadow: 0 0 0 3px rgba(225, 29, 72, 0.16); }
+.lamp-dot.is-ok { background: #10b981;  }
+.lamp-dot.is-bad { background: #e11d48;  }
 
 .lamp-title {
   font-weight: 600;
@@ -1025,17 +1031,17 @@ async function copyDiagnostics() {
 .lamp-val {
   font-size: 12px;
   font-weight: 600;
-  color: #059669;
+  color:var(--status-ok);
   white-space: nowrap;
 }
-.lamp-card.is-bad .lamp-val { color: #be123c; font-weight: 700; }
+.lamp-card.is-bad .lamp-val { color:var(--status-block); font-weight: 700; }
 
 .conflict-bridge {
   padding: 16px 18px;
-  border-radius: 16px;
-  background: linear-gradient(135deg, #fff2f5 0%, #fff8f1 100%);
+  border-radius:4px;
+  background:var(--surface-track);
   border: 1px solid #fda4af;
-  box-shadow: 0 8px 22px rgba(225, 29, 72, 0.08);
+
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1055,7 +1061,7 @@ async function copyDiagnostics() {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  color: #881337;
+  color:var(--status-block);
   font-size: 14px;
 }
 
@@ -1065,7 +1071,7 @@ async function copyDiagnostics() {
   font-size: 11px;
   font-weight: 700;
   background: #ffe4e6;
-  color: #be123c;
+  color:var(--status-block);
   border: 1px solid #fda4af;
 }
 
@@ -1079,27 +1085,27 @@ async function copyDiagnostics() {
 
 .map-bad {
   padding: 3px 10px;
-  border-radius: 8px;
+  border-radius:4px;
   background: #ffffff;
   border: 1px solid #fda4af;
-  color: #be123c;
+  color:var(--status-block);
   font-weight: 600;
   text-decoration: line-through;
 }
-.map-arrow { color: #0284c7; font-weight: 700; }
+.map-arrow { color:var(--text-secondary); font-weight: 700; }
 .map-ok {
   padding: 3px 10px;
-  border-radius: 8px;
+  border-radius:4px;
   background: #ecfdf5;
   border: 1px solid #6ee7b7;
-  color: #047857;
+  color:var(--status-ok);
   font-weight: 600;
 }
 
 .conflict-desc {
   margin: 0;
   font-size: 12px;
-  color: #9f1239;
+  color:var(--status-block);
 }
 
 .conflict-actions {
@@ -1113,12 +1119,12 @@ async function copyDiagnostics() {
   min-height: 38px;
   padding: 0 14px;
   border: none;
-  border-radius: 10px;
+  border-radius:4px;
   background: #e11d48;
-  color: #fff;
+  color:var(--accent-primary-ink);
   font-size: 12px;
   font-weight: 700;
-  box-shadow: 0 4px 12px rgba(225, 29, 72, 0.24);
+
 }
 .btn-fix-rose:hover:not(:disabled) { background: #be123c; }
 .btn-fix-rose.compact { min-height: 32px; padding: 0 10px; }
@@ -1126,10 +1132,10 @@ async function copyDiagnostics() {
 .btn-outline-rose {
   min-height: 38px;
   padding: 0 12px;
-  border-radius: 10px;
+  border-radius:4px;
   border: 1px solid #fda4af;
   background: #fff;
-  color: #9f1239;
+  color:var(--status-block);
   font-size: 12px;
   font-weight: 600;
 }
@@ -1140,7 +1146,7 @@ async function copyDiagnostics() {
   border-radius: 6px;
   border: 1px solid #f59e0b;
   background: #fff;
-  color: #b45309;
+  color:var(--text-secondary);
   font-size: 12px;
   font-weight: 600;
   flex-shrink: 0;
@@ -1195,7 +1201,7 @@ async function copyDiagnostics() {
 .flt-btn {
   min-height: 28px;
   padding: 0 9px;
-  border-radius: 8px;
+  border-radius:4px;
   border: 1px solid var(--border-subtle);
   background: #fff;
   color: var(--text-secondary);
@@ -1203,12 +1209,7 @@ async function copyDiagnostics() {
   font-weight: 500;
 }
 
-.flt-btn.active {
-  background: #e0f2fe;
-  border-color: #7dd3fc;
-  color: #0284c7;
-  font-weight: 700;
-}
+.flt-btn.active { background:var(--accent-soft); border-color:var(--accent-primary); color:var(--accent-primary-hover); font-weight:700; }
 
 .reel-grid {
   flex: 1 1 0;
@@ -1222,10 +1223,10 @@ async function copyDiagnostics() {
 }
 
 .reel-cell {
-  border-radius: 9px;
-  border: 1px solid #cfe2f5;
-  background: #f4f9ff;
-  color: #476382;
+  border-radius:4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-track);
+  color:var(--text-secondary);
   padding: 7px 4px;
   display: flex;
   flex-direction: column;
@@ -1237,29 +1238,14 @@ async function copyDiagnostics() {
 }
 
 .reel-cell:hover { transform: translateY(-1px); }
-.reel-cell.is-done {
-  background: linear-gradient(145deg, #d1fae5, #ecfdf5);
-  border-color: #6ee7b7;
-  color: #065f46;
-}
-.reel-cell.is-running {
-  background: linear-gradient(145deg, #0ea5e9, #2563eb);
-  border-color: #0284c7;
-  color: #fff;
-  box-shadow: 0 0 0 3px rgba(14, 165, 233, 0.22);
-}
-.reel-cell.is-error {
-  background: linear-gradient(145deg, #ffe4e6, #fff1f2);
-  border-color: #fb7185;
-  color: #be123c;
-}
-.reel-cell.selected {
-  box-shadow: 0 0 0 2px #0284c7;
-}
-.reel-cell.dimmed { opacity: 0.28; }
+.reel-cell.is-done { background:var(--surface-panel); border-color:var(--status-ok); color:var(--status-ok); }
+.reel-cell.is-running { background:var(--surface-panel); border-color:var(--status-running); color:var(--status-running); }
+.reel-cell.is-error { background:var(--surface-panel); border-color:var(--status-block); color:var(--status-block); }
+.reel-cell.selected { outline:2px solid var(--accent-primary); outline-offset:-2px; background:var(--accent-soft); }
+.reel-cell.dimmed { background:var(--surface-track); border-style:dashed; border-color:var(--border-control); color:var(--text-secondary); }
 
 .cell-id { font-weight: 700; line-height: 1.1; }
-.cell-page { font-size: 11px; opacity: 0.85; line-height: 1.1; }
+.cell-state, .cell-page { font-size: 12px; line-height: 1.1; }
 
 .reel-legend {
   display: flex;
@@ -1268,7 +1254,7 @@ async function copyDiagnostics() {
   gap: 6px 14px;
   margin-top: auto;
   padding-top: 8px;
-  border-top: 1px solid #deecfb;
+  border-top: 1px solid var(--border-subtle);
   font-size: 12px;
   color: var(--text-secondary);
 }
@@ -1287,14 +1273,14 @@ async function copyDiagnostics() {
 }
 .lg-dot.is-done { background: #10b981; }
 .lg-dot.is-running { background: #0ea5e9; }
-.lg-dot.is-queued { background: #e6f0fc; border: 1px solid #b9d4f0; }
+.lg-dot.is-queued { background: var(--surface-track); border: 1px solid var(--border-subtle); }
 .lg-dot.is-error { background: #f43f5e; }
 .lg-tip { margin-left: auto; font-size: 11px; }
 
 .unit-inspector {
   padding: 12px;
-  border-radius: 12px;
-  background: #f3f9ff;
+  border-radius:4px;
+  background: var(--surface-track);
   border: 1px solid #cfe3f8;
   display: flex;
   flex-wrap: wrap;
@@ -1319,14 +1305,14 @@ async function copyDiagnostics() {
 }
 
 .insp-status { font-weight: 700; }
-.insp-status.is-done { color: #059669; }
-.insp-status.is-running { color: #0284c7; }
-.insp-status.is-error { color: #e11d48; }
+.insp-status.is-done { color:var(--status-ok); }
+.insp-status.is-running { color:var(--text-secondary); }
+.insp-status.is-error { color:var(--status-block); }
 .insp-status.is-queued { color: var(--text-secondary); }
 .insp-extra { color: var(--text-secondary); }
 
 .inspector-text {
-  color: #334e6f;
+  color:var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1354,8 +1340,8 @@ async function copyDiagnostics() {
 
 .log-head {
   padding: 12px 14px;
-  border-bottom: 1px solid #deecfb;
-  background: #f7fbff;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-track);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1376,7 +1362,7 @@ async function copyDiagnostics() {
 
 .log-chevron {
   font-size: 11px;
-  color: #0284c7;
+  color:var(--text-secondary);
   transition: transform 150ms ease;
 }
 .log-chevron.closed { transform: rotate(-90deg); }
@@ -1384,9 +1370,9 @@ async function copyDiagnostics() {
 .log-badge {
   padding: 1px 7px;
   border-radius: 999px;
-  background: #e0f2fe;
+  background: var(--surface-track);
   border: 1px solid #bae6fd;
-  color: #0284c7;
+  color:var(--text-secondary);
   font-size: 12px;
   font-weight: 700;
 }
@@ -1399,11 +1385,7 @@ async function copyDiagnostics() {
   display: grid;
   align-content: start;
   gap: 6px;
-  background-color: #f6faff;
-  background-image:
-    linear-gradient(to right, rgba(14, 165, 233, 0.06) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(14, 165, 233, 0.06) 1px, transparent 1px);
-  background-size: 26px 26px;
+  background:var(--surface-track);
 }
 
 .log-body.is-empty {
@@ -1420,9 +1402,9 @@ async function copyDiagnostics() {
 
 .log-row {
   padding: 6px 9px;
-  border-radius: 8px;
+  border-radius:4px;
   background: #fff;
-  border: 1px solid #dcebfa;
+  border: 1px solid var(--border-subtle);
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -1450,25 +1432,25 @@ async function copyDiagnostics() {
   overflow-wrap: anywhere;
 }
 
-.log-seq { color: #647f9d; }
+.log-seq { color:var(--text-secondary); }
 .log-stage {
   padding: 1px 6px;
   border-radius: 5px;
   font-size: 11px;
   font-weight: 700;
-  border: 1px solid #7dd3fc;
-  background: #e0f2fe;
-  color: #0369a1;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-track);
+  color:var(--text-secondary);
 }
-.log-stage.is-ok { background: #d1fae5; border-color: #6ee7b7; color: #047857; }
-.log-stage.is-err { background: #ffe4e6; border-color: #fda4af; color: #be123c; }
-.log-unit { color: #b45309; font-weight: 700; }
-.log-msg { color: #1e3a5f; }
+.log-stage.is-ok { background: #d1fae5; border-color: #6ee7b7; color:var(--status-ok); }
+.log-stage.is-err { background: #ffe4e6; border-color: #fda4af; color:var(--status-block); }
+.log-unit { color:var(--text-secondary); font-weight: 700; }
+.log-msg { color:var(--text-secondary); }
 
 .log-foot {
   padding: 9px 14px;
-  border-top: 1px solid #deecfb;
-  background: #f7fbff;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-track);
   font-size: 12px;
   color: var(--text-secondary);
   display: flex;
@@ -1476,7 +1458,7 @@ async function copyDiagnostics() {
   justify-content: space-between;
   gap: 8px;
 }
-.log-safe { color: #059669; font-weight: 600; }
+.log-safe { color:var(--status-ok); font-weight: 600; }
 
 .status-note, .ok-note {
   margin: 0;
@@ -1550,4 +1532,9 @@ async function copyDiagnostics() {
   .preflight-lamps { grid-template-columns: 1fr; }
   .telemetry-left { flex-direction: column; align-items: flex-start; }
 }
+.sunny-console button:focus-visible { outline:2px solid var(--focus-ring); outline-offset:2px; }
+.sunny-console .progress-fill, .sunny-console .btn-primary, .sunny-console .btn-fix-rose { background:var(--accent-primary); color:white; box-shadow:none; }
+.sunny-console .btn-outline-rose { color:var(--status-block); background:var(--surface-panel); }
+.sunny-console .reel-cell.selected { background:var(--accent-soft); }
+.sunny-console .pipe-node-top { flex-wrap:wrap; }
 </style>

@@ -41,7 +41,19 @@ def selftest(*, audition=False):
     _require(all(Path(m.__file__).resolve().is_relative_to(ROOT/'runtime/python') for m in modules),'Library leaked from host Python')
     report={'status':'PASSED','root':str(ROOT),'base_prefix':sys.base_prefix,'python':sys.version,'torch':torch.__version__,'device':'cpu','network_socket_connections':'blocked','models_local':True,'modules_from_bundle':True,'downloads':0}
     if audition: return report  # No install-directory write or fake export self-test.
-    save(ROOT/'selftest_result.json',report);print(json.dumps(report,ensure_ascii=False))
+    publish_selftest(report)
+    print(json.dumps(report,ensure_ascii=False))
+    return report
+
+def publish_selftest(report):
+    user_root=Path(os.environ.get('LOCALAPPDATA') or Path.home()/'.local'/'state')/'Studio'/'diagnostics'
+    if user_root.resolve().is_relative_to(ROOT): raise ValueError('Self-test output must not be in the installation')
+    user_root.mkdir(parents=True,exist_ok=True)
+    import tempfile
+    with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=user_root,delete=False) as f:
+        json.dump(report,f,ensure_ascii=False);tmp=Path(f.name)
+    try: os.replace(tmp,user_root/'selftest_result.json')
+    finally: tmp.unlink(missing_ok=True)
 
 def enrol(manifest,out,speaker_id,consented,*,allow_transcription=True):
     import numpy as np,soundfile as sf
@@ -84,7 +96,8 @@ def enrol(manifest,out,speaker_id,consented,*,allow_transcription=True):
 def approve(speaker,rid,text):
     path=Path(speaker).resolve();p=read(path);v=p['references'][rid];_require(sha(path.parent/v['file'])==v['sha256'],'Reference audio hash mismatch: '+str(rid));v['prompt_text']=text;v['text_reviewed']=True
     p['status']='READY' if all(v['text_reviewed'] for v in p['references'].values()) else 'REFERENCE_TEXT_REVIEW_PENDING';save(path,p);print('REFERENCE_TEXT_CONFIRMED',rid)
-def generate(speaker,script,out,ids=None,*,preview_models=None):
+def generate(speaker,script,out,ids=None,*,preview_models=None,formal_models=None):
+    _require(preview_models is None or formal_models is None,"Incompatible output lanes")
     from speech_engine import voice,align
     speaker=Path(speaker).resolve();sp=read(speaker);_require(sp.get('status')=='READY' and sp.get('voice_consent') is True,'Confirm voice consent and reference transcript first')
     p=environment(audition=preview_models is not None);p.update(speaker_id=sp['speaker_id'],voice_consent=sp['voice_consent'],references={k:dict(v,file=str(speaker.parent/v['file'])) for k,v in sp['references'].items()})
@@ -97,8 +110,10 @@ def generate(speaker,script,out,ids=None,*,preview_models=None):
     c={'title':plan.get('title','培训配音'),'profile':str(out/'profile.runtime.json'),'units':units,'critical_phrases':plan.get('critical_phrases',[]),'protected_terms':plan.get('protected_terms',[])}
     save(out/'course.json',c)
     if preview_models is None:
-        voice(out,ids)
-        align(out,ids)
+        if formal_models is None:
+            voice(out,ids);align(out,ids)
+        else:
+            voice(out,ids,formal_models=formal_models);align(out,ids,formal_models=formal_models)
     else:
         voice(out,ids,preview_models=preview_models)
         return
@@ -116,7 +131,7 @@ def export(out):
     report={'status':'AUDIO_QC_PASSED','units':len(c['units']),'speaker_id':p['speaker_id'],'wav_sha256':sha(dest),'mp3_sha256':sha(mp3),'seconds':sf.info(dest).duration,'human_naturalness_acceptance_claimed':False,'network_socket_connections':'blocked','downloads':0}
     save(out/'report/audio_qc.json',report);(out/'output/讲稿.txt').write_text('\n\n'.join(u['narration'] for u in c['units']),encoding='utf-8');print('AUDIO_DELIVERED',dest,mp3)
 
-def preview_worker(work,speaker_id):
+def preview_worker(work,speaker_id,*,formal=False):
     import importlib.util,re
     # Reserve a dedicated pipe for control frames. Native and third-party stdout
     # (including subprocess output) must never interleave with the protocol.
@@ -126,8 +141,8 @@ def preview_worker(work,speaker_id):
         control.write(json.dumps(obj,separators=(',',':'),ensure_ascii=True)+'\n')
         control.flush()
     work=Path(work).resolve()
-    if sys.stdin.buffer.readline(32) != b'START-AUDITION-V1\n':raise ValueError('Worker not authorized to start')
-    report=selftest(audition=True)
+    if sys.stdin.buffer.readline(32) != (b'START-FORMAL-V1\n' if formal else b'START-AUDITION-V1\n'):raise ValueError('Worker not authorized to start')
+    report=selftest(audition=not formal)
     enrolled=enrol(work/'recordings.json',work/'speaker',speaker_id,True,allow_transcription=False)
     guard_file=ROOT/'skill/training-voice-producer/scripts/receipt_guard.py'
     spec=importlib.util.spec_from_file_location('studio_preview_receipt_guard',guard_file)
@@ -146,13 +161,21 @@ def preview_worker(work,speaker_id):
         loc=work/token
         if not loc.is_dir() or loc.resolve()!=loc:raise ValueError('Invalid work location')
         script=loc/'script.json';output=loc/'session';speaker=work/'speaker/speaker.json'
-        generate(speaker,script,output,preview_models=models)
-        guard.audio_check(output,speaker,script,preview_hashes=models['hashes'])
-        reply({'v':1,'job':token,'kind':'audition_only'})
+        if formal:
+            # Full transcription, word timings and ordinary receipt guard every job.
+            # No preview hashes and no acceptance of a client-provided receipt.
+            generate(speaker,script,output,formal_models=models)
+            guard.audio_check(output,speaker,script)
+            reply({'v':1,'job':token,'kind':'formal_guard_checked','script_sha256':sha(script)})
+        else:
+            generate(speaker,script,output,preview_models=models)
+            guard.audio_check(output,speaker,script,preview_hashes=models['hashes'])
+            reply({'v':1,'job':token,'kind':'audition_only'})
 
 def main():
-    a=argparse.ArgumentParser();a.add_argument('command',choices=['selftest','enrol','approve','generate','export','preview-worker']);a.add_argument('--recordings');a.add_argument('--speaker');a.add_argument('--speaker-id');a.add_argument('--script');a.add_argument('--out');a.add_argument('--id');a.add_argument('--text');a.add_argument('--ids');a.add_argument('--consented',action='store_true');x=a.parse_args()
+    a=argparse.ArgumentParser();a.add_argument('command',choices=['selftest','enrol','approve','generate','export','preview-worker','formal-worker']);a.add_argument('--recordings');a.add_argument('--speaker');a.add_argument('--speaker-id');a.add_argument('--script');a.add_argument('--out');a.add_argument('--id');a.add_argument('--text');a.add_argument('--ids');a.add_argument('--consented',action='store_true');x=a.parse_args()
     if x.command=='preview-worker':preview_worker(x.out,x.speaker_id)
+    elif x.command=='formal-worker':preview_worker(x.out,x.speaker_id,formal=True)
     elif x.command=='selftest':selftest()
     elif x.command=='enrol':enrol(x.recordings,x.out,x.speaker_id,x.consented)
     elif x.command=='approve':approve(x.speaker,x.id,x.text)

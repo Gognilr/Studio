@@ -18,7 +18,7 @@ async function fixture(){
   const editor=useEditorStore(),prod=useProductionStore();
   editor.loadStressFixture(3);
   const session=useImportSessionStore();
-  session.speakers=[{id:'fixture-speaker',name:'虚构讲师',role:'虚构',authorized:true,referenceText:'虚构参考句',noiseWarning:false,sampleDurationMs:4000,speakerRev:1}];
+  session.speakers=[{id:'fixture-speaker',name:'虚构讲师',role:'虚构',authorized:true,referenceText:'虚构参考句',noiseWarning:false,sampleDurationMs:4000,grant:{scope:'delivery',keep_playback:true,expires_unix:null},speakerRev:1}];
   session.selectedSpeakerId='fixture-speaker';
   editor.saveState='saved';
   for(const u of editor.units)u.reviewed=true;
@@ -77,4 +77,16 @@ describe('native review scene thumbnails',()=>{
     expect(prod.canReview).toBe(false);
     view.unmount();
   });
+});
+it('carries real-branch receipt, job, revision, page, exact unit ID and old frame time, not a text search or a signoff',async()=>{
+ setActivePinia(createPinia());invoke.mockReset();(window as any).__TAURI_INTERNALS__={};
+ const {view,prod,editor,ids}=await fixture();const id=ids[1]!;
+ invoke.mockResolvedValueOnce(ack({scene_id:id,frames}));
+ await view.findAll('button').filter(b=>b.text()==='查看此语段实帧')[1]!.trigger('click');await flushPromises();
+ await view.findAll('button').filter(b=>b.text()==='此处有问题，回到原句')[1]!.trigger('click');
+ const a=view.emitted('locateFinding')?.[0]?.[0] as import('../ipc/reviewAnchor').ReviewAnchor;
+ expect(a).toMatchObject({project:'p1',revision:3,seq:9,job:'j1',receipt:'qc1',page:editor.units[1]!.page,unit:id,time:2500});
+ const {canLocate}=await import('../ipc/reviewAnchor');expect(canLocate(a,a,editor.units,ids)).toBe(true);
+ expect(canLocate(a,{...a,seq:10},editor.units,ids)).toBe(false);expect(canLocate(a,a,editor.units.filter(x=>x.id!==id),ids)).toBe(false);
+ expect(prod.nativeSceneChecks).toEqual([]);view.unmount();delete (window as any).__TAURI_INTERNALS__;
 });

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { fetchReviewScene, type ReviewSceneFrame } from '../ipc/client';
+import type { ReviewAnchor } from '../ipc/reviewAnchor';
+import { endReviewFrames, fetchReviewScene, type ReviewSceneFrame } from '../ipc/client';
 import { useEditorStore } from '../stores/editor';
 import { useImportSessionStore } from '../stores/session';
 import { useProductionStore } from '../stores/production';
@@ -16,6 +17,7 @@ function sceneLabel(id: string) {
 // the row, changing the project or receiving a new QC receipt revokes the old UI response.
 const expandedScene = ref<string | null>(null);
 const frames = ref<ReviewSceneFrame[]>([]);
+const cues=ref<{scene_id:string;start_ms:number;end_ms:number;text:string}[]>([]);
 const frameBusy = ref(false);
 const frameError = ref('');
 let frameTicket = 0;
@@ -28,12 +30,14 @@ const frameScope = computed(() => {
 function clearSceneFrames() {
   ++frameTicket;
   expandedScene.value = null;
-  frames.value = [];
+  frames.value = []; cues.value=[];
   frameBusy.value = false;
   frameError.value = '';
 }
-watch(frameScope, clearSceneFrames, { flush: 'sync' });
-onBeforeUnmount(clearSceneFrames);
+let endLease: (() => void) | undefined;
+function leaveReview() { clearSceneFrames(); endLease?.(); endLease = undefined; }
+watch(frameScope, leaveReview, { flush: 'sync' });
+onBeforeUnmount(leaveReview);
 
 async function toggleSceneFrames(sceneId: string) {
   if (expandedScene.value === sceneId) { clearSceneFrames(); return; }
@@ -41,6 +45,7 @@ async function toggleSceneFrames(sceneId: string) {
   if (!frameScope.value || !prod.activeJobId || !prod.nativeReceipt?.scene_ids.includes(sceneId)) return;
   const ticket = frameTicket, scope = frameScope.value, jobId = prod.activeJobId;
   const lock = { project_id: editor.projectId, base_revision: editor.activeRevision, draft_seq: editor.draftSeq };
+  endLease = () => { void endReviewFrames(lock, jobId).catch(() => {}); };
   const current = () => frameTicket === ticket && frameScope.value === scope &&
     expandedScene.value === sceneId && prod.nativeReceipt?.scene_ids.includes(sceneId);
   expandedScene.value = sceneId;
@@ -58,11 +63,20 @@ async function toggleSceneFrames(sceneId: string) {
           !/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(frame.jpeg_base64) || frame.jpeg_base64.length % 4 !== 0)) {
       throw Error('未取得当前语段有效的实帧回执。');
     }
-    frames.value = reply.data.frames;
+    frames.value = reply.data.frames; cues.value=(reply.data.cues??[]).filter(c=>c.scene_id===sceneId);
   } catch (e) {
     if (current()) frameError.value = e instanceof Error ? e.message : '本机实帧提取未获得确认。';
   } finally { if (current()) frameBusy.value = false; }
 }
+const props=defineProps<{returnTo?:ReviewAnchor|null}>();
+function backToSentence(id:string,frame:ReviewSceneFrame){
+  const unit=editor.units.find(u=>u.id===id);
+  if(!unit||!frameScope.value||expandedScene.value!==id||!frames.value.includes(frame)||!prod.activeJobId||!prod.nativeReceipt)return;
+  emit('locateFinding',{project:editor.projectId,revision:editor.activeRevision,seq:editor.draftSeq,
+    job:prod.activeJobId,receipt:prod.nativeReceipt.qc_receipt_id,page:unit.page,unit:id,time:frame.time_ms,label:frame.label});
+}
+watch(()=>props.returnTo,a=>{if(a&&a.project===editor.projectId&&a.revision===editor.activeRevision&&a.seq===editor.draftSeq&&
+ a.job===prod.activeJobId&&a.receipt===prod.nativeReceipt?.qc_receipt_id)void toggleSceneFrames(a.unit);},{immediate:true});
 const reviewer = ref('');
 const listened = ref(false);
 const watched = ref(false);
@@ -72,6 +86,7 @@ watch(() => prod.nativeReceipt?.qc_receipt_id, () => {
 });
 
 const emit = defineEmits<{
+  locateFinding:[anchor:ReviewAnchor];
   jumpToScriptUnit: [unitId: string];
   openExport: [trigger: HTMLElement | null];
 }>();
@@ -103,28 +118,16 @@ function sceneKindLabel(kind: string): string {
       <div class="review-header">
         <div>
           <h1 id="review-heading" class="step-title">检查与交付复核</h1>
-          <p class="review-sub">当前候选机检已通过。请在系统播放器连续观看、聆听完整成片，并按场景逐项复核。提交后还需在本机弹出的独立确认框中签署。</p>
-          <p v-if="!session.canSynthesizeVoice" class="review-sub">本机已核验原有成片的查看和复核权限；这不代表当前已授权新配音。重新制作须另行导入讲师录音。</p>
+          <p class="review-sub">当前候选机检已通过。请在本机连续播放窗口完整观看、聆听当前成片，并按场景逐项复核。提交后还需在本机弹出的独立确认框中签署。</p>
+          <p v-if="!session.canDeliverVoice" class="review-sub">仅可核看已获准的原片。签署和导出需要该版本声音的有效本机交付授权。</p>
         </div>
         <div class="review-header-actions">
-          <button type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.playNativeCandidate()">打开候选成片</button>
+          <button type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.playNativeCandidate()">完整播放候选成片</button>
           <button type="button" class="btn-primary" :disabled="!prod.canExportNative || prod.nativeBusy" @click="emit('openExport', $event.currentTarget as HTMLElement)">导出交付清单</button>
         </div>
       </div>
       <p v-if="prod.lastBackendError" class="alert-block" role="alert">{{ prod.lastBackendError }}</p>
       <div class="review-grid">
-        <div class="panel-box studio-panel">
-          <h2 class="box-title">主审回执</h2>
-          <p class="muted">机检回执：{{ prod.nativeReceipt?.qc_receipt_id }}</p>
-          <span v-if="prod.canExportNative" class="status-pill ok">本机已确认主审</span>
-          <template v-else>
-            <p v-if="!prod.candidateOpened" class="muted">先打开当前候选，再核对每个场景。</p>
-            <label>复核人员 <input v-model="reviewer" class="native-text" type="text" maxlength="64" :disabled="prod.nativeBusy" /></label>
-            <label><input v-model="listened" type="checkbox" :disabled="!prod.candidateOpened || prod.nativeBusy" /> 已完整连续聆听</label>
-            <label><input v-model="watched" type="checkbox" :disabled="!prod.candidateOpened || prod.nativeBusy" /> 已完整连续观看</label>
-            <button type="button" class="btn-primary" :disabled="!prod.canSubmitNative || !reviewer.trim() || !listened || !watched || prod.nativeBusy" @click="prod.confirmNativeReview(reviewer, listened, watched)">提交本次主审回执</button>
-          </template>
-        </div>
         <div class="panel-box studio-panel">
           <h2 class="box-title">逐场景核对</h2>
           <ul class="scene-list">
@@ -137,11 +140,14 @@ function sceneKindLabel(kind: string): string {
                 @click="prod.toggleNativeScene(id)">{{ prod.canExportNative || prod.nativeSceneChecks.includes(id) ? '已复看' : '标记已复看' }}</button>
               <div v-if="expandedScene === id" class="scene-frames">
                 <p class="muted">语段 {{ id }} · 实帧仅供辅助核对，不能替代完整播放及人工签署。</p>
+                <p>原句：{{editor.units.find(u=>u.id===id)?.narration}}</p>
+                <ul v-if="cues.length" aria-label="成片实际字幕"><li v-for="cue in cues" :key="cue.start_ms">{{(cue.start_ms/1000).toFixed(2)}} – {{(cue.end_ms/1000).toFixed(2)}} 秒 · {{cue.text}}</li></ul>
                 <p v-if="frameBusy" class="muted" role="status">正在读取候选成片实帧…</p>
                 <p v-if="frameError" class="alert-block" role="alert">{{ frameError }}</p>
                 <div v-if="frames.length" class="frame-grid">
                   <figure v-for="(frame, i) in frames" :key="i">
                     <img :src="'data:image/jpeg;base64,' + frame.jpeg_base64" :alt="id + ' · ' + frame.label" />
+                    <button type="button" class="btn-secondary" @click="backToSentence(id,frame)">此处有问题，回到原句</button>
                     <figcaption>{{ frame.label }} · {{ (frame.time_ms / 1000).toFixed(2) }} 秒</figcaption>
                   </figure>
                 </div>
@@ -149,6 +155,22 @@ function sceneKindLabel(kind: string): string {
             </li>
           </ul>
         </div>
+        <details class="panel-box studio-panel" :open="prod.canExportNative || undefined">
+          <summary>最后一步：人工签收</summary>
+<div class="panel-box studio-panel">
+          <h2 class="box-title">主审回执</h2>
+          <p class="muted">机检回执：{{ prod.nativeReceipt?.qc_receipt_id }}</p>
+          <div v-if="prod.canExportNative"><span class="status-pill ok">本机已确认主审</span>
+            <button type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.verifyNativeCandidate()">撤回签收并重新机检</button></div>
+          <template v-else>
+            <p v-if="!prod.candidateOpened" class="muted">请先完整播放当前候选。提前关闭不产生播放完成记录。</p>
+            <label>复核人员 <input v-model="reviewer" class="native-text" type="text" maxlength="64" :disabled="prod.nativeBusy" /></label>
+            <label><input v-model="listened" type="checkbox" :disabled="!prod.candidateOpened || prod.nativeBusy" /> 已完整连续聆听</label>
+            <label><input v-model="watched" type="checkbox" :disabled="!prod.candidateOpened || prod.nativeBusy" /> 已完整连续观看</label>
+            <button type="button" class="btn-primary" :disabled="!prod.canSubmitNative || !reviewer.trim() || !listened || !watched || prod.nativeBusy" @click="prod.confirmNativeReview(reviewer, listened, watched)">提交本次主审回执</button>
+          </template>
+        </div>
+        </details>
       </div>
     </template>
     <template v-else>

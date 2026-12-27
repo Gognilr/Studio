@@ -49,6 +49,32 @@ fn sample_draft(title: &str) -> DraftCourse {
 }
 
 #[tokio::test]
+async fn identical_draft_does_not_advance_sequence_or_rewrite_mirrors() {
+    let root = tempdir().unwrap();
+    let store = StudioStore::open(root.path()).await.unwrap().store;
+    let draft = sample_draft("稳定保存");
+    let proj = store
+        .create_project(&draft.title, &draft.source_sha256, &draft)
+        .await
+        .unwrap();
+    let dir = store
+        .data_root()
+        .join("projects")
+        .join(&proj.id)
+        .join("versions")
+        .join("v0001");
+    let before = fs::read(dir.join("draft.receipt.json")).unwrap();
+    for _ in 0..3 {
+        assert_eq!(store.save_draft(&proj.id, 1, 1, &draft).await.unwrap(), 1);
+    }
+    assert_eq!(fs::read(dir.join("draft.receipt.json")).unwrap(), before);
+    let changed = sample_draft("新标题");
+    assert_eq!(store.save_draft(&proj.id, 1, 1, &changed).await.unwrap(), 2);
+    assert!(store.save_draft(&proj.id, 1, 1, &draft).await.is_err());
+    assert_eq!(store.save_draft(&proj.id, 1, 2, &draft).await.unwrap(), 3);
+}
+
+#[tokio::test]
 async fn concurrent_same_seq_save_allows_only_one_winner() {
     let dir = tempdir().unwrap();
     let opened = StudioStore::open(dir.path()).await.unwrap();

@@ -2,6 +2,9 @@
 //! stroke/board/quiz layout validation, SRT/QC verification, and standalone audio
 //! export (ZK-13, ZK-14, ZK-20, ZK-22, ZK-24).
 
+mod bounded_tool;
+pub mod clip_cleanup;
+pub use bounded_tool::{cancellation_scope, run_owned_tool};
 pub mod audio_export;
 pub mod layout;
 pub mod native_render;

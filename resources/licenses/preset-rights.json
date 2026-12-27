@@ -1,0 +1,110 @@
+{
+  "schema": 1,
+  "assets": [
+    {
+      "id": "preset-li-rui",
+      "path": "resources/voices/presets/li_rui_neutral.wav",
+      "tracked_blob": "9fc0426914599c3c5c9ddd3cf551b08015f5f3b2",
+      "sha256": null,
+      "contract": null,
+      "channels": [],
+      "valid_from": null,
+      "valid_until": null,
+      "revocation_state": "unverified",
+      "permissions": {
+        "reference_copy": false,
+        "synthesis": false,
+        "history_view": false,
+        "commercial_output": false,
+        "redistribution": false
+      },
+      "revocation_revision": null,
+      "review_status": "not_evidenced",
+      "ledger_date": "2026-12-26"
+    },
+    {
+      "id": "preset-std-xiaoxiao",
+      "path": "resources/voices/presets/std_female_xiaoxiao.wav",
+      "tracked_blob": "4f5a3b67fb2886be1bb69bc23264ff6da7026b65",
+      "sha256": null,
+      "contract": null,
+      "channels": [],
+      "valid_from": null,
+      "valid_until": null,
+      "revocation_state": "unverified",
+      "permissions": {
+        "reference_copy": false,
+        "synthesis": false,
+        "history_view": false,
+        "commercial_output": false,
+        "redistribution": false
+      },
+      "revocation_revision": null,
+      "review_status": "not_evidenced",
+      "ledger_date": "2026-12-26"
+    },
+    {
+      "id": "preset-std-xiaoyi",
+      "path": "resources/voices/presets/std_female_xiaoyi.wav",
+      "tracked_blob": "0e7ecf06a7a1880a0a6cb22696fa27629a3b2232",
+      "sha256": null,
+      "contract": null,
+      "channels": [],
+      "valid_from": null,
+      "valid_until": null,
+      "revocation_state": "unverified",
+      "permissions": {
+        "reference_copy": false,
+        "synthesis": false,
+        "history_view": false,
+        "commercial_output": false,
+        "redistribution": false
+      },
+      "revocation_revision": null,
+      "review_status": "not_evidenced",
+      "ledger_date": "2026-12-26"
+    },
+    {
+      "id": "preset-std-yunxi",
+      "path": "resources/voices/presets/std_male_yunxi.wav",
+      "tracked_blob": "6499d1cf29f26c83b94e72f981d56f3481afc540",
+      "sha256": null,
+      "contract": null,
+      "channels": [],
+      "valid_from": null,
+      "valid_until": null,
+      "revocation_state": "unverified",
+      "permissions": {
+        "reference_copy": false,
+        "synthesis": false,
+        "history_view": false,
+        "commercial_output": false,
+        "redistribution": false
+      },
+      "revocation_revision": null,
+      "review_status": "not_evidenced",
+      "ledger_date": "2026-12-26"
+    },
+    {
+      "id": "preset-std-yunyang",
+      "path": "resources/voices/presets/std_male_yunyang.wav",
+      "tracked_blob": "7d8bf8eb6da3a8508ef2145992df0196c5b6c7e0",
+      "sha256": null,
+      "contract": null,
+      "channels": [],
+      "valid_from": null,
+      "valid_until": null,
+      "revocation_state": "unverified",
+      "permissions": {
+        "reference_copy": false,
+        "synthesis": false,
+        "history_view": false,
+        "commercial_output": false,
+        "redistribution": false
+      },
+      "revocation_revision": null,
+      "review_status": "not_evidenced",
+      "ledger_date": "2026-12-26"
+    }
+  ]
+}

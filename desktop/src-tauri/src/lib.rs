@@ -3,14 +3,17 @@
 
 mod delivery;
 mod legacy_commands;
+mod model_flow;
 mod native_checkpoint;
 mod project;
 mod render_inputs;
 mod render_worker;
 mod review_delivery;
-mod model_flow;
 mod sample_preview;
+mod speech_review;
+mod standalone_review;
 mod voice_draft;
+mod volume_budget;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -25,9 +28,7 @@ use studio_engine::{
     parse_pptx_bytes, snapshot_pptx, DeckSnapshot, LegacySpeakerInput, ParsedDeckResult,
     SpeakerRegistry, VerifiedSpeakerProfile,
 };
-use studio_export::{
-    deliver_bundle, CollisionPolicy, DeliveryIndex, ExportRequest, PrimaryReviewAttestation,
-};
+use studio_export::{CollisionPolicy, DeliveryIndex, ExportRequest, PrimaryReviewAttestation};
 use studio_jobs::{
     FileRefRegistry, IpcRequest, IpcResponse, JobEvent, JobManager, JobSnapshot,
     IPC_PROTOCOL_VERSION,
@@ -127,12 +128,14 @@ pub struct SpeakerImportBody {
     pub input: LegacySpeakerInput,
     pub operator_confirmed: bool,
     pub operator_name: String,
+    pub grant: studio_engine::speaker::VoiceGrant,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeakerRevokeBody {
     pub speaker_id: String,
+    pub speaker_rev: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -201,6 +204,8 @@ pub struct SynthesizePreviewBody {
     pub unit_id: String,
     pub page: u32,
     pub text: String,
+    #[serde(default)]
+    pub source_text: Option<String>,
     #[serde(default = "default_preview_speed")]
     pub speed: f64,
 }
@@ -230,6 +235,8 @@ pub struct StandaloneAudioExportBody {
     pub full_script: String,
     #[serde(default)]
     pub glossary: String,
+    #[serde(default)]
+    pub previous_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -252,19 +259,19 @@ async fn runtime_probe(
         ));
     }
 
-    Ok(IpcResponse::success(probe_snapshot(&state, &req.body), None, None))
+    let owned = state.inner().clone();
+    let snapshot = tokio::task::spawn_blocking(move || probe_snapshot(&owned, &req.body))
+        .await
+        .map_err(|_| "Runtime probe interrupted")?;
+    Ok(IpcResponse::success(snapshot, None, None))
 }
 
 fn probe_snapshot(state: &AppState, options: &ProbeRequestBody) -> RuntimeProbeResult {
-    let engine_root = state.app_root.join("engines/TrainingVoiceOffline");
-    let py_exists = !options.simulate_missing_runtime
-        && engine_root.join("runtime/python/python.exe").is_file();
-    let ffmpeg_exists = !options.simulate_missing_runtime
-        && engine_root.join("runtime/ffmpeg/bin/ffmpeg.exe").is_file();
-    let manifest_exists = state
-        .app_root
-        .join("resources/runtime-manifest/windows-cpu.json")
-        .is_file();
+    let verified = !options.simulate_missing_runtime
+        && studio_engine::voice::runtime_root(&state.app_root).is_ok();
+    let py_exists = verified;
+    let ffmpeg_exists = verified;
+    let manifest_exists = verified;
 
     let office_status = if options.simulate_missing_office {
         (
@@ -343,27 +350,55 @@ fn probe_snapshot(state: &AppState, options: &ProbeRequestBody) -> RuntimeProbeR
     ];
 
     RuntimeProbeResult {
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
-            os: std::env::consts::OS.to_string(),
-            arch: std::env::consts::ARCH.to_string(),
-            read_only_store: state.store.is_read_only(),
-            capabilities,
-        }
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        read_only_store: state.store.is_read_only(),
+        capabilities,
+    }
 }
 
 #[tauri::command]
-async fn diagnostics_export(state: State<'_, Arc<AppState>>, req: IpcRequest<()>) -> Result<IpcResponse<Option<String>>, String> {
-    if req.v != IPC_PROTOCOL_VERSION || req.project_id.is_some() || req.base_revision.is_some() || req.draft_seq.is_some() {
+async fn diagnostics_export(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<()>,
+) -> Result<IpcResponse<Option<String>>, String> {
+    if req.v != IPC_PROTOCOL_VERSION
+        || req.project_id.is_some()
+        || req.base_revision.is_some()
+        || req.draft_seq.is_some()
+    {
         return Err("诊断导出请求无效。".into());
     }
-    let snapshot = probe_snapshot(&state, &ProbeRequestBody { simulate_missing_office:false, simulate_missing_runtime:false });
+    let owned = state.inner().clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        probe_snapshot(
+            &owned,
+            &ProbeRequestBody {
+                simulate_missing_office: false,
+                simulate_missing_runtime: false,
+            },
+        )
+    })
+    .await
+    .map_err(|_| "Runtime probe interrupted")?;
     let file = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
-        let Some(dir) = review_delivery::select_directory("选择脱敏诊断包保存目录")? else { return Ok(None) };
-        let states = snapshot.capabilities.iter().map(|c|(c.id.as_str(),c.status.as_str())).collect::<Vec<_>>();
+        let Some(dir) = review_delivery::select_directory("选择脱敏诊断包保存目录")?
+        else {
+            return Ok(None);
+        };
+        let states = snapshot
+            .capabilities
+            .iter()
+            .map(|c| (c.id.as_str(), c.status.as_str()))
+            .collect::<Vec<_>>();
         studio_export::diagnostics::write_snapshot(&dir, snapshot.read_only_store, &states)
-            .map(Some).map_err(|_|"诊断包未保存，请选择有写入权限的目录。".to_string())
-    }).await.map_err(|_|"无法完成本地诊断导出。")??;
-    Ok(IpcResponse::success(file,None,None))
+            .map(Some)
+            .map_err(|_| "诊断包未保存，请选择有写入权限的目录。".to_string())
+    })
+    .await
+    .map_err(|_| "无法完成本地诊断导出。")??;
+    Ok(IpcResponse::success(file, None, None))
 }
 
 #[tauri::command]
@@ -434,7 +469,11 @@ async fn project_open(
 async fn project_save_workspace(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<project::Workspace>,
+    confirm_only: Option<bool>,
 ) -> Result<IpcResponse<u32>, String> {
+    if confirm_only == Some(true) {
+        return Ok(project::confirm_workspace(&state.store, req).await);
+    }
     Ok(project::save_workspace(&state.store, req).await)
 }
 
@@ -487,13 +526,26 @@ async fn create_in_store(
 async fn draft_save(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<DraftSaveBody>,
+    advance_context: Option<bool>,
 ) -> Result<IpcResponse<u32>, String> {
-    save_in_store(&state.store, req).await
+    if advance_context == Some(true) {
+        save_checked_in_store(&state.store, req, true).await
+    } else {
+        save_in_store(&state.store, req).await
+    }
 }
 
 async fn save_in_store(
     store: &StudioStore,
     req: IpcRequest<DraftSaveBody>,
+) -> Result<IpcResponse<u32>, String> {
+    save_checked_in_store(store, req, false).await
+}
+
+async fn save_checked_in_store(
+    store: &StudioStore,
+    req: IpcRequest<DraftSaveBody>,
+    context_changed: bool,
 ) -> Result<IpcResponse<u32>, String> {
     let (Some(project_id), Some(base_rev), Some(seq)) = (
         req.project_id
@@ -541,7 +593,7 @@ async fn save_in_store(
         Err(e) => return Ok(project::error(e)),
     }
     match store
-        .save_draft(project_id, base_rev, seq, &req.body.draft)
+        .save_draft_context(project_id, base_rev, seq, &req.body.draft, context_changed)
         .await
     {
         Ok(new_seq) => Ok(IpcResponse::success(new_seq, Some(base_rev), Some(new_seq))),
@@ -632,6 +684,9 @@ fn render_office(snapshot_dir: &std::path::Path, parsed: &ParsedDeckResult) {
         "\n} -InputPptx $env:STUDIO_PPTX -OutputDir $env:STUDIO_SLIDES ",
         "-ExpectedSlideIds $env:STUDIO_IDS -Width 1920 -Height 1080"
     );
+    let diagnosis = |code: &str| {
+        let _ = std::fs::write(snapshot_dir.join("office.status"), code);
+    };
     let ids = parsed
         .slides
         .iter()
@@ -640,6 +695,7 @@ fn render_office(snapshot_dir: &std::path::Path, parsed: &ParsedDeckResult) {
         .join(",");
     let pending = snapshot_dir.join("slides.pending");
     let Some(system_root) = std::env::var_os("SystemRoot") else {
+        diagnosis("helper_unavailable");
         return;
     };
     let powershell =
@@ -655,6 +711,7 @@ fn render_office(snapshot_dir: &std::path::Path, parsed: &ParsedDeckResult) {
         .stderr(Stdio::null())
         .spawn()
     else {
+        diagnosis("helper_unavailable");
         return;
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
@@ -663,7 +720,21 @@ fn render_office(snapshot_dir: &std::path::Path, parsed: &ParsedDeckResult) {
             Ok(Some(status)) => {
                 if status.success() {
                     // Only a complete identity check publishes these images.
-                    let _ = std::fs::rename(pending, snapshot_dir.join("slides"));
+                    diagnosis(
+                        if std::fs::rename(pending, snapshot_dir.join("slides")).is_ok() {
+                            "ready"
+                        } else {
+                            "output_failed"
+                        },
+                    );
+                } else {
+                    diagnosis(match status.code() {
+                        Some(31) => "com_unavailable",
+                        Some(32) => "open_failed",
+                        Some(33) => "identity_failed",
+                        Some(34) => "export_failed",
+                        _ => "helper_failed",
+                    });
                 }
                 return;
             }
@@ -672,6 +743,11 @@ fn render_office(snapshot_dir: &std::path::Path, parsed: &ParsedDeckResult) {
             }
             _ => {
                 // Never terminate a shared PowerPoint process.
+                diagnosis(if std::time::Instant::now() >= deadline {
+                    "timeout"
+                } else {
+                    "wait_failed"
+                });
                 let _ = helper.kill();
                 let _ = helper.wait();
                 return;
@@ -681,7 +757,9 @@ fn render_office(snapshot_dir: &std::path::Path, parsed: &ParsedDeckResult) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn render_office(_: &std::path::Path, _: &ParsedDeckResult) {}
+fn render_office(dir: &std::path::Path, _: &ParsedDeckResult) {
+    let _ = std::fs::write(dir.join("office.status"), "com_unavailable");
+}
 fn decode_base64_std(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf: u32 = 0;
@@ -771,6 +849,102 @@ fn import_deck(
 }
 
 #[tauri::command]
+async fn deck_export_page_pack(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<project::page_pack::Query>,
+) -> Result<IpcResponse<String>, String> {
+    if req.v != IPC_PROTOCOL_VERSION {
+        return Ok(IpcResponse::failure(
+            "DECK_PROTOCOL",
+            "请求版本不匹配",
+            false,
+            None,
+        ));
+    }
+    let root = state.data_dir.clone();
+    Ok(
+        match tokio::task::spawn_blocking(move || project::page_pack::export(&root, req.body))
+            .await
+            .map_err(|_| "读取页图包失败".to_string())?
+        {
+            Ok(v) => IpcResponse::success(v, None, None),
+            Err(e) => IpcResponse::failure("DECK_PACK_FAILED", e, true, None),
+        },
+    )
+}
+#[tauri::command]
+async fn deck_import_page_pack(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<project::page_pack::Incoming>,
+) -> Result<IpcResponse<Vec<project::page_pack::Accepted>>, String> {
+    if req.v != IPC_PROTOCOL_VERSION || state.store.is_read_only() {
+        return Ok(IpcResponse::failure(
+            "DECK_PROTOCOL",
+            "项目库只读或协议版本不匹配",
+            false,
+            None,
+        ));
+    }
+    let root = state.data_dir.clone();
+    Ok(
+        match tokio::task::spawn_blocking(move || project::page_pack::import(&root, req.body))
+            .await
+            .map_err(|_| "导入页图包失败".to_string())?
+        {
+            Ok(v) => IpcResponse::success(v, None, None),
+            Err(e) => IpcResponse::failure("DECK_PACK_FAILED", e, true, None),
+        },
+    )
+}
+#[tauri::command]
+async fn deck_office_status(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<project::images::PageQuery>,
+) -> Result<IpcResponse<String>, String> {
+    if req.v != IPC_PROTOCOL_VERSION {
+        return Ok(IpcResponse::failure(
+            "DECK_PROTOCOL",
+            "请求版本不匹配",
+            false,
+            None,
+        ));
+    }
+    let root = state.data_dir.clone();
+    Ok(
+        match tokio::task::spawn_blocking(move || project::images::diagnostics(&root, req.body))
+            .await
+            .map_err(|_| "诊断读取失败".to_string())?
+        {
+            Ok(v) => IpcResponse::success(v, None, None),
+            Err(e) => IpcResponse::failure("DECK_OFFICE_FAILED", e, true, None),
+        },
+    )
+}
+#[tauri::command]
+async fn deck_original_image(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<project::images::PageQuery>,
+) -> Result<IpcResponse<Option<String>>, String> {
+    if req.v != IPC_PROTOCOL_VERSION {
+        return Ok(IpcResponse::failure(
+            "DECK_PROTOCOL",
+            "请求版本不匹配",
+            false,
+            None,
+        ));
+    }
+    let root = state.data_dir.clone();
+    Ok(
+        match tokio::task::spawn_blocking(move || project::images::original(&root, req.body))
+            .await
+            .map_err(|_| "读取原页失败".to_string())?
+        {
+            Ok(image) => IpcResponse::success(image, None, None),
+            Err(message) => IpcResponse::failure("DECK_ORIGINAL_FAILED", message, true, None),
+        },
+    )
+}
+#[tauri::command]
 async fn deck_stage_image(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<project::images::ImageInput>,
@@ -793,93 +967,76 @@ async fn deck_stage_image(
     })
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct PresetVoiceManifest {
-    presets: Vec<PresetVoiceEntry>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct PresetVoiceEntry {
+// Built-in recordings have no approved channel grants. Never open the legacy
+// catalog or its audio. An operator may separately import an authorized voice.
+#[derive(Serialize)]
+struct SpeakerSummary {
     id: String,
     display_name: String,
-    #[serde(default)]
-    role: String,
-    file: String,
-    reference_text: String,
+    speaker_rev: u32,
+    revoked: bool,
+    reference_duration_ms: u64,
+    grant: studio_engine::speaker::VoiceGrant,
 }
-
-fn locate_presets_dir(app_root: &std::path::Path, resource_dir: Option<&std::path::Path>) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(res) = resource_dir {
-        candidates.push(res.join("voices").join("presets"));
-        candidates.push(res.join("resources").join("voices").join("presets"));
-    }
-    candidates.push(app_root.join("resources").join("voices").join("presets"));
-    if let Some(p) = app_root.parent() {
-        candidates.push(p.join("resources").join("voices").join("presets"));
-        if let Some(pp) = p.parent() {
-            candidates.push(pp.join("resources").join("voices").join("presets"));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1).take(6) {
-            candidates.push(ancestor.join("resources").join("voices").join("presets"));
-        }
-    }
-    candidates.into_iter().find(|d| d.join("presets.json").is_file())
-}
-
-fn load_preset_speakers(
-    reg: &mut SpeakerRegistry,
-    app_root: &std::path::Path,
-    resource_dir: Option<&std::path::Path>,
-) {
-    let Some(dir) = locate_presets_dir(app_root, resource_dir) else {
-        return;
-    };
-    let Ok(raw) = std::fs::read_to_string(dir.join("presets.json")) else {
-        return;
-    };
-    let Ok(manifest) = serde_json::from_str::<PresetVoiceManifest>(&raw) else {
-        return;
-    };
-    for entry in manifest.presets {
-        if entry.file.contains(['/', '\\']) || entry.file.contains("..") {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(dir.join(&entry.file)) else {
-            continue;
-        };
-        let label = if entry.role.trim().is_empty() {
-            "内置预置音色".to_string()
-        } else {
-            entry.role.clone()
-        };
-        let _ = reg.import_with_attestation(
-            LegacySpeakerInput {
-                id: entry.id,
-                display_name: entry.display_name,
-                external_authorized_flag: false,
-                reference_text: entry.reference_text,
-                reference_audio_bytes: bytes,
-            },
-            true,
-            &label,
-        );
-    }
-}
-
 #[tauri::command]
 async fn speaker_list(
     state: State<'_, Arc<AppState>>,
-) -> Result<IpcResponse<Vec<VerifiedSpeakerProfile>>, String> {
+) -> Result<IpcResponse<Vec<SpeakerSummary>>, String> {
     let reg = state
         .speakers
         .lock()
         .map_err(|_| "speaker registry lock poisoned".to_string())?;
-    Ok(IpcResponse::success(reg.list_active(), None, None))
+    let rows = reg
+        .list_active()
+        .into_iter()
+        .map(|p| SpeakerSummary {
+            id: p.id,
+            display_name: p.display_name,
+            speaker_rev: p.speaker_rev,
+            revoked: p.revoked,
+            reference_duration_ms: p.reference_duration_ms,
+            grant: p.grant,
+        })
+        .collect();
+    Ok(IpcResponse::success(rows, None, None))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaybackPermissionQuery {
+    speaker_id: String,
+    speaker_rev: u32,
+}
+#[tauri::command]
+async fn speaker_playback_permission(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<PlaybackPermissionQuery>,
+) -> Result<IpcResponse<bool>, String> {
+    if req.v != IPC_PROTOCOL_VERSION {
+        return Ok(IpcResponse::failure(
+            "INVALID_REQUEST",
+            "版本不匹配。",
+            false,
+            None,
+        ));
+    }
+    let reg = state.speakers.lock().map_err(|_| "讲师授权不可用")?;
+    let previous = reg.verify_use(
+        &req.body.speaker_id,
+        req.body.speaker_rev,
+        studio_engine::speaker::LocalUse::Audition,
+    );
+    let allowed = matches!(
+        previous,
+        Err(studio_engine::SpeakerAuthorizationError::NotFound(_))
+    ) && native_checkpoint::remembered_voice(
+        &state,
+        &req.body.speaker_id,
+        req.body.speaker_rev,
+    )
+    .is_some();
+    Ok(IpcResponse::success(allowed, None, None))
+}
 #[tauri::command]
 async fn speaker_import(
     state: State<'_, Arc<AppState>>,
@@ -897,28 +1054,38 @@ async fn speaker_import(
         .speakers
         .lock()
         .map_err(|_| "speaker registry lock poisoned".to_string())?;
-    match reg.import_with_attestation(
+    if state.store.is_read_only() {
+        return Ok(IpcResponse::failure(
+            "SPEAKER_AUTH_FAILED",
+            "当前用户库只读，不能登记声音。",
+            true,
+            None,
+        ));
+    }
+    let previous = native_checkpoint::read::<native_checkpoint::PlaybackGrant>(
+        &state.data_dir,
+        native_checkpoint::Kind::PlaybackGrant,
+        &req.body.input.id,
+    )
+    .map_or(0, |old| old.revision);
+    match reg.import_scoped(
         req.body.input,
         req.body.operator_confirmed,
         &req.body.operator_name,
+        req.body.grant,
+        previous,
+        uuid::Uuid::new_v4().to_string(),
     ) {
         Ok(profile) => {
-            // A prior read-only grant must not survive a replacement import. No
-            // recording, transcript or authority to synthesize is persisted.
-            if let Err(err) = native_checkpoint::clear(
-                &state.data_dir,
-                native_checkpoint::Kind::PlaybackGrant,
-                &profile.id,
-            ) {
+            if !native_checkpoint::remember_speaker(&state, &profile) {
                 let _ = reg.revoke(&profile.id);
                 return Ok(IpcResponse::failure(
                     "PLAYBACK_GRANT_FAILED",
-                    err,
+                    "授权记录未保存，不能使用本次录音。",
                     true,
                     None,
                 ));
             }
-            native_checkpoint::remember_speaker(&state, &profile);
             Ok(IpcResponse::success(profile, None, None))
         }
         Err(e) => Ok(IpcResponse::failure(
@@ -947,36 +1114,63 @@ async fn speaker_revoke(
         .speakers
         .lock()
         .map_err(|_| "speaker registry lock poisoned".to_string())?;
+    if !project::valid_id(&req.body.speaker_id) {
+        return Ok(IpcResponse::failure(
+            "INVALID_REQUEST",
+            "讲师标识无效。",
+            false,
+            None,
+        ));
+    }
     let old = native_checkpoint::read::<native_checkpoint::PlaybackGrant>(
         &state.data_dir,
         native_checkpoint::Kind::PlaybackGrant,
         &req.body.speaker_id,
     );
-    // Delete the protected playback-only record before acknowledging revoke,
-    // including after a process restart when no live TTS grant exists.
-    native_checkpoint::clear(
-        &state.data_dir,
-        native_checkpoint::Kind::PlaybackGrant,
-        &req.body.speaker_id,
-    )?;
-    if let (Err(studio_engine::SpeakerAuthorizationError::NotFound(_)), Some(old)) =
-        (reg.verify_active_for_job(&req.body.speaker_id, 1), old)
-    {
-        return Ok(IpcResponse::success(
-            old.revision.saturating_add(1),
-            None,
+    let expected = req.body.speaker_rev;
+    let matches_revision = reg
+        .revision_state(&req.body.speaker_id)
+        .or_else(|| old.as_ref().map(|r| (r.revision, r.revoked)))
+        .is_some_and(|(actual, retired)| {
+            actual == expected || (retired && actual == expected.saturating_add(1))
+        });
+    if expected == 0 || !matches_revision {
+        return Ok(IpcResponse::failure(
+            "VOICE_REVISION_CHANGED",
+            "声音授权版本已变化，未撤回其他版本。请重新打开声音中心。",
+            true,
             None,
         ));
     }
-    match reg.revoke(&req.body.speaker_id) {
-        Ok(new_rev) => Ok(IpcResponse::success(new_rev, None, None)),
-        Err(e) => Ok(IpcResponse::failure(
+    // Stop in-flight generation and retire plaintext audition cache BEFORE any disk IO that can fail.
+    let revision = match reg.revoke(&req.body.speaker_id) {
+        Ok(r) => r,
+        Err(_) => match old {
+            Some(o) => o.revision.saturating_add(1),
+            None => {
+                return Ok(IpcResponse::failure(
+                    "SPEAKER_REVOKE_FAILED",
+                    "未找到本机声音授权。",
+                    false,
+                    None,
+                ));
+            }
+        },
+    };
+    if !native_checkpoint::retire_speaker(&state, &req.body.speaker_id, revision) {
+        let _ = native_checkpoint::clear(
+            &state.data_dir,
+            native_checkpoint::Kind::PlaybackGrant,
+            &req.body.speaker_id,
+        );
+        return Ok(IpcResponse::failure(
             "SPEAKER_REVOKE_FAILED",
-            e.to_string(),
-            false,
+            "当前会话已停止使用；撤回记录未写入，请恢复用户目录可写后重试。",
+            true,
             None,
-        )),
+        ));
     }
+    Ok(IpcResponse::success(revision, None, None))
 }
 
 #[tauri::command]
@@ -1109,16 +1303,203 @@ async fn media_run_qc(
 }
 
 #[tauri::command]
+async fn production_prior_timings(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<MachineQcBody>,
+) -> Result<IpcResponse<serde_json::Value>, String> {
+    let Some((id, r, s)) = delivery::scope(&req) else {
+        return Ok(delivery::stale());
+    };
+    if state
+        .jobs
+        .current_production_job(&req.body.job_id, id, r, s)
+        .await
+        .is_err()
+    {
+        return Ok(delivery::stale());
+    }
+    let cold = state
+        .jobs
+        .prior_render_samples(id, &req.body.job_id, "unit_computed")
+        .await
+        .map_err(|_| "无法读取同项目历史耗时")?;
+    let warm = state
+        .jobs
+        .prior_render_samples(id, &req.body.job_id, "unit_reused")
+        .await
+        .map_err(|_| "无法读取同项目历史耗时")?;
+    Ok(IpcResponse::success(
+        serde_json::json!({"unit_computed":cold,"unit_reused":warm}),
+        Some(r),
+        Some(s),
+    ))
+}
+#[tauri::command]
+async fn production_diagnostics_export(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<MachineQcBody>,
+) -> Result<IpcResponse<Option<String>>, String> {
+    let Some((id, r, s)) = delivery::scope(&req) else {
+        return Ok(delivery::stale());
+    };
+    if state
+        .jobs
+        .current_production_job(&req.body.job_id, id, r, s)
+        .await
+        .is_err()
+    {
+        return Ok(delivery::stale());
+    }
+    let events = state
+        .jobs
+        .events_after(&req.body.job_id, 0)
+        .await
+        .map_err(|_| "无法核取本机任务记录")?;
+    let mut units = std::collections::BTreeMap::new();
+    let rows = events
+        .into_iter()
+        .map(|e| {
+            let next = units.len() as u32 + 1;
+            let unit = e.unit_id.map(|id| *units.entry(id).or_insert(next));
+            (e.seq, e.stage, e.status, unit, e.done, e.total, e.event)
+        })
+        .collect::<Vec<_>>();
+    let result = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let Some(dir) = review_delivery::select_directory("选择本次任务脱敏诊断包保存目录")?
+        else {
+            return Ok(None);
+        };
+        studio_export::diagnostics::write_job_snapshot(&dir, &rows)
+            .map(Some)
+            .map_err(|_| "未写入，请选择可写目录重试。".into())
+    })
+    .await
+    .map_err(|_| "未保存诊断")?;
+    Ok(match result {
+        Ok(f) => IpcResponse::success(f, Some(r), Some(s)),
+        Err(_) => IpcResponse::failure(
+            "DIAGNOSTIC_NOT_WRITTEN",
+            "未保存诊断，请选择可写目录重试。",
+            true,
+            None,
+        ),
+    })
+}
+#[tauri::command]
+async fn production_retry_checkpoint(
+    state: State<'_, Arc<AppState>>,
+    receipts: State<'_, delivery::NativeReceipts>,
+    req: IpcRequest<MachineQcBody>,
+) -> Result<IpcResponse<bool>, String> {
+    let job = &req.body.job_id;
+    if state.store.is_read_only()
+        || !review_delivery::matches_inputs(&state, &receipts, &req, job).await
+    {
+        return Ok(delivery::stale());
+    }
+    let Some((id, r, s)) = delivery::current(&state.jobs, &req, job).await else {
+        return Ok(delivery::stale());
+    };
+    let Ok(items) = receipts.0.lock() else {
+        return Ok(delivery::unavailable());
+    };
+    let Some(candidate) = items.get(job).filter(|v| v.check(id, r, s, job).is_some()) else {
+        return Ok(delivery::unavailable());
+    };
+    Ok(
+        if native_checkpoint::persist_render(&state.data_dir, candidate) {
+            IpcResponse::success(true, Some(r), Some(s))
+        } else {
+            IpcResponse::failure(
+                "CHECKPOINT_NOT_SAVED",
+                "本次候选仍在当前进程；请检查磁盘空间和写权限后补存。",
+                true,
+                None,
+            )
+        },
+    )
+}
+#[tauri::command]
 async fn export_deliver_bundle(
+    desk: State<'_, review_delivery::DeliveryDesk>,
     state: State<'_, Arc<AppState>>,
     receipts: State<'_, delivery::NativeReceipts>,
     req: IpcRequest<ExportDeliverBody>,
 ) -> Result<IpcResponse<ExportDeliverResult>, String> {
-    if !review_delivery::matches_inputs(&state, &receipts, &req, &req.body.job_id).await {
+    if !review_delivery::matches_delivery(&state, &receipts, &req, &req.body.job_id).await {
         return Ok(delivery::unavailable());
     }
     let id = req.project_id.clone().unwrap_or_default();
-    let mut result = delivery::export(&state.jobs, &receipts, &state.tokens, req).await;
+    let job = req.body.job_id.clone();
+    let permit = desk
+        .permits
+        .lock()
+        .map_err(|_| "目录授权不可用")?
+        .remove(&req.body.output_dir_token);
+    let Some(permit) = permit.filter(|p| {
+        Some(p.rev) == req.base_revision
+            && Some(p.seq) == req.draft_seq
+            && p.project == id
+            && p.job == job
+            && p.qc == req.body.qc_receipt_id
+            && p.name == req.body.bundle_name
+            && p.issued.elapsed().as_secs() < 600
+            && req.body.collision_policy == CollisionPolicy::NewVersion
+            && req.body.confirmed_index_sha256.is_none()
+    }) else {
+        return Ok(IpcResponse::failure(
+            "EXPORT_PLAN_EXPIRED",
+            "目录清单已失效，请重新选择。",
+            true,
+            None,
+        ));
+    };
+    if !receipts.0.lock().ok().is_some_and(|m| {
+        m.get(&job)
+            .is_some_and(|r| r.machine.media_bundle_sha256 == permit.digest && r.primary.is_some())
+    }) {
+        return Ok(delivery::stale());
+    }
+    // Keep the actual sources pinned through staging and final publication. The library reads the render receipt during staging; the speaker lock and
+    // final SQLite revision transaction are taken only after copying.
+    let pins = {
+        let m = receipts.0.lock().map_err(|_| "候选不可用")?;
+        let Some(r) = m.get(&job) else {
+            return Ok(delivery::stale());
+        };
+        review_delivery::review_pins(&r.files).map_err(|_| "交付源文件不能锁定")?
+    };
+    let token = req.body.output_dir_token.clone();
+    let Some((voice, version)) = review_delivery::delivery_voice(&state, &req).await else {
+        return Ok(delivery::unavailable());
+    };
+    let mut held = None;
+    let mut result = delivery::export_guarded(
+        &state.jobs,
+        &receipts,
+        &state.tokens,
+        req.clone(),
+        |a, b| {
+            if b != permit.target || b.try_exists()? {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "预检后的目标已被占用，请重新选目录",
+                ));
+            }
+            // First move only into another private same-volume tempdir (never the user's agreed final name).
+            let parent = b
+                .parent()
+                .ok_or_else(|| std::io::Error::other("目录无效"))?;
+            let tmp = tempfile::Builder::new()
+                .prefix(".studio-finalizing-")
+                .tempdir_in(parent)?;
+            std::fs::rename(a, tmp.path().join("bundle"))?;
+            held = Some(tmp);
+            Ok(())
+        },
+    )
+    .await;
+    state.tokens.revoke(&token);
     if let IpcResponse::Ok {
         data,
         revision: Some(rev),
@@ -1126,6 +1507,58 @@ async fn export_deliver_bundle(
         ..
     } = &mut result
     {
+        let Some(staged) = held else {
+            return Ok(delivery::unavailable());
+        };
+        if !review_delivery::matches_delivery(&state, &receipts, &req, &job).await {
+            return Ok(delivery::stale());
+        }
+        let published = state
+            .store
+            .publish_if_current(&id, *rev, *seq, || {
+                // Called only while SQLite holds a *short* IMMEDIATE read/check boundary.
+                // No async lock is awaited while Rust locks are held. No media copy here.
+                let map = receipts
+                    .0
+                    .try_lock()
+                    .map_err(|_| std::io::Error::other("复核状态忙"))?;
+                let ok = map.get(&job).is_some_and(|r| {
+                    r.plan.project_id == id
+                        && r.plan.revision == *rev
+                        && r.plan.draft_seq == *seq
+                        && r.machine.receipt_id == permit.qc
+                        && r.machine.media_bundle_sha256 == permit.digest
+                        && r.primary.as_ref().is_some_and(|p| {
+                            p.approved
+                                && p.qc_receipt_id == permit.qc
+                                && p.media_bundle_sha256 == permit.digest
+                        })
+                });
+                if !ok {
+                    return Err(std::io::Error::other("复核候选已变化"));
+                }
+                let registry = state
+                    .speakers
+                    .try_lock()
+                    .map_err(|_| std::io::Error::other("声音授权忙"))?;
+                registry
+                    .verify_use(&voice, version, studio_engine::speaker::LocalUse::Delivery)
+                    .map_err(|_| std::io::Error::other("声音交付授权失效"))?;
+                if permit.issued.elapsed().as_secs() >= 600 || permit.target.try_exists()? {
+                    return Err(std::io::Error::other("目录授权已失效或目标被占用"));
+                }
+                review_delivery::publish_no_replace(&staged.path().join("bundle"), &permit.target)
+            })
+            .await;
+        drop(pins);
+        if published.is_err() {
+            return Ok(IpcResponse::failure(
+                "EXPORT_PLAN_EXPIRED",
+                "稿件、授权、复核或目录已改变，未写出；请重新预检。",
+                true,
+                None,
+            ));
+        }
         let i = &data.index;
         use studio_store::delivery_history::DeliveryRecord;
         data.history_recorded = state
@@ -1147,8 +1580,59 @@ async fn export_deliver_bundle(
             )
             .await
             .is_ok();
+        if !data.history_recorded {
+            desk.pending
+                .lock()
+                .map_err(|_| "历史补记队列不可用")?
+                .insert((id, job, *rev, *seq), data.clone());
+        }
     }
     Ok(result)
+}
+#[tauri::command]
+async fn export_retry_history(
+    state: State<'_, Arc<AppState>>,
+    desk: State<'_, review_delivery::DeliveryDesk>,
+    req: IpcRequest<MachineQcBody>,
+) -> Result<IpcResponse<bool>, String> {
+    let Some((id, r, s)) = delivery::scope(&req) else {
+        return Ok(delivery::stale());
+    };
+    let key = (id.to_owned(), req.body.job_id.clone(), r, s);
+    let result = desk
+        .pending
+        .lock()
+        .map_err(|_| "历史队列不可用")?
+        .get(&key)
+        .cloned();
+    let Some(data) = result else {
+        return Ok(IpcResponse::failure(
+            "NO_PENDING_HISTORY",
+            "当前版本没有待补记交付。",
+            false,
+            None,
+        ));
+    };
+    let i = data.index;
+    let entry = studio_store::delivery_history::DeliveryRecord {
+        delivered_at: i.exported_at,
+        version: r,
+        seq: s,
+        files: i.files.into_iter().map(|f| f.relative_path).collect(),
+        delivery_name: i.bundle_name,
+    };
+    let ok = state
+        .store
+        .record_native_delivery(id, &i.media_bundle_sha256, entry)
+        .await
+        .is_ok();
+    if ok {
+        desk.pending
+            .lock()
+            .map_err(|_| "历史队列不可用")?
+            .remove(&key);
+    }
+    Ok(IpcResponse::success(ok, Some(r), Some(s)))
 }
 
 #[tauri::command]
@@ -1157,7 +1641,7 @@ async fn media_synthesize_preview(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<SynthesizePreviewBody>,
 ) -> Result<IpcResponse<SynthesizePreviewResult>, String> {
-    use studio_engine::voice::{synthesize, VoiceMode, VoiceOutput, VoiceRequest};
+    use studio_engine::voice::{synthesize_course_audition, VoiceMode, VoiceOutput, VoiceRequest};
     let input = req.body;
     if req.v != IPC_PROTOCOL_VERSION || input.unit_id.trim().is_empty() || input.page == 0 {
         return Ok(IpcResponse::failure(
@@ -1171,7 +1655,7 @@ async fn media_synthesize_preview(
         .path()
         .resource_dir()
         .map_err(|_| "无法定位应用资源目录。".to_string())?;
-    match synthesize(
+    match synthesize_course_audition(
         &resources,
         &state.data_dir,
         &state.speakers,
@@ -1183,6 +1667,7 @@ async fn media_synthesize_preview(
             speed: input.speed,
             mode: VoiceMode::Preview,
         },
+        input.source_text.as_deref().unwrap_or(&input.text),
     )
     .await
     {
@@ -1221,44 +1706,13 @@ async fn media_export_audio(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<StandaloneAudioExportBody>,
 ) -> Result<IpcResponse<studio_engine::voice::PublishedAudio>, String> {
-    use studio_engine::voice::{synthesize, VoiceMode, VoiceOutput, VoiceRequest};
-    if req.v != IPC_PROTOCOL_VERSION {
-        return Ok(IpcResponse::failure(
-            "INVALID_REQUEST",
-            "配音请求版本不匹配。".to_string(),
-            false,
-            None,
-        ));
-    }
-    let input = req.body;
-    let resources = app
-        .path()
-        .resource_dir()
-        .map_err(|_| "无法定位应用资源目录。".to_string())?;
-    match synthesize(
-        &resources,
-        &state.data_dir,
-        &state.speakers,
-        VoiceRequest {
-            speaker_id: &input.speaker_id,
-            speaker_rev: input.speaker_rev,
-            script: &input.full_script,
-            glossary: &input.glossary,
-            speed: 1.0,
-            mode: VoiceMode::Standalone,
-        },
-    )
-    .await
-    {
-        Ok(VoiceOutput::Standalone(receipt)) => Ok(IpcResponse::success(receipt, None, None)),
-        Ok(_) => Err("收到错误的音频输出类型。".into()),
-        Err(msg) => Ok(IpcResponse::failure(
-            "STANDALONE_AUDIO_BLOCKED",
-            msg,
-            true,
-            Some("请检查本机离线模型、授权录音和讲稿。"),
-        )),
-    }
+    let _ = (app, state, req);
+    Ok(IpcResponse::failure(
+        "REVIEW_REQUIRED",
+        "请先生成配音，逐段核听后再确认导出。",
+        false,
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -1291,11 +1745,107 @@ fn audio_ipc_rejects_renderer_supplied_receipts_and_paths() {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
+            // Select logical dimensions from the monitor's actual work area (taskbar excluded).
+            // A later move to a smaller or denser monitor must not strand the frame there.
+            if let Some(window) = app.get_webview_window("main") {
+                // A Win32 maximize emits move/resize before all style flags settle.
+                // Changing the size on that notification can silently unmaximize it.
+                // Work once per monitor/work-area change, only after the frame settles.
+                let geometry = Arc::new(std::sync::Mutex::new((None, false, false)));
+                let fit = move |w: &tauri::WebviewWindow| {
+                    let Ok(Some(m)) = w.current_monitor() else {
+                        return;
+                    };
+                    let a = m.work_area();
+                    let key = (
+                        a.position.x,
+                        a.position.y,
+                        a.size.width,
+                        a.size.height,
+                        m.scale_factor().to_bits(),
+                    );
+                    {
+                        let Ok(mut state) = geometry.lock() else {
+                            return;
+                        };
+                        if state.0 != Some(key) {
+                            state.0 = Some(key);
+                            state.1 = true;
+                        }
+                        if !state.1 || state.2 {
+                            return;
+                        }
+                        state.2 = true;
+                    }
+                    let handle = w.clone();
+                    let state = Arc::clone(&geometry);
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                        let window = handle.clone();
+                        let _ = handle.run_on_main_thread(move || {
+                            let normal = window.is_maximized().ok() == Some(false)
+                                && window.is_minimized().ok() == Some(false)
+                                && window.is_fullscreen().ok() == Some(false);
+                            {
+                                let Ok(mut st) = state.lock() else { return };
+                                st.2 = false;
+                                if !normal {
+                                    return;
+                                } // Keep pending until an OS restore.
+                                st.1 = false;
+                            }
+                            let (Ok(Some(m)), Ok(outer), Ok(inner)) = (
+                                window.current_monitor(),
+                                window.outer_size(),
+                                window.inner_size(),
+                            ) else {
+                                return;
+                            };
+                            let r = m.work_area();
+                            let scale = m.scale_factor();
+                            // set_size uses client size, not the outer frame reported by Win32.
+                            let max_w = r
+                                .size
+                                .width
+                                .saturating_sub(outer.width.saturating_sub(inner.width))
+                                .max(1);
+                            let max_h = r
+                                .size
+                                .height
+                                .saturating_sub(outer.height.saturating_sub(inner.height))
+                                .max(1);
+                            let _ = window.set_min_size(Some(tauri::LogicalSize::new(
+                                (f64::from(max_w) / scale).floor().clamp(1.0, 680.0),
+                                (f64::from(max_h) / scale).floor().clamp(1.0, 440.0),
+                            )));
+                            if outer.width > r.size.width || outer.height > r.size.height {
+                                let _ = window.set_size(tauri::PhysicalSize::new(
+                                    inner.width.min(max_w),
+                                    inner.height.min(max_h),
+                                ));
+                                let _ = window.set_position(r.position);
+                            }
+                        });
+                    });
+                };
+                fit(&window);
+                let moved = window.clone();
+                window.on_window_event(move |event| {
+                    if matches!(
+                        event,
+                        tauri::WindowEvent::ScaleFactorChanged { .. }
+                            | tauri::WindowEvent::Moved(_)
+                            | tauri::WindowEvent::Resized(_)
+                    ) {
+                        fit(&moved);
+                    }
+                });
+            }
             let data_dir = app
                 .path()
                 .app_local_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("zhike-studio"));
-            let app_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let app_root = app.path().resource_dir()?;
             let opened = tauri::async_runtime::block_on(StudioStore::open(&data_dir))
                 .expect("failed to open studio local SQLite store");
             let store = opened.store;
@@ -1306,11 +1856,12 @@ pub fn run() {
                 store.is_read_only(),
             ));
             app.manage(sample_preview::Samples::default());
+            app.manage(standalone_review::Reviews::default());
             app.manage(delivery::NativeReceipts::default());
+            app.manage(review_delivery::FrameReads::default());
+            app.manage(review_delivery::DeliveryDesk::default());
             app.manage(model_flow::Runtime::default());
-            let resource_dir = app.path().resource_dir().ok();
-            let mut speaker_reg = SpeakerRegistry::default();
-            load_preset_speakers(&mut speaker_reg, &app_root, resource_dir.as_deref());
+            let speaker_reg = SpeakerRegistry::default();
             app.manage(Arc::new(AppState {
                 store,
                 jobs,
@@ -1343,18 +1894,25 @@ pub fn run() {
             native_checkpoint::project_resume_media,
             review_delivery::media_review_info,
             review_delivery::media_review_scene,
+            review_delivery::media_end_review_frames,
             review_delivery::media_open_candidate,
             review_delivery::media_primary_review,
             review_delivery::export_pick_dir,
             deck_snapshot,
             deck_import_bytes,
             deck_stage_image,
+            deck_original_image,
+            deck_office_status,
+            deck_export_page_pack,
+            deck_import_page_pack,
             speaker_list,
+            speaker_playback_permission,
             speaker_import,
             speaker_revoke,
             model_store_key,
             model_authorize_scope,
             model_flow::model_saved_key,
+            model_flow::model_clear_key,
             model_flow::model_receipts,
             model_flow::model_prepare_send,
             model_flow::model_prepare_probe,
@@ -1365,8 +1923,19 @@ pub fn run() {
             media_select_sample,
             media_run_qc,
             export_deliver_bundle,
+            export_retry_history,
+            production_retry_checkpoint,
+            production_diagnostics_export,
+            production_prior_timings,
+            render_worker::production_manage_cache,
             media_synthesize_preview,
+            speech_review::media_speech_review_list,
+            speech_review::media_speech_review_play,
+            speech_review::media_speech_review_decide,
             media_export_audio,
+            standalone_review::media_plan_audio,
+            standalone_review::media_stage_audio,
+            standalone_review::media_review_staged_audio,
             legacy_commands::legacy_pick_folder,
             legacy_commands::legacy_inspect_project,
             legacy_commands::legacy_import_project,

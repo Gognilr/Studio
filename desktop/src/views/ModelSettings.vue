@@ -19,6 +19,14 @@ const emit = defineEmits<{
 const session = useImportSessionStore();
 const editor=useEditorStore();
 const dialogRef = ref<HTMLElement | null>(null);
+const clearing = ref(false), clearNotice = ref('');
+async function clearCredential() {
+  const target = [session.scriptSource,session.modelBaseUrl].join('|');
+  const done = await session.clearSavedKey();
+  if(target !== [session.scriptSource,session.modelBaseUrl].join('|')) return;
+  clearing.value = false;
+  clearNotice.value = done ? '已清除当前服务和地址的凭据。' : '未能清除凭据，请重试。';
+}
 const newKeyInput = ref('');
 const diagnosticBusy = ref(false), diagnosticNotice = ref('');
 async function exportDiagnostics() {
@@ -34,7 +42,7 @@ async function exportDiagnostics() {
 
 // A draft secret must not follow a switch to a different endpoint or profile.
 watch(() => [session.offlineMode, session.scriptSource, session.modelBaseUrl], () => {
-  newKeyInput.value = '';
+  newKeyInput.value = ''; clearing.value=false;clearNotice.value='';
 }, { flush: 'sync' });
 
 function closeAndRestoreFocus() {
@@ -77,7 +85,7 @@ onBeforeUnmount(() => {
       <header class="modal-header">
         <div>
           <h2 id="model-settings-title" class="modal-title">模型与系统设置</h2>
-          <p class="modal-sub">打开设置不会连接模型服务。更换地址、模型或预算后需重新确认范围。</p>
+          <p class="modal-sub">本机自用候选未准用外部模型。打开设置不会连接模型服务。更换地址、模型或预算后需重新确认范围。</p>
         </div>
         <button type="button" class="btn-ghost" aria-label="关闭设置" @click="closeAndRestoreFocus">
           关闭
@@ -135,6 +143,13 @@ onBeforeUnmount(() => {
                 保存 Key
               </button>
               <button type="button" class="btn-secondary" :disabled="session.keyPending || session.scriptSource==='local_notes'" @click="session.useSavedKey()">使用此地址已存的 Key</button>
+              <button type="button" class="btn-secondary" :disabled="session.keyPending || session.scriptSource==='local_notes' || !isTauriRuntime()" @click="clearing=true;clearNotice=''">清除此地址凭据</button>
+              <div v-if="clearing" class="field-group">
+                <p>仅清除当前 Windows 用户的 {{session.scriptSource}} · {{session.modelBaseUrl}} 凭据？其他地址不变。</p>
+                <button type="button" :disabled="session.keyPending" @click="clearCredential">确认清除</button>
+                <button type="button" :disabled="session.keyPending" @click="clearing=false">取消清除</button>
+              </div>
+              <span role="status">{{clearNotice}}</span>
               <button type="button" class="btn-secondary" :disabled="session.keyPending" @click="session.testModelConnection()">
                 查看配置状态
               </button>
@@ -164,20 +179,17 @@ onBeforeUnmount(() => {
             <span class="field-label">外发记录（{{ session.sendRecords.length }}）</span>
             <p v-if="session.receiptError" class="muted" role="alert">{{session.receiptError}}</p>
             <ul v-if="session.sendRecords.length" class="audit-list"><li v-for="r in session.sendRecords" :key="r.request_id">
-              {{r.created_at}} UTC · {{r.provider}} / {{r.model}} · {{r.state==='completed'?'已返回':r.state==='error'?'未完成':'待核账'}} ·
+              {{r.created_at}} UTC · {{r.provider}} / {{r.model}} · {{r.state==='completed'?'已送达 · 已返回':r.state==='usage_unknown'?'已送达 · 未报告用量':r.state==='response_invalid'?'已送达 · 结果无效':r.state==='service_rejected'?'已送达 · 服务拒绝':r.state==='cancelled_unknown'?'已请求中止 · 送达未知':'传输和费用待核'}} ·
               {{r.actual===null?'用量未知，预留 USD '+(r.held/100).toFixed(2):'估算 USD '+(r.actual/100).toFixed(2)}} · 范围 {{r.scope_sha.slice(0,8)}}
             </li></ul>
-            <p class="muted">确认范围不会发送内容。在编排讲稿页可单独确认并发送；预算按项目累计。</p>
+            <p class="muted">确认范围不会发送内容。初稿在①导入备课，二审在②编排讲稿，分别确认费用后才可能发送；预算按项目累计。</p>
             <p v-if="session.lastScopeSha && !session.requiresCloudAuth" class="muted">
               已在本机确认本次范围 · {{ session.scriptSource }} · {{ session.modelName }} · {{ session.lastScopeSha.slice(0, 12) }}
             </p>
           </div>
         </template>
 
-        <div class="field-group">
-          <label class="field-label" for="ms-outdir">默认输出目录</label>
-          <input id="ms-outdir" v-model="session.outputDir" type="text" class="text-input" />
-        </div>
+
 
         <div class="diag-row">
           <button type="button" class="btn-secondary" :disabled="diagnosticBusy || !isTauriRuntime()" @click="exportDiagnostics">

@@ -8,12 +8,14 @@ import type { SampleStreamInfo } from '../../ipc/client';
 const sample = useNativeSampleStore(), editor = useEditorStore();
 const video = ref<HTMLVideoElement | null>(null), url = ref('');
 const info = ref<SampleStreamInfo | null>(null), error = ref('');
+const playing=ref(false),muted=ref(false);
+async function togglePlay(){const v=video.value;if(!v)return;if(!v.paused){v.pause();return;}try{await v.play();}catch{playbackFailed();}}
 const busy = ref(false), progress = ref(0), currentMs = ref(0), rate = ref(1);
 let ticket = 0;
 const scope = computed(() => sample.playable && sample.playbackLock && sample.result ?
   JSON.stringify([sample.playbackLock, sample.result.job_id]) : '');
 function clearMedia() {
-  ++ticket;
+  ++ticket;playing.value=false;
   const oldUrl = url.value;
   url.value = '';
   if (video.value) { video.value.pause(); video.value.removeAttribute('src'); video.value.load(); }
@@ -64,6 +66,7 @@ function playbackFailed() {
   error.value = '当前内嵌播放器不能解码此代表片，请使用系统播放器。';
 }
 const activeCue = computed(() => info.value?.cues.find(c => c.start_ms <= currentMs.value && currentMs.value < c.end_ms));
+watch(()=>activeCue.value?.scene_id,id=>{if(id && editor.selectedUnitId!==id && editor.units.some(u=>u.id===id))editor.selectUnit(id);});
 const wavePeaks = computed(() => {
   const peaks = info.value?.peaks ?? [];
   const stride = Math.max(1, Math.ceil(peaks.length / 256));
@@ -81,11 +84,13 @@ function formatTime(ms:number) { const secs = Math.floor(ms/1000);return `${Math
       <button type="button" class="btn-secondary" :disabled="busy" @click="load()">重新加载内嵌播放</button>
     </div>
     <template v-if="url && info">
-      <video ref="video" :src="url" controls preload="metadata" playsinline
+      <video ref="video" :src="url" :muted="muted" preload="metadata" playsinline
         aria-label="已校验的本机代表片视频" @timeupdate="updateTime" @seeked="updateTime"
         @loadedmetadata="() => { if (video) video.playbackRate = rate; updateTime(); }"
-        @play="editor.isPlaying = false" @error="playbackFailed" />
+        @play="playing=true; editor.isPlaying = false" @pause="playing=false" @ended="playing=false" @error="playbackFailed" />
       <div class="transport">
+        <button type="button" @click="togglePlay">{{ playing ? '暂停视频' : '播放视频' }}</button>
+        <button type="button" :aria-pressed="muted" @click="muted=!muted">{{ muted ? '取消静音' : '静音' }}</button>
         <span>{{ formatTime(currentMs) }} / {{ formatTime(info.duration_ms) }}</span>
         <label>速度 <select :value="rate" @change="selectRate" aria-label="代表片播放速率">
           <option :value="0.75">0.75×</option><option :value="1">1×</option><option :value="1.25">1.25×</option>

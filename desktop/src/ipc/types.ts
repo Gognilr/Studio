@@ -135,6 +135,7 @@ export interface ProjectWorkspace {
   last_step: 'intake' | 'script';
   teaching_style: 'practical' | 'concise' | 'interactive';
   reviewed_ids: string[];
+  review_bindings?: Record<string,string>;
   model_sources?: Record<string,string>;
   annotations: Array<{
     id: string;

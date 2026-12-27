@@ -20,10 +20,14 @@ const UPDATE: &str = "UPDATE standalone_voice_draft SET script = ?1, glossary = 
 pub struct VoiceDraft {
     pub script: String,
     pub glossary: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub readings: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Error)]
 pub enum VoiceDraftError {
+    #[error("独立配音替读数据无效，未覆盖原稿。")]
+    InvalidReadings,
     #[error("仅配音草稿已在其他窗口更改，请先复制当前文字，再重新打开。")]
     Conflict,
     #[error("本机数据库只读，无法保存仅配音草稿。请先复制当前文字。")]
@@ -51,8 +55,24 @@ impl StudioStore {
         let Some(row) = row else {
             return Ok((VoiceDraft::default(), 0));
         };
+        let seq: i64 = row.try_get("seq")?;
+        let has:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='standalone_voice_readings')").fetch_one(self.pool()).await?;
+        let readings = if has == 0 {
+            Default::default()
+        } else {
+            let raw: Option<String> = sqlx::query_scalar(
+                "SELECT body FROM standalone_voice_readings WHERE id=1 AND seq=?",
+            )
+            .bind(seq)
+            .fetch_optional(self.pool())
+            .await?;
+            raw.map(|v| serde_json::from_str(&v).map_err(|_| VoiceDraftError::InvalidReadings))
+                .transpose()?
+                .unwrap_or_default()
+        };
         Ok((
             VoiceDraft {
+                readings,
                 script: row.try_get("script")?,
                 glossary: row.try_get("glossary")?,
             },
@@ -90,6 +110,21 @@ impl StudioStore {
         if changed.rows_affected() != 1 {
             return Err(VoiceDraftError::Conflict);
         }
+        if draft.readings.len() > 500
+            || draft.readings.iter().any(|(k, v)| {
+                k.is_empty()
+                    || k.len() > 36
+                    || v.trim().is_empty()
+                    || v.chars().count() > 120
+                    || v.contains(char::is_control)
+            })
+        {
+            return Err(VoiceDraftError::InvalidReadings);
+        }
+        sqlx::query("CREATE TABLE IF NOT EXISTS standalone_voice_readings(id INTEGER PRIMARY KEY CHECK(id=1),seq INTEGER NOT NULL,body TEXT NOT NULL)").execute(&mut *tx).await?;
+        let body =
+            serde_json::to_string(&draft.readings).map_err(|_| VoiceDraftError::InvalidReadings)?;
+        sqlx::query("INSERT INTO standalone_voice_readings(id,seq,body) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, body=excluded.body").bind(next).bind(body).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(next)
     }
@@ -121,6 +156,7 @@ mod tests {
         let draft = VoiceDraft {
             script: "第一段。\n\n第二段。 ".repeat(200),
             glossary: "PPT => P-P-T".into(),
+            readings: [("u0002".into(), "第二句替读".into())].into(),
         };
         let empty = VoiceDraft::default();
         assert_eq!(store.load_voice_draft().await.unwrap(), (empty.clone(), 0));

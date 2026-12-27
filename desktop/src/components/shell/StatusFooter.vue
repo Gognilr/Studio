@@ -47,13 +47,13 @@ const emit = defineEmits<{
 
 <style scoped>
 .status-footer {
-  min-height: 76px;
+  min-height: 40px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: clamp(12px, 2.4vw, 36px);
-  padding: 10px var(--window-gutter);
+  padding: 3px var(--window-gutter);
   background: var(--surface-chrome);
   border-top: 1px solid var(--border-subtle);
 }
@@ -78,7 +78,7 @@ const emit = defineEmits<{
 .primary-cta { min-width: 164px; white-space: nowrap; }
 /* The start workspace already exposes the identical demo action next to import. */
 .footer-at-start .footer-right { display: none; }
-@media (max-height: 730px) { .status-footer { min-height: 65px; padding-block: 7px; } }
+@media (max-height: 730px) { .status-footer { min-height: 40px; padding-block: 3px; } }
 @media (max-width: 760px) {
   .footer-left { flex-wrap: wrap; row-gap: 6px; }
   .footer-status { width: 100%; }

@@ -13,11 +13,12 @@ import {
   listProjects,
   importSpeaker,
   isTauriRuntime,
-  listSpeakers,
+  listSpeakers, playbackPermission,
   revokeSpeaker,
   snapshotDeck,
-  stageDeckImage,
+  stageDeckImage, originalDeckImage, readPagePack, savePagePack, type RecoveredPage,
   storeModelKey,
+  type LocalVoiceGrant,
   type OpenProjectResult,
   type ParsedDeckResult,
 } from '../ipc/client';
@@ -75,9 +76,38 @@ export const useImportSessionStore = defineStore('importSession', () => {
 
   // Speaker state
   // These are in-memory desktop attestations, not fixtures or project data.
-  const speakers = ref<Array<DemoSpeakerProfile & { speakerRev: number }>>([]);
+  const speakers = ref<Array<DemoSpeakerProfile & { speakerRev: number; grant?: LocalVoiceGrant }>>([]);
   const selectedSpeakerId = ref<string | null>(null);
   const speakerDeferred = ref(false);
+  let speakerListEpoch = 0;
+  let savedBinding: {id:string; rev:number} | null = null;
+  const historicPlayback = ref<{id:string;rev:number}|null>(null);
+  let permissionEpoch=0;
+  function invalidatePermission() {permissionEpoch++;historicPlayback.value=null;}
+  async function inspectHistoricPlayback() {
+    invalidatePermission();
+    const binding=savedBinding, ticket=permissionEpoch, project=generation;
+    if(!binding || selectedSpeakerId.value || !isTauriRuntime()) return;
+    const result=await playbackPermission(binding.id,binding.rev);
+    if(ticket===permissionEpoch && generation===project && savedBinding===binding && !selectedSpeakerId.value && result.ok && result.data===true) historicPlayback.value=binding;
+  }
+  const clock = ref(Math.floor(Date.now()/1000));
+  let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  function observeExpiry() {
+    clearTimeout(expiryTimer); clock.value=Math.floor(Date.now()/1000);
+    const next = speakers.value.map(x=>x.grant?.expires_unix).filter((v):v is number=>typeof v==='number'&&v>clock.value);
+    if(next.length) expiryTimer=setTimeout(observeExpiry, Math.min(2147483000,Math.max(1,Math.min(...next)*1000-Date.now())));
+  }
+  function validGrant(g: LocalVoiceGrant | undefined) {
+    return !!g && ['audition','production','delivery'].includes(g.scope) && typeof g.keep_playback==='boolean' &&
+      (g.expires_unix===null || (Number.isSafeInteger(g.expires_unix)&&g.expires_unix>clock.value));
+  }
+  function selectSpeaker(id:string) {
+    const profile=speakers.value.find(x=>x.id===id&&x.authorized&&validGrant(x.grant));
+    if (!profile) return;
+    invalidatePermission(); speakerListEpoch++; savedBinding=null; selectedSpeakerId.value=id; speakerDeferred.value=false;
+  }
+
 
   // Model settings (never exposes raw API key)
   const offlineMode = ref(false);
@@ -118,9 +148,11 @@ export const useImportSessionStore = defineStore('importSession', () => {
   );
 
   const canSynthesizeVoice = computed(
-    () => Boolean(isTauriRuntime() && selectedSpeaker.value?.authorized && selectedSpeaker.value.speakerRev > 0)
+    () => Boolean(isTauriRuntime() && selectedSpeaker.value?.authorized && selectedSpeaker.value.speakerRev > 0 && validGrant(selectedSpeaker.value.grant))
   );
 
+  const canProduceVoice = computed(()=>canSynthesizeVoice.value && selectedSpeaker.value?.grant?.scope!=='audition');
+  const canDeliverVoice = computed(()=>canSynthesizeVoice.value && selectedSpeaker.value?.grant?.scope==='delivery');
   const missingImagePages = computed(() => slides.value.filter((s) => s.missingImage));
   const missingNotePages = computed(() => slides.value.filter((s) => !s.sourceNotes.trim()));
   const chartPages = computed(() => slides.value.filter((s) => s.hasChart));
@@ -173,6 +205,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
 
   function resetProject() {
     generation++;
+    invalidatePermission(); savedBinding=null;
     pendingImport = null;
     parsing.value = false;
     duplicateConflict.value = null;
@@ -307,6 +340,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     workspaceMissing.value = !workspace;
     // A saved binding is not itself a voice authorization. Restore only a
     // matching locally verified profile; otherwise require explicit selection.
+    savedBinding = workspace?.speaker_id && workspace.speaker_rev ? {id:workspace.speaker_id,rev:workspace.speaker_rev} : null;
     const verified = speakers.value.find(s => s.id === workspace?.speaker_id &&
       s.speakerRev === workspace?.speaker_rev && s.authorized);
     selectedSpeakerId.value = verified?.id ?? null;
@@ -448,7 +482,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
   function canStageImage(page: number) {
     return Boolean(isTauriRuntime() && deckLoaded.value && sourceSlug.value && slideIds.has(page)
       && !demoMode.value && !sourceMissing.value && !readOnly.value && stagingPage.value === null
-      && slides.value[page - 1]?.missingImage);
+      && slides.value[page - 1]?.page === page);
   }
 
   async function addSlideImage(page: number, file: File): Promise<boolean> {
@@ -464,6 +498,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
         throw new Error('请选择不超过 8 MiB 的 PNG 图片。');
       }
       const existingSize = slides.value.reduce((sum, s) => {
+        if(s.page===page) return sum;
         const b64 = s.imageDataUrl?.slice('data:image/png;base64,'.length);
         return b64 ? sum + b64.length * 3 / 4 - (b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0) : sum;
       }, 0);
@@ -477,7 +512,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
         source_slug: slug, source_sha256: deckSha256.value,
         page, slide_id: slideId, bytes_base64: encoded,
       });
-      if (ticket !== generation || readOnly.value || sourceSlug.value !== slug || !slide.missingImage) return false;
+      if (ticket !== generation || readOnly.value || sourceSlug.value !== slug || slides.value[page-1] !== slide) return false;
       if (!result.ok) throw new Error(result.error.message);
       const info = result.data;
       if (info.source_sha256 !== deckSha256.value || info.page !== page || info.slide_id !== slideId ||
@@ -485,6 +520,10 @@ export const useImportSessionStore = defineStore('importSession', () => {
         throw new Error('页面或文件校验不一致，未应用补图。');
       }
       // Only a verified receipt changes the thumbnail and the workspace map.
+      if (slideImages.value[page]===hash && slide.imageDataUrl==='data:image/png;base64,'+encoded) {
+        imageNotice.value='同一张图，没有改动。';return false;
+      }
+      revokeScope();
       slideImages.value[page] = hash;
       slide.imageDataUrl = 'data:image/png;base64,' + encoded;
       slide.missingImage = false;
@@ -502,6 +541,57 @@ export const useImportSessionStore = defineStore('importSession', () => {
     }
   }
 
+  async function restoreOriginalImage(page:number):Promise<boolean> {
+    if(!canStageImage(page)||!sourceSlug.value||!slideImages.value[page]) return false;
+    const gen=generation,slide=slides.value[page-1]!,slug=sourceSlug.value;
+    stagingPage.value=page;
+    try{
+      const r=await originalDeckImage({source_slug:slug,source_sha256:deckSha256.value,page,slide_id:slideIds.get(page)!});
+      if(gen!==generation || slug!==sourceSlug.value || readOnly.value || slides.value[page-1]!==slide)return false;
+      if(!r.ok)throw Error('原件校验失败，保留现有图。');
+      const size=(u?:string)=>{const b=u?.split(',')[1];return b?b.length*3/4-(b.endsWith('==')?2:b.endsWith('=')?1:0):0};
+      if(slides.value.reduce((n,s)=>n+size(s.page===page?r.data??undefined:s.imageDataUrl),0)>64*1024*1024)throw Error('原图会超出整课 64 MiB，请先更换其他页。');
+      revokeScope();delete slideImages.value[page];slide.imageDataUrl=r.data??undefined;
+      slide.missingImage=!r.data;imageNotice.value=r.data?'已恢复导入时的原图。':'该页导入时缺图，已恢复待补状态。';return true;
+    }catch(e){if(gen===generation)imageNotice.value=e instanceof Error?e.message:'回退失败';return false}
+    finally{if(gen===generation)stagingPage.value=null}
+  }
+  const packRows=ref<RecoveredPage[]>([]);
+  watch(sourceSlug,()=>{packRows.value=[]},{flush:'sync'});
+  async function offerPack(file:File){
+    const gen=generation,slug=sourceSlug.value;packRows.value=[];
+    if(!slug||readOnly.value||!deckLoaded.value)return;
+    try {
+      if(file.size>65*1024*1024 || file.size<9)throw Error('不是有效的页图包或文件过大。');
+      const pack=arrayBufferToBase64(await file.arrayBuffer());
+      if(gen!==generation)return;
+      const r=await readPagePack({source_slug:slug,source_sha256:deckSha256.value,pack});
+      if(gen!==generation)return;
+      if(!r.ok)throw Error(r.error.message);
+      if(r.data.length!==slides.value.length||r.data.some((a,i)=>a.page!==i+1||slideIds.get(a.page)!==a.slide_id))throw Error('页图清单与当前课件不相符。');
+      packRows.value=r.data;imageNotice.value='页图包已核验，请逐页选择应用；尚未更改页图。';
+    }catch(e){if(gen===generation)imageNotice.value=e instanceof Error?e.message:'页图包导入失败';}
+  }
+  async function applyPackPage(page:number){
+    const a=packRows.value.find(p=>p.page===page);
+    if(!a||!canStageImage(page)||slideIds.get(page)!==a.slide_id)return false;
+    // The native verifier staged this content-addressed bytes object. Use the same
+    // per-page / combined-size / unchanged-selection policy as a file replacement.
+    const bin=atob(a.image.split(',')[1]!);const data=new Uint8Array(bin.length);
+    for(let i=0;i<bin.length;i++)data[i]=bin.charCodeAt(i);
+    return addSlideImage(page,new File([data], 'verified-page.png',{type:'image/png'}));
+  }
+  async function exportPagePack(){
+    const gen=generation,slug=sourceSlug.value;if(!slug)return;
+    try{
+      const r=await savePagePack({source_slug:slug,source_sha256:deckSha256.value});
+      if(gen!==generation)return;if(!r.ok)throw Error(r.error.message);
+      const b=atob(r.data),bytes=new Uint8Array(b.length);for(let i=0;i<b.length;i++)bytes[i]=b.charCodeAt(i);
+      const url=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
+      const a=document.createElement('a');a.download='Studio-页图.studiopages';a.href=url;a.click();
+      setTimeout(()=>URL.revokeObjectURL(url),60000);imageNotice.value='已请求保存页图包，请确认系统下载。';
+    }catch(e){if(gen===generation)imageNotice.value=e instanceof Error?e.message:'页图导出失败';}
+  }
   function dismissDuplicate() {
     pendingImport = null;
     duplicateConflict.value = null;
@@ -567,6 +657,16 @@ export const useImportSessionStore = defineStore('importSession', () => {
     return false;
   }
 
+  async function clearSavedKey() {
+    if (offlineMode.value || keyPending.value || scriptSource.value === 'local_notes' || !isTauriRuntime()) return false;
+    const n = ++keyEpoch; keyPending.value = true;
+    try {
+      const removed = await modelIpc<boolean>('model_clear_key', {profile:scriptSource.value,base_url:modelBaseUrl.value});
+      if (n !== keyEpoch || !removed) return false;
+      revokeScope(); clearKeyStatus(); return true;
+    } catch { return false; }
+    finally { if(n === keyEpoch) keyPending.value = false; }
+  }
   async function useSavedKey() {
     if (offlineMode.value||keyPending.value||scriptSource.value==='local_notes'||!serviceHost(modelBaseUrl.value))return;
     const n=++keyEpoch; keyPending.value=true;
@@ -615,33 +715,27 @@ export const useImportSessionStore = defineStore('importSession', () => {
 
   async function refreshSpeakers(): Promise<void> {
     if (!isTauriRuntime()) return;
+    const epoch=++speakerListEpoch, observedProject=generation;
     const res = await listSpeakers();
-    if (!res.ok || !Array.isArray(res.data)) return;
-    const next = res.data
-      .filter((p) => !p.revoked && p.speaker_rev >= 1)
-      .map((p) => ({
-        id: p.id,
-        name: p.display_name,
-        role: p.operator_attested_by || '预置音色',
-        authorized: true,
-        referenceText: p.reference_text,
-        noiseWarning: false,
-        speakerRev: p.speaker_rev,
-        sampleDurationMs: p.reference_duration_ms,
-      }));
-    // 合并后端已就绪音色（保留列表顺序，预置音色优先）
-    speakers.value = next;
-    if (!selectedSpeakerId.value && next.length > 0 && !speakerDeferred.value) {
-      selectedSpeakerId.value = next[0]!.id;
-    } else if (selectedSpeakerId.value && !next.some((s) => s.id === selectedSpeakerId.value)) {
-      selectedSpeakerId.value = next[0]?.id ?? null;
+    if(epoch!==speakerListEpoch || generation!==observedProject) return;
+    if(!res.ok || !Array.isArray(res.data)) {
+      speakers.value=[]; selectedSpeakerId.value=null;
+      lastBackendError.value='未能读取本机授权。可先编稿，或重新打开声音中心。'; return;
     }
+    clock.value=Math.floor(Date.now()/1000);
+    const next=res.data.filter(p=>!p.revoked && !p.id.startsWith('preset-') && p.speaker_rev>=1)
+      .map(p=>({id:p.id,name:p.display_name,role:'本机登记',grant:p.grant,authorized:validGrant(p.grant),
+        referenceText:'',noiseWarning:false,speakerRev:p.speaker_rev,sampleDurationMs:p.reference_duration_ms}));
+    const wanted=selectedSpeaker.value ? {id:selectedSpeaker.value.id,rev:selectedSpeaker.value.speakerRev}:savedBinding;
+    speakers.value=next; observeExpiry();
+    selectedSpeakerId.value=!speakerDeferred.value && wanted ? next.find(x=>x.authorized&&x.id===wanted.id&&x.speakerRev===wanted.rev)?.id??null : null;
   }
 
   async function syncSpeakerImportToBackend(
     profile: Omit<DemoSpeakerProfile, 'id' | 'sampleDurationMs'>,
     operatorName: string,
-    referenceAudioBytes: number[]
+    referenceAudioBytes: number[],
+    grant: LocalVoiceGrant
   ): Promise<boolean> {
     const id = 'spk-' + crypto.randomUUID();
     const ticket = generation;
@@ -654,28 +748,31 @@ export const useImportSessionStore = defineStore('importSession', () => {
         reference_audio_bytes: referenceAudioBytes,
       },
       operator_confirmed: profile.authorized,
-      operator_name: operatorName,
+      operator_name: operatorName, grant,
     });
     if (generation !== ticket) {
-      if (res.ok) await revokeSpeaker(id);
+      if (res.ok) await revokeSpeaker(id,res.data.speaker_rev);
       return false;
     }
     if (!res.ok) {
       lastBackendError.value = res.error.message;
       return false;
     }
-    if (res.data.id !== id || res.data.revoked || !Number.isInteger(res.data.speaker_rev) ||
+    if (!validGrant(res.data.grant) || res.data.grant.scope!==grant.scope || res.data.grant.keep_playback!==grant.keep_playback ||
+        res.data.grant.expires_unix!==grant.expires_unix || res.data.id !== id || res.data.revoked || !Number.isInteger(res.data.speaker_rev) ||
         res.data.speaker_rev < 1 || res.data.reference_text !== profile.referenceText ||
         !/^[0-9a-f]{64}$/.test(res.data.reference_audio_sha256) ||
         !(res.data.reference_duration_ms >= 3000 && res.data.reference_duration_ms <= 10000)) {
       lastBackendError.value = '讲师授权结果无效，请重新核对录音。';
-      await revokeSpeaker(id);
+      await revokeSpeaker(id,res.data.speaker_rev);
       return false;
     }
+    speakerListEpoch++; savedBinding=null;
     speakers.value.push({
-      id, ...profile, authorized: true, speakerRev: res.data.speaker_rev,
+      id, ...profile, grant:res.data.grant, authorized: true, speakerRev: res.data.speaker_rev,
       sampleDurationMs: res.data.reference_duration_ms,
     });
+    observeExpiry();
     selectedSpeakerId.value = id;
     speakerDeferred.value = false;
     lastBackendError.value = null;
@@ -683,7 +780,14 @@ export const useImportSessionStore = defineStore('importSession', () => {
   }
 
   async function revokeSpeakerInBackend(speakerId: string): Promise<boolean> {
-    const res = await revokeSpeaker(speakerId);
+    speakerListEpoch++;
+    const existing=speakers.value.find(x=>x.id===speakerId);
+    const revision=existing?.speakerRev ?? savedBinding?.rev;
+    if(!revision) return false;
+    if(existing) existing.authorized=false;
+    if(selectedSpeakerId.value===speakerId) selectedSpeakerId.value=null;
+    invalidatePermission();
+    const res = await revokeSpeaker(speakerId,revision);
     if (!res.ok) {
       lastBackendError.value = res.error?.message ?? '撤销讲师授权失败';
       return false;
@@ -696,11 +800,13 @@ export const useImportSessionStore = defineStore('importSession', () => {
     if (selectedSpeakerId.value === speakerId) {
       selectedSpeakerId.value = null;
     }
+    savedBinding=null;
     lastBackendError.value = null;
     return true;
   }
 
   function deferSpeaker() {
+    savedBinding=null;
     selectedSpeakerId.value = null;
     speakerDeferred.value = true;
   }
@@ -730,7 +836,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     stagingPage,
     imageNotice,
     canStageImage,
-    addSlideImage,
+    addSlideImage,restoreOriginalImage,packRows,offerPack,applyPackPage,exportPagePack,
     sourceMissing,
     workspaceMissing,
     readOnly,
@@ -747,7 +853,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     selectedSpeakerId,
     speakerDeferred,
     selectedSpeaker,
-    canSynthesizeVoice,
+    historicPlayback, inspectHistoricPlayback, invalidatePermission, canSynthesizeVoice, canProduceVoice, canDeliverVoice, selectSpeaker,
     offlineMode,
     modelBaseUrl,
     modelName,
@@ -766,7 +872,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     authorizedProvider,
     lastScopeSha,
     requiresCloudAuth,
-    sendRecords,receiptError,loadReceipts,useSavedKey,
+    sendRecords,receiptError,loadReceipts,useSavedKey,clearSavedKey,
     lastBackendError,
     reducedMotion,
     missingImagePages,

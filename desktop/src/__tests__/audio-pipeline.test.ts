@@ -35,7 +35,7 @@ function syntheticWav() {
 function selectFixture() {
   const session = useImportSessionStore();
   session.speakers.push({
-    id: 'test', name: '测试', speakerRev: 7, authorized: true, sampleDurationMs: 4000,
+    id: 'test', name: '测试', grant:{scope:'delivery',keep_playback:true,expires_unix:null},speakerRev: 7, authorized: true, sampleDurationMs: 4000,
     noiseWarning: false, referenceText: '仅用于接口测试', role: '合成音',
   });
   session.selectedSpeakerId = 'test';
@@ -72,6 +72,33 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     vi.restoreAllMocks();
   });
 
+  it.each([
+    ['STANDALONE_READING_MISMATCH','u0002',true],
+    ['STANDALONE_STAGE_BLOCKED','u0002',false],
+    ['STANDALONE_READING_MISMATCH','u0088',false],
+    ['REVOKED','u0002',false],
+  ])('only locates current structured reading failure: %s/%s',async(code,id,allowed)=>{
+    selectFixture();const original='甲段。\n乙段。';let save:Record<string,unknown>|undefined;
+    invoke.mockImplementation((cmd,args)=>{
+      if(cmd==='voice_draft_load')return {ok:true,draft_seq:0,data:{script:'',glossary:''}};
+      if(cmd==='voice_draft_save'){save=args.req.body;return {ok:true,draft_seq:1,data:null};}
+      if(cmd==='media_stage_audio')return {ok:false,error:{code,unit_id:id,message:'第 u0002 段转写与读音不一致，需核对讲稿或词表后重新生成，未导出。'}};
+      if(cmd==='media_plan_audio')return {ok:true,data:['甲段。','乙段。'].map((n,i)=>({id:'u000'+(i+1),narration:n,tts_input:n}))};
+      throw new Error('unexpected '+cmd);
+    });
+    const view=mount(AudioOnlyView,{attachTo:document.body});try{
+      await flushPromises();await view.get('#audio-script').setValue(original);await view.get('button.btn-primary').trigger('click');await flushPromises();
+      const action=view.find('button[data-fix-reading]');expect(action.exists()).toBe(allowed);
+      if(allowed){
+        await action.trigger('click');await flushPromises();const target=view.get('#reading-u0002');
+        expect(document.activeElement).toBe(target.element);expect(view.text()).toContain('整稿重新核验');
+        await target.setValue('乙段替读。');expect(view.get<HTMLTextAreaElement>('#audio-script').element.value).toBe(original);
+      }
+      expect(save?.script).toBe(original);expect(invoke.mock.calls.filter(c=>c[0]==='media_stage_audio')).toHaveLength(1);
+      expect(invoke.mock.calls.some(c=>c[0]==='media_review_staged_audio')).toBe(false);
+    }finally{view.unmount();}
+  });
+
   it('requires a chosen file, reviewed transcript and explicit operator; sends real file bytes, not a duration', async () => {
     const session = useImportSessionStore();
     const sheet = mount(SpeakerSheet, { props: { triggerEl: null } });
@@ -91,7 +118,7 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     await sheet.get('input[type=checkbox]').setValue(true);
     invoke.mockImplementationOnce((_cmd, { req }) => {
       const { input } = req.body;
-      return { ok: true, data: { ...input, speaker_rev: 1, revoked: false,
+      return { ok: true, data: { ...input, grant:req.body.grant, speaker_rev: 1, revoked: false,
         reference_duration_ms: 4000, reference_audio_sha256: 'b'.repeat(64) } };
     });
     await sheet.get('button.btn-primary').trigger('click');
@@ -116,12 +143,12 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     const script = '  🍃第一句。\n\n' + '长段落。'.repeat(500) + ' 尾句  ';
     await view.get('#audio-script').setValue(script);
     await view.get('#audio-glossary').setValue('MCP => M-C-P');
-    invoke.mockResolvedValueOnce({ ok: true, data: { verified: true, audio_sha256: 'pretend' } });
+    invoke.mockResolvedValueOnce({ok:true,draft_seq:1,data:null}).mockResolvedValueOnce({ ok: true, data: { verified: true, audio_sha256: 'pretend' } });
     await view.get('button.btn-primary').trigger('click');
     await vi.waitFor(() => expect(view.find('[role=alert]').exists()).toBe(true));
     expect(view.text()).not.toContain('已导出');
-    expect(invoke.mock.calls[0]?.[0]).toBe('media_export_audio');
-    expect(invoke.mock.calls[0]?.[1].req.body).toEqual({
+    expect(invoke.mock.calls.map(c=>c[0])).toEqual(['voice_draft_save','media_stage_audio']);
+    expect(invoke.mock.calls[1]?.[1].req.body).toEqual({
       speaker_id: 'test', speaker_rev: 7, full_script: script, glossary: 'MCP => M-C-P',
     });
     invoke.mockRejectedValueOnce(new Error('IPC unavailable'));
@@ -159,6 +186,20 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     expect(samples.auditionedPages).toHaveLength(0);
     expect(session.slides[0]?.sampleGenerated).toBe(false);
     expect(editor.units[0]?.audioDataUrl).toBeUndefined();
+    wrapper.unmount();
+  });
+
+  it('plays a generated second sentence alone without rewinding or advancing',async()=>{
+    const {editor,wrapper}=lesson();
+    vi.spyOn(HTMLMediaElement.prototype,'play').mockResolvedValue(undefined);
+    invoke.mockImplementation((_cmd,{req})=>previewReply(req.body));
+    const u=editor.units[1]!;
+    editor.selectUnit(u.id);
+    await usePreviewAudioStore().generateSampleUnit(u.id);
+    expect(editor.units[0]!.audioDataUrl).toBeUndefined();
+    const single=wrapper.findAll('button').find(b=>b.text()==='只听选中句')!;
+    await single.trigger('click');await flushPromises();expect(editor.selectedUnitId).toBe(u.id);expect(editor.isPlaying).toBe(true);
+    await wrapper.get('audio.hidden-audio').trigger('ended');expect(editor.isPlaying).toBe(false);expect(editor.selectedUnitId).toBe(u.id);
     wrapper.unmount();
   });
 

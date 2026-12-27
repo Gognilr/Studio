@@ -6,6 +6,7 @@ pub mod cache;
 pub mod deck;
 pub mod registry;
 pub mod runner;
+mod runtime_inventory;
 pub mod speaker;
 pub mod voice;
 

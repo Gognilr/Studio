@@ -1,42 +1,26 @@
-<#
-.SYNOPSIS
-  Windows split-package builder & offline manifest verifier (ZK-28).
-  Builds isolated local candidate bundles without touching user credentials or silently connecting online.
-#>
+<# Verify installed material only. Never build, copy, or sign an artifact here. #>
 param(
   [string]$OutDir = ".local/release/candidate",
+  [ValidateSet('internal','customer')][string]$Target='internal',
+  [string]$InstallRoot=(Split-Path -Parent $PSScriptRoot),
   [switch]$VerifyOnly
 )
-
-$ErrorActionPreference = 'Stop'
-Write-Host "=== 智课工坊 Windows 分包与离线校验 (ZK-28) ==="
-
-$manifests = @(
-  "resources/runtime-manifest/windows-cpu.json",
-  "resources/runtime-manifest/skills.json"
-)
-foreach ($m in $manifests) {
-  if (-not (Test-Path $m)) {
-    Write-Error "Missing required manifest: $m"
-    exit 1
-  }
-}
-
-if (-not (Test-Path "resources/licenses/THIRD_PARTY_NOTICES.md")) {
-  Write-Error "Missing license notice file"
+$ErrorActionPreference='Stop'
+if (-not $VerifyOnly) { Write-Warning '成品复核待 R06；未创建组包'; exit 2 }
+# Default is the offline installation itself, not PATH, CWD, or a project setting.
+# PowerShell must validate the release-pinned full tree first, including libraries.
+. (Join-Path $PSScriptRoot 'runtime-bootstrap.ps1')
+try { $exe=Resolve-VerifiedPython $InstallRoot } catch {
+  Write-Warning ("{0}: {1}; no verified interpreter, no output. 成品复核待 R06" -f $Target,$_.Exception.Message)
   exit 1
 }
-
-if ($VerifyOnly) {
-  Write-Host "Manifest & license check PASS (VerifyOnly)."
-  exit 0
-}
-
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-Write-Host "Building frontend & Tauri release bundle (requires Windows MSVC + WebView2)..."
-pnpm install --frozen-lockfile
-pnpm run typecheck
-pnpm run test:unit
-pnpm run build
-cargo test --workspace --locked
-Write-Host "Core build checks PASS. Run 'cargo tauri build' on Windows to emit MSI/NSIS installer into $OutDir."
+# -I excludes ambient modules; insert only this trusted verifier's own directory.
+$run='import runpy,sys; from pathlib import Path; p=Path(sys.argv.pop(1)).resolve(); sys.path.insert(0,str(p.parent)); sys.argv[0]=str(p); runpy.run_path(str(p),run_name="__main__")'
+& $exe -I -B -X utf8 -c $run (Join-Path $PSScriptRoot 'bundle_provenance.py') --target $Target --install-root $InstallRoot --physical
+$code=$LASTEXITCODE
+& $exe -I -B -X utf8 -c $run (Join-Path $PSScriptRoot 'verify_artifact.py') --target $Target --install-root $InstallRoot
+$artifact=$LASTEXITCODE
+if ($code -ne 0) { exit $code }
+if ($artifact -ne 0) { exit $artifact }
+Write-Output 'Verified inventory and reviewed product descriptor; verification only, no publication'
+exit 0

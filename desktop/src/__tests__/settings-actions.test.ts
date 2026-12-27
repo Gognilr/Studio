@@ -33,3 +33,14 @@ it('actual native save cancel does not claim success and only a confirmed filena
  expect(w.text()).toContain('已保存：Studio-diagnostics-test.json.gz');expect(JSON.stringify(invoke.mock.calls.filter(([c])=>c==='diagnostics_export'))).not.toContain('DO_NOT_SEND');
  w.unmount();
 });
+it('cancels or clears only the selected endpoint on explicit confirmation; never sends',async()=>{
+ const w=mount(Settings,{props:{triggerEl:null},global:{plugins:[pinia]}});await flushPromises();
+ const click=async(t:string)=>{await w.findAll('button').find(b=>b.text()===t)!.trigger('click');await flushPromises()};
+ await click('清除此地址凭据');await click('取消清除');
+ expect(invoke.mock.calls.some(([c])=>c==='model_clear_key')).toBe(false);
+ await click('清除此地址凭据');await click('确认清除');
+ const calls=invoke.mock.calls.filter(([c])=>c==='model_clear_key');
+ expect(calls).toHaveLength(1);expect(calls[0]![1].req.body).toEqual({profile:'deepseek',base_url:session.modelBaseUrl});
+ expect(session.hasApiKey).toBe(false);expect(invoke.mock.calls.some(([c])=>c==='model_dispatch')).toBe(false);
+ w.unmount();
+});

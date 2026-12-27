@@ -523,6 +523,12 @@ pub fn validate_draft(draft: &DraftCourse) -> Result<(), ValidationError> {
     let mut quiz_pairs: BTreeMap<String, Vec<UnitKind>> = BTreeMap::new();
     let mut quiz_questions: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
 
+    let mut quiz_chapters: BTreeMap<String, u32> = BTreeMap::new();
+    let quiz_text = |s: &str| {
+        !s.trim().is_empty()
+            && s.chars().count() <= 1000
+            && !s.chars().any(|c| c.is_control() && c != '\n')
+    };
     if draft.units.is_empty() {
         push_issue(
             &mut issues,
@@ -725,16 +731,36 @@ pub fn validate_draft(draft: &DraftCourse) -> Result<(), ValidationError> {
                     "quiz unit requires card",
                 ),
                 Some(card) => {
-                    if card.question.trim().is_empty()
-                        || card.options.len() < 2
-                        || card.options.iter().any(|o| o.trim().is_empty())
+                    if !quiz_text(&card.question)
+                        || !(2..=12).contains(&card.options.len())
+                        || card.options.iter().any(|o| !quiz_text(o))
+                        || card
+                            .options
+                            .iter()
+                            .map(|v| v.trim())
+                            .collect::<BTreeSet<_>>()
+                            .len()
+                            != card.options.len()
+                        || card.takeaway.as_deref().is_some_and(|v| !quiz_text(v))
+                        || (u.kind == UnitKind::Answer
+                            && !card
+                                .answer
+                                .as_ref()
+                                .is_some_and(|a| card.options.contains(a)))
+                    {
+                        push_issue(&mut issues,"INVALID_QUIZ_CARD",Some(u.page),Some(&u.id),"quiz must meet renderer text and option bounds; answer must be an option");
+                    }
+                    if !qid.is_empty()
+                        && quiz_chapters
+                            .insert(qid.to_string(), u.chapter)
+                            .is_some_and(|ch| ch != u.chapter)
                     {
                         push_issue(
                             &mut issues,
-                            "INVALID_QUIZ_CARD",
+                            "CROSS_CHAPTER_QUIZ",
                             Some(u.page),
                             Some(&u.id),
-                            "quiz card requires question and >=2 non-empty options",
+                            "question and answer may not cross chapter boundaries",
                         );
                     }
                     if u.kind == UnitKind::Question {

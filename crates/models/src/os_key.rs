@@ -41,6 +41,15 @@ mod platform {
             .then_some(())
             .ok_or("Windows 用户凭据库写入失败。")
     }
+    pub fn remove(target: &str) -> Result<(), &'static str> {
+        if unsafe { CredDeleteW(wide(target).as_ptr(), CRED_TYPE_GENERIC, 0) } != 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(1168)
+        {
+            Ok(())
+        } else {
+            Err("Windows 当前用户凭据清除失败。")
+        }
+    }
     pub fn read(target: &str) -> Result<String, &'static str> {
         let mut ptr = std::ptr::null_mut();
         if unsafe { CredReadW(wide(target).as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) } == 0
@@ -74,8 +83,48 @@ mod platform {
     pub fn save(_: &str, _: &str) -> Result<(), &'static str> {
         Err("云端密钥仅保存在 Windows 用户凭据库。")
     }
+    pub fn remove(_: &str) -> Result<(), &'static str> {
+        Err("当前系统无法清除 Windows 用户凭据。")
+    }
     pub fn read(_: &str) -> Result<String, &'static str> {
         Err("当前系统无法读取 Windows 用户凭据。")
     }
 }
-pub use platform::{read, save};
+pub use platform::{read, remove, save};
+
+#[cfg(all(windows, test))]
+#[test]
+fn s11_removes_only_one_ephemeral_current_user_profile_and_endpoint() {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let a = format!("https://s11-{uniq}.invalid/first");
+    let b = format!("https://s11-{uniq}.invalid/second");
+    let addresses = [
+        target("qwen", &a).unwrap(),
+        target("qwen", &b).unwrap(),
+        target("deepseek", &a).unwrap(),
+    ];
+    struct Cleanup<'a>(&'a [String]);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            for key in self.0 {
+                let _ = remove(key);
+            }
+        }
+    }
+    for key in &addresses {
+        assert!(read(key).is_err());
+    }
+    let _cleanup = Cleanup(&addresses);
+    for key in &addresses {
+        save(key, "fixture-only").unwrap();
+    }
+    remove(&addresses[0]).unwrap();
+    remove(&addresses[0]).unwrap();
+    assert!(read(&addresses[0]).is_err());
+    for key in &addresses[1..] {
+        assert!(read(key).is_ok());
+    }
+}

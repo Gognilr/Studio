@@ -17,8 +17,8 @@
         "title": "智课工坊",
         "width": 1440,
         "height": 900,
-        "minWidth": 1024,
-        "minHeight": 640,
+        "minWidth": 680,
+        "minHeight": 440,
         "decorations": false,
         "resizable": true
       }

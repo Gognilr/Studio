@@ -99,9 +99,10 @@ def verify(root, plan, profile, units, *, preview_hashes=None):
                 raise ValueError('Unexpected alignment in preview-only workspace')
             continue
         aligned = json.loads(read(root/'subtitle'/(uid+'.json')))
-        inputs = [u['narration'],u.get('tts_input'),plan['protected_terms'],plan['critical_phrases']]
+        inputs = [u['narration'],u.get('tts_input'),plan['protected_terms'],plan['critical_phrases'], 'studio-align-v2/bounded-counts']
         expected = hashlib.sha256(audio+json.dumps(inputs,ensure_ascii=False).encode()).hexdigest()
-        if (aligned.get('cache_key') != expected or aligned.get('audio_sha256') != checksum
+        if (aligned.get('alignment_policy') != 'studio-align-v2/bounded-counts'
+                or aligned.get('cache_key') != expected or aligned.get('audio_sha256') != checksum
                 or aligned.get('narration') != u['narration']):
             raise ValueError('Stale alignment, realign: '+uid)
 

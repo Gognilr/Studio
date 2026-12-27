@@ -1,6 +1,8 @@
 //! One audition worker for one live authorization. No exported subtitle/receipt can be
 //! created from this lane. The UI's existing per-unit IPC remains compatible.
 use super::*;
+#[path = "formal_worker.rs"]
+pub(super) mod formal;
 use std::{collections::VecDeque, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -17,11 +19,11 @@ struct Request {
     units: Vec<OfflineUnit>,
     reply: oneshot::Sender<ResultAudio>,
 }
-struct Handle {
+struct Handle<T = Request> {
     resources: PathBuf,
     data: PathBuf,
     consent: watch::Receiver<bool>,
-    requests: mpsc::Sender<Request>,
+    requests: mpsc::Sender<T>,
     stop: watch::Sender<bool>,
     done: watch::Receiver<bool>,
 }
@@ -84,8 +86,8 @@ async fn render_via(
 
 const RETIRE_WAIT: Duration = Duration::from_secs(10);
 const RETIRING: &str = "上一试听进程尚未确认退出，未启动第二个模型。";
-async fn reuse_or_retire(
-    slot: &mut Option<Handle>,
+async fn reuse_or_retire<T>(
+    slot: &mut Option<Handle<T>>,
     resources: &Path,
     data: &Path,
     consent: &watch::Receiver<bool>,
@@ -103,7 +105,7 @@ async fn reuse_or_retire(
     }
     Ok(reuse)
 }
-async fn retire(slot: &mut Option<Handle>, wait: Duration) -> Result<(), String> {
+async fn retire<T>(slot: &mut Option<Handle<T>>, wait: Duration) -> Result<(), String> {
     let Some(h) = slot.as_mut() else {
         return Ok(());
     };
@@ -133,7 +135,7 @@ async fn timed_out_retiring_handle_blocks_a_second_model_until_confirmed() {
     let (requests, _rx) = mpsc::channel(1);
     let (stop, stop_rx) = watch::channel(false);
     let (exited, done) = watch::channel(false);
-    let mut slot = Some(Handle {
+    let mut slot: Option<Handle> = Some(Handle {
         resources: "old".into(),
         data: "data".into(),
         consent: consent.clone(),
@@ -360,12 +362,25 @@ impl Runtime {
         data: &Path,
         voice: &ActiveVoice,
     ) -> Result<Self, String> {
+        Self::new_lane(root, pins, data, voice, false)
+    }
+    fn new_lane(
+        root: PathBuf,
+        pins: VerifiedPins,
+        data: &Path,
+        voice: &ActiveVoice,
+        formal: bool,
+    ) -> Result<Self, String> {
         if *voice.cancellation.borrow() {
             return Err(REVOKED.into());
         }
         fs::create_dir_all(data).map_err(|_| IO)?;
         let scratch = Builder::new()
-            .prefix(".audition-")
+            .prefix(if formal {
+                ".formal-worker-"
+            } else {
+                ".audition-"
+            })
             .tempdir_in(data)
             .map_err(|_| IO)?;
         let reference = scratch.path().join("reference.wav");
@@ -379,7 +394,14 @@ impl Runtime {
         let mut cmd = Command::new(strip_windows_verbatim(&root.join(PYTHON)));
         cmd.args(["-I", "-B", "-X", "utf8"])
             .arg(strip_windows_verbatim(&root.join(CLI)))
-            .args(["preview-worker", "--out"])
+            .args([
+                if formal {
+                    "formal-worker"
+                } else {
+                    "preview-worker"
+                },
+                "--out",
+            ])
             .arg(strip_windows_verbatim(scratch.path()))
             .args(["--speaker-id", &voice.profile.id])
             .current_dir(strip_windows_verbatim(&root))
@@ -560,6 +582,7 @@ impl Runtime {
         let wav = mono_wave(rate, &samples).map_err(|_| BAD_RECEIPT)?;
         let duration_ms = decode_pcm16(&wav).map_err(|_| BAD_RECEIPT)?.duration_ms();
         self.enrolment.as_ref().ok_or(ENROLMENT_CHANGED)?.check()?;
+        self.pins.check_paths(&self.root)?;
         if let Ok(mut cache) = voice.cache.lock() {
             cache.put(data, key, &wav);
         }
@@ -594,7 +617,7 @@ async fn actor(
         let result = tokio::select! {biased;
             _=invalid(&mut consent)=>Err(REVOKED.into()), _=invalid(&mut stop)=>Err(REVOKED.into()),
             v=timeout(DEADLINE,async {
-                let key=crate::audition_cache::key(&(PINNED,&voice.profile.id,voice.profile.speaker_rev,
+                let key=crate::audition_cache::key(&((PINNED,crate::runtime_inventory::version_key()),&voice.profile.id,voice.profile.speaker_rev,
                     &voice.profile.reference_audio_sha256,&voice.profile.reference_text,&r.units))?;
                 if runtime.is_none(){
                     let res=resources.clone();
@@ -759,6 +782,7 @@ mod checks {
                         seed: 7,
                         critical_phrases: &[],
                         protected_terms: &[],
+                        review_binding: None,
                     },
                 ),
             )

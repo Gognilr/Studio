@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import OfflineInspector from "../OfflineInspector.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { AnnotationBox, AnnotationKind, DemoSlideMeta, DemoUnitExtended } from '../../fixtures/demoCourse';
 import { useEditorStore } from '../../stores/editor';
@@ -401,8 +402,8 @@ function onCompositionEnd(unitId: string, event: CompositionEvent) {
 
 function onTtsInput(unitId: string, event: Event) {
   if (isComposing.value) return;
-  const val = (event.target as HTMLInputElement).value;
-  editor.updateUnitTtsInput(unitId, val, { keepReviewed: props.mode === 'sample' });
+  const val = (event.target as HTMLTextAreaElement).value;
+  editor.updateUnitTtsInput(unitId, val);
 }
 
 function triggerSegmentRedub() {
@@ -693,19 +694,23 @@ function triggerSegmentRedub() {
             <!-- Separate pronunciation field (narration vs tts_input) -->
             <div class="tts-row">
               <label class="tts-label" :for="`tts-${item.unit.id}`">发音</label>
-              <input
+              <textarea
                 :id="`tts-${item.unit.id}`"
-                type="text"
+                rows="1"
                 class="tts-input"
                 :value="item.unit.tts_input ?? ''"
                 :disabled="editor.readOnly || item.unit.locked"
-                placeholder="留空则按正文朗读（例如：AI 写作 => A-I 写作）"
+                placeholder="留空按原文朗读；替读时请与原文逐行对应。"
                 @compositionstart="isComposing = true"
                 @compositionend="isComposing = false; onTtsInput(item.unit.id, $event)"
                 @input="onTtsInput(item.unit.id, $event)"
               />
             </div>
 
+            <details v-if="mode==='script'" class="reading-comparison"><summary>原文、实际朗读与字幕对照</summary>
+              <dl><dt>讲稿原句</dt><dd>{{item.unit.narration}}</dd><dt>实际送读文本</dt><dd>{{item.unit.tts_input || item.unit.narration}}</dd><dt>预期字幕（以成片复核为准）</dt><dd>{{item.unit.narration}}</dd></dl>
+            </details>
+            <OfflineInspector v-if="mode==='script'"/>
             <!-- AI diff suggestion (never overwrites user text automatically) -->
             <div v-if="item.unit.ai_suggestion" class="diff-box">
               <div class="diff-reason">AI 改稿建议：{{ item.unit.ai_suggestion.reason }}</div>
@@ -1315,6 +1320,8 @@ function triggerSegmentRedub() {
 }
 
 .tts-input {
+  resize: vertical;
+  font-family: inherit;
   flex: 1;
   min-width: 0;
   min-height: 30px;

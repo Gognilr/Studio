@@ -5,7 +5,7 @@ import { IPC_PROTOCOL_VERSION, type IpcResponse } from '../ipc/types';
 
 interface VoiceText {
   script: string;
-  glossary: string;
+  glossary: string; readings?: Record<string,string>;
 }
 
 async function request<T>(command: 'voice_draft_load' | 'voice_draft_save', body: VoiceText | null, draft_seq?: number) {
@@ -24,11 +24,13 @@ async function request<T>(command: 'voice_draft_load' | 'voice_draft_save', body
 export const useVoiceDraftStore = defineStore('standalone-voice-draft', () => {
   const script = ref('');
   const glossary = ref('');
+  const readings=ref<Record<string,string>>({});
   const ready = ref(false);
   const dirty = ref(false);
   const saving = ref(false);
   const error = ref('');
   const preview = typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window);
+  const working=ref(false);
   let seq = 0;
   let generation = 0;
   let loading: Promise<void> | undefined;
@@ -58,7 +60,7 @@ export const useVoiceDraftStore = defineStore('standalone-voice-draft', () => {
           throw new Error('读取的草稿不完整，已停止写入。');
         }
         script.value = data.script;
-        glossary.value = data.glossary;
+        glossary.value = data.glossary; readings.value={...(data.readings??{})};
         seq = version;
         ready.value = true;
       })
@@ -69,7 +71,8 @@ export const useVoiceDraftStore = defineStore('standalone-voice-draft', () => {
     return loading;
   }
 
-  watch([script, glossary], () => {
+  watch(script,()=>{if(ready.value)readings.value={};},{flush:'sync'});
+  watch([script, glossary,readings], () => {
     if (!ready.value || preview) return;
     generation++;
     dirty.value = true;
@@ -85,7 +88,7 @@ export const useVoiceDraftStore = defineStore('standalone-voice-draft', () => {
         const snapshot = generation;
         const result = await request<null>('voice_draft_save', {
           script: script.value,
-          glossary: glossary.value,
+          glossary: glossary.value, ...(Object.keys(readings.value).length?{readings:{...readings.value}}:{}),
         }, seq);
         if (result.seq !== seq + 1) throw new Error('未确认保存结果，请先复制当前文字。');
         seq = result.seq;
@@ -118,10 +121,10 @@ export const useVoiceDraftStore = defineStore('standalone-voice-draft', () => {
     dirty.value = false;
     error.value = '';
     script.value = '';
-    glossary.value = '';
+    glossary.value = '';readings.value={};
     seq = 0;
     return true;
   }
 
-  return { script, glossary, ready, dirty, saving, status, error, open, flush, discardAfterConfirmation };
+  return { script, glossary, readings, working, ready, dirty, saving, status, error, open, flush, discardAfterConfirmation };
 });

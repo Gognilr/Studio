@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import ProjectList from '../components/shell/ProjectList.vue';
+import {ref} from 'vue';
 import type { IpcErrorBody, ProjectSummary } from '../ipc/types';
 import { useImportSessionStore } from '../stores/session';
-import BrandMark from '../components/shell/BrandMark.vue';
+
 
 const props = defineProps<{
   projects: ProjectSummary[];
@@ -22,14 +23,7 @@ const emit = defineEmits<{
 const session = useImportSessionStore();
 const dragOver = ref(false);
 const fileInputRef = ref<HTMLInputElement | null>(null);
-const filterQuery = ref('');
-
-const visibleProjects = computed(() => {
-  const q = filterQuery.value.trim().toLowerCase();
-  if (!q) return props.projects;
-  return props.projects.filter((p) => p.title.toLowerCase().includes(q));
-});
-
+defineExpose({ triggerFileSelect });
 function triggerFileSelect() {
   fileInputRef.value?.click();
 }
@@ -131,11 +125,8 @@ async function handleCreateCopyFromConflict() {
 
     <div class="hero-card">
       <div class="hero-copy">
-        <BrandMark :size="36" with-ribbon />
-        <h1 id="start-hero-title" class="hero-title"><span>把培训课件变成</span><span>讲得清、听得懂的微课</span></h1>
-        <p class="hero-sub">
-          导入 PPTX，核对讲稿与发音，生成样片确认后再批量制作。全程离线配音，外发内容由你逐页授权。
-        </p>
+        <h1 id="start-hero-title" class="hero-title">课程工作台</h1>
+        <p class="hero-sub">导入新课件，或从下方的最近项目继续。</p>
       </div>
 
       <div
@@ -171,45 +162,8 @@ async function handleCreateCopyFromConflict() {
       </div>
     </div>
 
-    <!-- ResumeList: hidden automatically when 0 projects (UI.md) -->
-    <section v-if="projects.length > 0" class="resume-section" aria-labelledby="resume-heading">
-      <div class="resume-header">
-        <h2 id="resume-heading" class="section-title">
-          最近项目 <span class="tabular-nums count-badge">{{ projects.length }}</span>
-        </h2>
-        <input
-          v-if="projects.length > 6"
-          v-model="filterQuery"
-          type="search"
-          class="resume-search"
-          placeholder="按课程名称筛选…"
-          aria-label="筛选最近项目"
-        />
-      </div>
+    <ProjectList v-if="projects.length" :rows="projects" :busy="opening" @open="p=>emit('resumeProject',p)" />
 
-      <ul class="resume-list">
-        <li v-for="proj in visibleProjects" :key="proj.id" class="resume-row">
-          <div class="resume-thumb" aria-hidden="true">
-            <span>R{{ proj.active_rev }}</span>
-          </div>
-          <div class="resume-info">
-            <div class="resume-title" :title="proj.title">{{ proj.title }}</div>
-            <div class="resume-meta">
-              <span class="status-pill">本机项目</span>
-              <span class="tabular-nums">{{ proj.updated_at.slice(0, 16).replace('T', ' ') }}</span>
-            </div>
-          </div>
-          <button
-            type="button"
-            class="btn-secondary"
-            :disabled="opening"
-            @click="emit('resumeProject', proj)"
-          >
-            继续
-          </button>
-        </li>
-      </ul>
-    </section>
   </section>
 </template>
 
@@ -313,4 +267,6 @@ async function handleCreateCopyFromConflict() {
   .hero-card { grid-template-columns: minmax(0, 1fr); align-items: start; }
   .drop-zone { padding: var(--space-5); }
 }
+.hero-card {background:var(--surface-panel);border:1px solid var(--border-subtle);border-radius:8px;box-shadow:none;align-items:center;padding:20px;gap:16px}
+.hero-title{font-size:22px;letter-spacing:normal;color:var(--text-primary)}.drop-zone{background:var(--surface-track);border-radius:4px}.hero-actions .btn-primary{flex:initial;min-height:32px}
 </style>

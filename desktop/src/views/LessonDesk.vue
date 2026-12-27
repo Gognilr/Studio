@@ -25,7 +25,7 @@ const editor = useEditorStore();
 const nativeSample = useNativeSampleStore();
 const previewAudio = usePreviewAudioStore();
 
-const sampleTab = ref<'audio' | 'video'>('audio');
+const sampleTab = ref<'audio' | 'video'>(session.demoMode?'audio':'video');
 const previewAudioError = ref<string | null>(null);
 watch(sampleTab, (tab) => {
   if (tab === 'video') {
@@ -160,6 +160,9 @@ async function handleGenerateSampleUnit() {
 let advanceTimer: ReturnType<typeof setTimeout> | undefined;
 let playingPage: number | null = null;
 let pausedUnit: string | null = null;
+let pageMode = false;
+let heardFromStart = false;
+watch(()=>editor.seekNonce,()=>{heardFromStart=false;},{flush:'sync'});
 
 function stopSequence() {
   clearTimeout(advanceTimer);
@@ -178,19 +181,32 @@ watch([() => editor.isPlaying, () => editor.selectedPage, () => editor.selectedU
     }
   }, { flush: 'post' });
 
-function handleAuditionCurrentPage() {
+function handleAuditionCurrentPage() { toggleAudition(false); }
+function handlePagePlayback() { toggleAudition(true); }
+function toggleAudition(wholePage:boolean) {
   if (editor.isPlaying) {
     pausedUnit = editor.selectedUnitId;
     editor.isPlaying = false;
     stopSequence();
     return;
   }
-  if (!canAuditionCurrentPage.value || previewAudio.isSynthesizing) return;
+  if (previewAudio.isSynthesizing) return;
+  if(wholePage) {
+    const missing=editor.units.find(u=>u.page===editor.selectedPage && !u.audioDataUrl);
+    if(missing){previewAudioError.value='本页缺少语段 '+missing.id+' 的试听，请先生成本页。';return;}
+  }else if (!canAuditionCurrentPage.value) return;
+  previewAudioError.value=null;
+  if(!pausedUnit) {
+    const span=editor.timeline.find(s=>s.unitId===editor.selectedUnitId);
+    heardFromStart=!!span && editor.timeMs<=span.startMs+50;
+  }
+  const resume=pausedUnit===editor.selectedUnitId && pageMode===wholePage;
+  pageMode=wholePage;
   playingPage = editor.selectedPage;
-  if (pausedUnit !== editor.selectedUnitId) {
+  if (wholePage && !resume) {
     const firstOnPage = editor.units.find((u) => u.page === playingPage);
     if (firstOnPage) {
-      editor.selectUnit(firstOnPage.id);
+      editor.selectUnit(firstOnPage.id);heardFromStart=true;
     } else {
       editor.selectPage(playingPage);
     }
@@ -203,7 +219,9 @@ function onSegmentEnded(id: string) {
   if (disposed || !editor.isPlaying || id !== editor.selectedUnitId) return;
   const page = playingPage;
   if (page !== editor.selectedPage) return;
-  previewAudio.recordPlayedUnit(id);
+  if(heardFromStart)previewAudio.recordPlayedUnit(id);
+  heardFromStart=false;
+  if(!pageMode){editor.isPlaying=false;stopSequence();return;}
   const units = editor.units.filter((u) => u.page === page);
   const i = units.findIndex(u => u.id === id);
   const next = units[i + 1];
@@ -215,7 +233,7 @@ function onSegmentEnded(id: string) {
   clearTimeout(advanceTimer);
   advanceTimer = setTimeout(() => {
     if (!disposed && editor.isPlaying && editor.selectedUnitId === id && playingPage === page) {
-      editor.selectUnit(next.id);
+      editor.selectUnit(next.id);heardFromStart=true;
     }
   }, (units[i]?.pause_after_ms ?? 0) / editor.playbackRate);
 }
@@ -246,7 +264,7 @@ onBeforeUnmount(() => {
     />
 
     <div class="center-stage">
-      <ModelAssistant v-if="props.mode === 'script' && !session.demoMode && session.scriptSource !== 'local_notes' && !session.offlineMode" />
+      <ModelAssistant area="review" v-if="props.mode === 'script' && !session.demoMode && session.scriptSource !== 'local_notes' && !session.offlineMode" />
       <div v-if="props.mode === 'sample'" class="sample-mode-tabs" role="tablist" aria-label="样片验收方式">
         <button
           type="button"
@@ -312,7 +330,7 @@ onBeforeUnmount(() => {
             class="btn-secondary"
             :disabled="!canAuditionCurrentPage || previewAudio.isSynthesizing"
             :title="canAuditionCurrentPage ? '试听本页已合成语音' : '请先生成本页试听语音后再试听'"
-            @click="handleAuditionCurrentPage"
+            @click="handlePagePlayback"
           >
             {{
               !canAuditionCurrentPage
@@ -322,6 +340,7 @@ onBeforeUnmount(() => {
                   : '试听当前页'
             }}
           </button>
+          <button class="btn-secondary" :disabled="!canAuditionCurrentPage || previewAudio.isSynthesizing" @click="handleAuditionCurrentPage">只听选中句</button>
           <button
             type="button"
             class="btn-secondary"
@@ -454,12 +473,10 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding: 5px 11px;
   border-radius: 10px;
-  border: 1px solid #7dd3fc;
-  background: linear-gradient(90deg, #e0f2fe, #ccfbf1, #e0f2fe);
-  background-size: 200% 100%;
-  animation: synthShimmer 1.5s linear infinite;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-track);
   font-size: 12px;
-  color: #0c4a6e;
+  color: var(--text-secondary);
   font-weight: 600;
 }
 @keyframes synthShimmer {
@@ -470,11 +487,11 @@ onBeforeUnmount(() => {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #0284c7;
+  background: var(--status-running);
   flex-shrink: 0;
 }
 .synth-timer {
-  color: #0369a1;
+  color: var(--text-secondary);
   font-weight: 700;
 }
 .sample-status-err {

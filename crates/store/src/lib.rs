@@ -464,6 +464,20 @@ impl StudioStore {
         expected_seq: u32,
         draft: &DraftCourse,
     ) -> Result<u32, StoreError> {
+        self.save_draft_context(project_id, base_revision, expected_seq, draft, false)
+            .await
+    }
+
+    /// Explicit source rebind / changed production workspace needs a new generation
+    /// even when the course text is identical. Ordinary save is idempotent.
+    pub async fn save_draft_context(
+        &self,
+        project_id: &str,
+        base_revision: u32,
+        expected_seq: u32,
+        draft: &DraftCourse,
+        context_changed: bool,
+    ) -> Result<u32, StoreError> {
         self.ensure_writable()?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query(
@@ -505,7 +519,11 @@ impl StudioStore {
                 access,
             )
         };
-        committed(Access::BeforeSave)?;
+        let current = committed(Access::BeforeSave)?;
+        if !context_changed && serde_json::from_str::<DraftCourse>(&current.draft_json)? == *draft {
+            tx.commit().await?;
+            return Ok(actual_seq);
+        }
         let now = Utc::now().to_rfc3339();
         let next = Snapshot::new(
             project_id,
@@ -528,9 +546,10 @@ impl StudioStore {
         if res.rows_affected() != 1 {
             return Err(conflict());
         }
-        sqlx::query("UPDATE projects SET updated_at = ?1 WHERE id = ?2")
+        sqlx::query("UPDATE projects SET updated_at = ?1, title = ?3 WHERE id = ?2")
             .bind(&now)
             .bind(project_id)
+            .bind(&draft.title)
             .execute(&mut *tx)
             .await?;
         if let Err(err) = next.stage(&dir) {

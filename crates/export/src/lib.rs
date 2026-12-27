@@ -174,7 +174,7 @@ fn same_coverage(expected: &[String], seen: &[String]) -> bool {
         && ids.len() == expected.len()
         && seen.len() == expected.len()
         && expected.iter().all(|id| safe_id(id))
-        && seen.iter().collect::<BTreeSet<_>>() == ids
+        && seen == expected
 }
 
 /// Use deterministic, flat aliases for media. Never copy arbitrary JSON, logs,
@@ -223,6 +223,11 @@ fn sha(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+// Optional process-local application I/O instrumentation, not physical disk traffic.
+static MEASURED_HASH_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn measured_transfer_bytes() -> u64 {
+    MEASURED_HASH_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// Stream large videos; never load an entire course into memory to hash it.
 fn transfer(
     name: &str,
@@ -245,6 +250,9 @@ fn transfer(
     if bytes == 0 {
         return Err(ExportError::InvalidInventory);
     }
+    if std::env::var_os("STUDIO_S12_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        MEASURED_HASH_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(ExportedFileEntry {
         relative_path: name.to_owned(),
         sha256: hex::encode(h.finalize()),
@@ -262,6 +270,34 @@ fn digest(plan: &MediaPlan, mut entries: Vec<ExportedFileEntry>) -> Result<Strin
 }
 
 /// Call from the native verifier at review time, then bind both receipts to it.
+pub fn source_inventory(
+    plan: &MediaPlan,
+    files: &[(String, PathBuf)],
+) -> Result<Vec<ExportedFileEntry>, ExportError> {
+    validate_inventory(plan, files)?;
+    files
+        .iter()
+        .map(|(n, p)| transfer(n, p, io::sink()))
+        .collect()
+}
+pub fn next_delivery_path(parent: &Path, name: &str) -> Result<PathBuf, ExportError> {
+    if !safe_bundle_name(name) {
+        return Err(ExportError::UnsafePath);
+    }
+    safe_path(parent)?;
+    let mut i = 1u32;
+    loop {
+        let target = parent.join(if i == 1 {
+            name.to_owned()
+        } else {
+            format!("{name}_v{i}")
+        });
+        if !target.try_exists()? {
+            return Ok(target);
+        }
+        i = i.checked_add(1).ok_or(ExportError::InvalidInventory)?;
+    }
+}
 pub fn media_bundle_sha256(
     plan: &MediaPlan,
     files: &[(String, PathBuf)],
@@ -285,6 +321,11 @@ pub fn scrub_absolute_paths(content: &str) -> String {
     }
 }
 
+/// Shared with the native signing boundary. Check raw controls before trimming.
+pub fn valid_reviewer(name: &str) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
+}
+
 fn verify_approvals(req: &ExportRequest, current: &str) -> Result<(), ExportError> {
     let q = &req.machine_review;
     let r = &req.primary_review;
@@ -296,7 +337,9 @@ fn verify_approvals(req: &ExportRequest, current: &str) -> Result<(), ExportErro
         return Err(ExportError::MachineReviewRequired);
     }
     if !r.approved
-        || r.reviewer.trim().is_empty()
+        || !r.continuous_human_listening_performed
+        || !r.continuous_motion_watch_performed
+        || !valid_reviewer(&r.reviewer)
         || r.basis.trim().is_empty()
         || !same_coverage(&req.plan.scene_ids, &r.reviewed_scene_ids)
         || r.qc_receipt_id != q.receipt_id
@@ -430,6 +473,15 @@ fn write_checked(dir: &Path, name: &str, bytes: &[u8]) -> Result<ExportedFileEnt
 }
 
 pub fn deliver_bundle(req: &ExportRequest) -> Result<(PathBuf, DeliveryIndex), ExportError> {
+    deliver_bundle_guarded(req, |a, b| fs::rename(a, b))
+}
+/// Call the supplied publisher only for the final atomic rename, after QC and staging.
+/// Desktop holds its current speaker grant through this boundary; a cancellation
+/// leaves the old bundle intact and drops the private staging directory.
+pub fn deliver_bundle_guarded(
+    req: &ExportRequest,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<(PathBuf, DeliveryIndex), ExportError> {
     if !safe_bundle_name(&req.bundle_name) {
         return Err(ExportError::UnsafePath);
     }
@@ -500,9 +552,7 @@ pub fn deliver_bundle(req: &ExportRequest) -> Result<(PathBuf, DeliveryIndex), E
     } else {
         None
     };
-    publish(staging.path(), &target, confirmation, |a, b| {
-        fs::rename(a, b)
-    })?;
+    publish(staging.path(), &target, confirmation, rename)?;
     Ok((target, index))
 }
 

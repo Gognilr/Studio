@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed,ref,reactive } from 'vue';
 import { isTauriRuntime, listProjects, openProject, probeRuntime, setProjectArchived } from '../ipc/client';
 import type {
   CourseStage,
@@ -22,6 +22,8 @@ export interface JobStreamState {
 }
 
 export const useStudioStore = defineStore('studio', () => {
+  const listView=reactive({home:{query:'',archived:false,selected:'',top:0,restore:false},library:{query:'',archived:false,selected:'',top:0,restore:false}});
+  const listError=ref('');
   const activeStep = ref<CourseStage>('intake');
   const runtimeMode = ref<'tauri_webview' | 'browser_preview'>(
     isTauriRuntime() ? 'tauri_webview' : 'browser_preview'
@@ -86,13 +88,14 @@ export const useStudioStore = defineStore('studio', () => {
 
   async function refreshProjects() {
     const ticket = ++listGeneration;
+    listError.value='';
     try {
       const res = await listProjects(true);
       if (ticket !== listGeneration) return;
       if (res.ok) libraryRows.value = res.data;
-      else lastError.value = res.error;
+      else listError.value = res.error.message;
     } catch (err) {
-      if (ticket === listGeneration) openError.value = `读取项目库失败：${String(err)}`;
+      if (ticket === listGeneration) listError.value = `读取项目库失败：${String(err)}`;
     }
   }
 
@@ -151,7 +154,7 @@ export const useStudioStore = defineStore('studio', () => {
   }
 
   return {
-    activeStep,
+    listView, listError, activeStep,
     runtimeMode,
     probe,
     projects,

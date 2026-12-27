@@ -51,18 +51,36 @@ if (Test-Path -LiteralPath $OutputDir) {
 
 $ppt = $null
 $pres = $null
+$ownsPresentation = $false
+$initialIdentities = @{}
+function Get-StudioPresentationIdentity($Item) {
+  $pointer = [Runtime.InteropServices.Marshal]::GetIUnknownForObject($Item)
+  try { return $pointer.ToInt64() } finally { [void][Runtime.InteropServices.Marshal]::Release($pointer) }
+}
+$phaseCode = 31
 try {
   $ppt = New-Object -ComObject PowerPoint.Application
   # Open the verified private copy as read-only, untitled and without a window.
+  $phaseCode = 32
+  foreach ($existing in $ppt.Presentations) {
+    $initialIdentities[(Get-StudioPresentationIdentity $existing)] = $true
+  }
   $pres = $ppt.Presentations.Open((Resolve-Path -LiteralPath $InputPptx).Path, -1, -1, 0)
+  # PowerPoint can return an existing Presentation. Closing that object would close the user's open file.
+  $ownsPresentation = -not $initialIdentities.ContainsKey((Get-StudioPresentationIdentity $pres))
+  $phaseCode = 33
   $plan = Get-StudioSlidePlan $pres $ExpectedSlideIds $Width $Height
+  $phaseCode = 34
   for ($i = 1; $i -le $plan.Count; $i++) {
     $slide = $pres.Slides.Item($i)
     $outFile = Join-Path $OutputDir ("slide_{0:D3}.png" -f $i)
     $slide.Export($outFile, "PNG", $plan.Width, $plan.Height)
   }
   Write-Output ("EXPORTED_SLIDES=" + $plan.Count)
+} catch {
+  # Only an allowlisted operation class is recorded; never COM messages or document paths.
+  exit $phaseCode
 } finally {
   # COM can hand us a shared instance, even after New-Object: do not call Quit.
-  if ($null -ne $pres) { $pres.Close() }
+  if ($ownsPresentation -and $null -ne $pres) { $pres.Close() }
 }

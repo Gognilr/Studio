@@ -661,9 +661,7 @@ pub fn scan_legacy_project(dir: &Path) -> Result<LegacySnapshot, String> {
 }
 /// Compatibility only: inspecting does not mean importing or writing a file.
 pub fn inspect_legacy_project(dir: &Path) -> LegacyProjectInspection {
-    scan_legacy_project(dir)
-        .unwrap_or_else(|e| unknown(e))
-        .inspection
+    scan_legacy_project(dir).unwrap_or_else(unknown).inspection
 }
 
 #[cfg(test)]

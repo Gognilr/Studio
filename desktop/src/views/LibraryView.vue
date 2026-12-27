@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProjectList from '../components/shell/ProjectList.vue';
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { inspectLegacyProject, pickLegacyFolder, importLegacyProject, listLegacyCopies, openLegacyCopy, forkLegacyCopy, isTauriRuntime, type LegacyInspectionResult, type LegacyCopySummary, type LegacyCopy } from '../ipc/client';
 import type { ProjectSummary } from '../ipc/types';
@@ -16,8 +17,7 @@ const emit = defineEmits<{
   changeArchive: [project: ProjectSummary, archived: boolean];
 }>();
 
-const query = ref('');
-const showArchived = ref(false);
+
 const legacyDirPath = ref(''); // opaque, short-lived native permission token; never rendered
 const legacyDisplayName = ref('');
 const desktop = isTauriRuntime();
@@ -121,15 +121,6 @@ async function forkSelectedCopy() {
   finally { legacyBusy.value = false; }
 }
 
-const filtered = computed(() => {
-  const q = query.value.trim().toLowerCase();
-  return props.projects.filter((p) => {
-    if (!showArchived.value && p.archived_at) return false;
-    if (!q) return true;
-    return p.title.toLowerCase().includes(q);
-  });
-});
-
 async function chooseLegacyFolder() {
   if (!desktop || legacyBusy.value || inspectingLegacy.value) return;
   const ticket=++generation;
@@ -179,15 +170,11 @@ async function handleInspectLegacy() {
   <section class="library-view studio-page" aria-labelledby="lib-heading">
     <div class="lib-head">
       <h1 id="lib-heading" class="step-title">项目库与旧课迁移</h1>
-      <div class="lib-controls">
-        <input v-model="query" type="search" class="search" aria-label="搜索课程标题" placeholder="搜索课程标题…" />
-        <label class="chk">
-          <input v-model="showArchived" type="checkbox" />
-          <span>显示已归档</span>
-        </label>
-      </div>
     </div>
-
+    <p v-if="archiveNotice" role="status" class="meta">{{ archiveNotice }}</p>
+    <div v-if="openError" class="legacy-result" role="alert">{{ openError }}</div>
+    <ProjectList library :rows="projects" :busy="opening" :read-only="readOnly" @open="p=>emit('resume',p)" @archive="(p,flag)=>emit('changeArchive',p,flag)" />
+    <details><summary>旧课迁移与只读副本</summary>
     <div class="legacy-panel studio-panel">
       <div class="legacy-row">
         <span class="legacy-label">旧版 / V3 课程目录（只读白名单核验）</span>
@@ -238,26 +225,7 @@ async function handleInspectLegacy() {
       </div>
     </section>
 
-    <p v-if="archiveNotice" role="status" class="meta">{{ archiveNotice }}</p>
-    <div v-if="openError" class="legacy-result" role="alert">{{ openError }}</div>
-    <div v-if="filtered.length === 0" class="empty studio-panel">{{ query.trim() ? '没有符合条件的课程。' : '没有可显示的课程。可勾选「显示已归档」查找历史项目。' }}</div>
-
-    <ul v-else class="list studio-panel">
-      <li v-for="proj in filtered" :key="proj.id" class="row">
-        <div class="info">
-          <strong>{{ proj.title }} <small v-if="proj.archived_at" class="archive-badge">已归档</small></strong>
-          <span class="meta tabular-nums">
-            Rev {{ proj.active_rev }} · 更新于 {{ proj.updated_at.slice(0, 16) }}
-          </span>
-        </div>
-        <div class="row-actions">
-          <button v-if="!proj.archived_at" type="button" class="btn-secondary" :disabled="opening" @click="emit('resume', proj)">打开</button>
-          <button type="button" class="btn-secondary" :disabled="opening || readOnly"
-            :title="readOnly ? '当前项目库只读' : proj.archived_at ? '恢复到最近项目' : '仅从最近项目移出，不删除文件'"
-            @click="emit('changeArchive', proj, !proj.archived_at)">{{ proj.archived_at ? '恢复' : '归档' }}</button>
-        </div>
-      </li>
-    </ul>
+    </details>
   </section>
 </template>
 

@@ -1,3 +1,4 @@
+import { offlineTeaching } from './offlineTeaching';
 import { defineStore } from 'pinia';
 import { boundedAnnotation } from '../components/PreviewPlayer/imageGeometry';
 import { makeTeachingActions } from './teachingActions';
@@ -60,7 +61,13 @@ function editableUnit(unit: DraftUnit): DemoUnitExtended {
 
 // Keep exact text (including paragraph breaks and non-BMP characters) and prefer
 // sentence boundaries. Never discard the tail or manufacture a blank-only segment.
-function splitNotes(text: string): string[] {
+export function slideScriptSource(title: string, body: string, notes: string): string {
+  if (notes.trim()) return notes;
+  if (!body.trim() || body.trim() === title.trim()) return title;
+  return title.trim() ? `${title}。${body}` : body;
+}
+
+export function splitNotes(text: string): string[] {
   const chars = Array.from(text);
   const result: string[] = [];
   let start = 0;
@@ -84,6 +91,39 @@ function splitNotes(text: string): string[] {
     start = end;
   }
   return result;
+}
+
+// A note paragraph is an independently locatable authored sentence. Keep its original
+// line endings; empty paragraphs are separators, never independently synthesized units.
+export function splitSlideNotes(text:string):string[]{
+  const lines=text.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/gu)??[];
+  const parts:string[]=[];let leading='';
+  for(const line of lines){
+    if(!line.trim()){if(parts.length)parts[parts.length-1]+=line;else leading+=line;continue;}
+    parts.push(...splitNotes(leading+line));leading='';
+  }
+  return parts;
+}
+// Immediate editing feedback only. Native plan_course_text remains authoritative.
+export function courseTextProblem(source: string, reading = source): string | null {
+  const len = (s: string) => Array.from(s).length;
+  if (!source.trim() || !reading.trim() || len(source) > 1800 || len(reading) > 1800 ||
+      source.includes('\0') || reading.includes('\0')) return '原文和读音均须为 1 至 1800 字的有效文本';
+  if(source!==reading){
+    const negatives=(text:string)=>text.match(/不得|不能|禁止|严禁|不可|不允许/gu)??[];
+    const numbers=(text:string)=>text.normalize('NFKC').match(/[-+]?\d+(?:\.\d+)?/gu)??[];
+    const a=numbers(source),b=numbers(reading);
+    if(negatives(source).length!==negatives(reading).length || (a.length&&b.length&&JSON.stringify(a)!==JSON.stringify(b)))
+      return '实际读法改变了原文数字或否定含义，请纠正读法后再核对';
+  }
+  const left = source.split(/\r\n|\n|\r/u);
+  if (source === reading) return left.some(s => s.length > 0 && !s.trim()) ? '请核对只含空格的行' : null;
+  const right = reading.split(/\r\n|\n|\r/u);
+  if (left.length !== right.length || left.some((s,i) => {
+    const r = right[i] ?? '';
+    return !(s === '' && r === '') && (!s.trim() || !r.trim() || len(s) > 120 || len(r) > 120);
+  })) return '请将原句和替读在对应位置换行，每行最多 120 字';
+  return null;
 }
 
 /**
@@ -200,7 +240,16 @@ export const useEditorStore = defineStore('editor', () => {
   let draftTemplate: DraftCourse | null = null;
   let generation = 0;
   let changeSeq = 0;
-  let pendingWorkspace: number | null = null;
+  let lastConfirmedWorkspace: ProjectWorkspace | null = null;
+  let pendingWorkspace: { at: number; workspace: ProjectWorkspace; key: string; seq: number } | null = null;
+  let acknowledgedDraft: string | null = null;
+  let acknowledgedWorkspace: string | null = null;
+  // Navigation is not a new edition. Save the last location alongside the next real edit.
+  const contentKey = (input: unknown): string => JSON.stringify(input, (_k,v) =>
+    v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v).filter(([,x])=>x!==undefined).sort(([a],[b])=>a<b?-1:a>b?1:0))
+      : v);
+  const workKey = ({last_unit: _u, last_step: _s, review_bindings: _r, ...rest}: ProjectWorkspace) => contentKey(rest);
   let autoSave: ReturnType<typeof setTimeout> | undefined;
   let inFlight: Promise<boolean> | null = null;
   onScopeDispose(() => { generation++; clearTimeout(autoSave); });
@@ -382,10 +431,42 @@ export const useEditorStore = defineStore('editor', () => {
 
   async function writeSnapshots(ticket: number, title: string, audience: string, sourceSha: string): Promise<boolean> {
     try {
+      let justAcknowledged = false;
       while (ticket === generation) {
+        if (pendingWorkspace !== null) {
+          const retry = pendingWorkspace;
+          const ack = await saveProjectWorkspace(projectId.value, activeRevision.value, retry.seq, retry.workspace);
+          if (ticket !== generation) return false;
+          if (!ack.ok) return failed(`讲稿已写入，编排状态未保存：${ack.error.message}`, ack.error.code);
+          if (ack.revision !== activeRevision.value || ack.draft_seq !== retry.seq || ack.data !== retry.seq)
+            return failed('编排状态的保存回执与讲稿不一致。');
+          justAcknowledged = true;
+          lastConfirmedWorkspace = retry.workspace;
+          acknowledgedWorkspace = retry.key;
+          session.workspaceMissing = false;
+          pendingWorkspace = null;
+          title = session.deckTitle;
+          audience = session.audience;
+          continue;
+        }
         const savedChange = changeSeq;
-        const draft = buildDraftCoursePayload(title, audience, sourceSha);
-        const workspace = workspaceSnapshot();
+        const draft: DraftCourse = JSON.parse(JSON.stringify(buildDraftCoursePayload(title, audience, sourceSha)));
+        const workspace: ProjectWorkspace = JSON.parse(JSON.stringify(workspaceSnapshot()));
+        const draftKey = contentKey(draft), workspaceKey = workKey(workspace);
+        if (projectId.value && pendingWorkspace === null && acknowledgedDraft === draftKey &&
+            acknowledgedWorkspace === workspaceKey && !session.workspaceMissing) {
+          if (!justAcknowledged) {
+            const priorSeq = draftSeq.value, rev = activeRevision.value;
+            const checked = {...(lastConfirmedWorkspace ?? workspace), last_unit:workspace.last_unit, last_step:workspace.last_step};
+            const ack = await saveProjectWorkspace(projectId.value,rev,priorSeq,checked,true);
+            if (ticket !== generation) return false;
+            if (!ack.ok) return failed(ack.error.message,ack.error.code);
+            if (ack.data !== priorSeq || ack.draft_seq !== priorSeq || ack.revision !== rev) return failed('双回执与当前版本不符。');
+            if (savedChange !== changeSeq) {title=session.deckTitle;audience=session.audience;continue;}
+          }
+          saveState.value = 'saved';
+          return true;
+        }
         saveState.value = 'saving';
         lastBackendSyncError.value = null;
         if (!projectId.value) {
@@ -401,35 +482,30 @@ export const useEditorStore = defineStore('editor', () => {
           activeRevision.value = revision;
           draftSeq.value = draft_seq;
           studio.rememberProject(data);
-        } else if (pendingWorkspace !== savedChange) {
+        } else if (acknowledgedDraft !== draftKey || (pendingWorkspace === null && !session.workspaceMissing)) {
           const rev = activeRevision.value;
           const seq = draftSeq.value;
-          const result = await saveDraft(projectId.value, rev, seq, draft);
+          const result = await saveDraft(projectId.value, rev, seq, draft, acknowledgedDraft === draftKey);
           if (ticket !== generation) return false;
           if (!result.ok) return failed(result.error.message, result.error.code);
-          if (result.revision !== rev || result.draft_seq !== seq + 1 || result.data !== seq + 1) {
+          if (result.revision !== rev || result.data !== result.draft_seq || result.data !== seq + 1) {
             return failed('保存回执的版本或序号不一致，未确认写入。');
           }
           draftSeq.value = result.data; // revision changes only on an explicit fork.
         }
         // A failed sidecar write must not roll the already committed seq back.
-        pendingWorkspace = savedChange;
-        const ack = await saveProjectWorkspace(projectId.value, activeRevision.value, draftSeq.value, workspace);
-        if (ticket !== generation) return false;
-        if (!ack.ok) return failed(`讲稿已写入，编排状态未保存：${ack.error.message}`, ack.error.code);
-        if (ack.revision !== activeRevision.value || ack.draft_seq !== draftSeq.value || ack.data !== draftSeq.value) {
-          return failed('编排状态的保存回执与讲稿不一致。');
-        }
-        session.workspaceMissing = false;
-        pendingWorkspace = null;
-        clearTimeout(autoSave);
-        if (savedChange === changeSeq) {
-          saveState.value = 'saved';
-          return true;
-        }
-        // Edits made during either IPC are a new snapshot, not part of that receipt.
-        title = session.deckTitle;
-        audience = session.audience;
+        acknowledgedDraft = draftKey;
+
+        // Bind the deliberate editor selections to this exact committed input; never
+        // send a newer live unit while this save is in flight.
+        workspace.review_bindings = Object.fromEntries(workspace.reviewed_ids.map(id => {
+          const u = draft.units.find(item => item.id === id)!;
+          return [id, JSON.stringify([projectId.value,activeRevision.value,draftSeq.value,draft.source_sha256,
+            workspace.source_slug,u.id,u.page,u.narration,u.tts_input ?? null])];
+        }));
+        pendingWorkspace = { at: savedChange, workspace, key: workspaceKey, seq: draftSeq.value };
+        // Replay these exact bytes before considering a newer edit or navigation.
+
       }
     } catch (err) {
       if (ticket === generation) return failed(`${pendingWorkspace !== null ? '编排状态未保存' : '未确认讲稿写入'}：${String(err)}`);
@@ -525,9 +601,12 @@ export const useEditorStore = defineStore('editor', () => {
 
   function clearProject() {
     teachingActions.clearTeachingReceipts();
+    offline.clear();
     generation++;
     clearTimeout(autoSave);
     changeSeq = 0;
+    acknowledgedDraft = acknowledgedWorkspace = null;
+    lastConfirmedWorkspace = null;
     pendingWorkspace = null;
     inFlight = null;
     projectId.value = '';
@@ -565,18 +644,17 @@ export const useEditorStore = defineStore('editor', () => {
     annotations.value = data.workspace?.annotations.map((a) => ({ ...a })) ?? [];
     const lastUnit = data.workspace?.last_unit ?? data.project.last_unit;
     selectUnit(units.value.find((u) => u.id === lastUnit)?.id ?? units.value[0]?.id ?? '');
+    acknowledgedDraft = contentKey(buildDraftCoursePayload(session.deckTitle, session.audience, session.deckSha256));
+    lastConfirmedWorkspace = data.workspace ? JSON.parse(JSON.stringify(data.workspace)) : null;
+    acknowledgedWorkspace = data.workspace ? workKey(workspaceSnapshot()) : null;
   }
 
   function loadFromSlides(slides: DemoSlideMeta[]) {
     clearProject();
     const all: DemoUnitExtended[] = [];
     for (const slide of slides) {
-      const raw = slide.sourceNotes.trim()
-        ? slide.sourceNotes
-        : slide.bodyText.trim() && slide.bodyText.trim() !== slide.title.trim()
-          ? `${slide.title}。${slide.bodyText}`
-          : slide.title;
-      for (const narration of splitNotes(raw)) {
+      const raw = slideScriptSource(slide.title, slide.bodyText, slide.sourceNotes);
+      for (const narration of splitSlideNotes(raw)) {
         const index = all.length;
         all.push(editableUnit({
           id: `u-${String(index + 1).padStart(2, '0')}`,
@@ -715,10 +793,11 @@ export const useEditorStore = defineStore('editor', () => {
     unit.tts_input = undefined;
     invalidateUnit(unit);
     const idxOnPage = units.value.filter((u) => u.page === unit.page).findIndex((u) => u.id === unitId) + 1;
+    if (locateTextProblem(unit)) return;
     impactNotice.value = `只需重配第 ${unit.page} 页第 ${idxOnPage} 段，之后更新字幕和成片`;
   }
 
-  function updateUnitTtsInput(unitId: string, ttsInput: string, options?: { keepReviewed?: boolean }) {
+  function updateUnitTtsInput(unitId: string, ttsInput: string) {
     const unit = units.value.find((u) => u.id === unitId);
     const next = ttsInput.trim() ? ttsInput : undefined;
     if (!unit || readOnly.value || unit.locked || unit.tts_input === next) return;
@@ -731,10 +810,9 @@ export const useEditorStore = defineStore('editor', () => {
       afterTtsInput: next,
     });
     unit.tts_input = next;
-    invalidateUnit(unit, { keepReviewed: options?.keepReviewed });
-    impactNotice.value = options?.keepReviewed
-      ? `已更新第 ${unit.page} 页该句发音，点击「局部重做本段」或重新生成本页即可试听`
-      : `已分离发音读法，仅影响第 ${unit.page} 页该句合成`;
+    invalidateUnit(unit);
+    if (locateTextProblem(unit)) { unit.reviewed = false; return; }
+    impactNotice.value = `第 ${unit.page} 页实际读法已改变，请对照原句重新核对本段；其他段保留。`;
   }
 
   function undoLastEdit(): boolean {
@@ -779,8 +857,17 @@ export const useEditorStore = defineStore('editor', () => {
     return list.find((u) => !u.reviewed) ?? null;
   }
 
+  function locateTextProblem(unit: DemoUnitExtended): boolean {
+    const problem = courseTextProblem(unit.narration, unit.tts_input);
+    if (!problem) return false;
+    selectUnit(unit.id);
+    impactNotice.value = `第 ${unit.page} 页语段 ${unit.id}：${problem}。草稿仍可保存。`;
+    return true;
+  }
+
   function markUnitReviewed(unitId: string, reviewed: boolean) {
     const unit = units.value.find((u) => u.id === unitId);
+    if (unit && reviewed && locateTextProblem(unit)) return;
     if (unit && !readOnly.value && unit.reviewed !== reviewed) {
       unit.reviewed = reviewed;
       markDirty();
@@ -789,7 +876,7 @@ export const useEditorStore = defineStore('editor', () => {
 
   function reviewAndAdvance(unitId: string): string | null {
     const unit = units.value.find((u) => u.id === unitId);
-    if (!unit || readOnly.value) return null;
+    if (!unit || readOnly.value || locateTextProblem(unit)) return null;
     if (!unit.reviewed) {
       unit.reviewed = true;
       markDirty();
@@ -996,7 +1083,12 @@ export const useEditorStore = defineStore('editor', () => {
     },
     selected: () => selectedUnitId.value, select: selectUnit,
   });
+  const offline=offlineTeaching({units:()=>units.value,draft:()=>buildDraftCoursePayload(session.deckTitle,session.audience,session.deckSha256),
+    template:d=>{draftTemplate=d;},scope:()=>JSON.stringify([projectId.value,activeRevision.value,session.deckSha256]),
+    readonly:()=>readOnly.value||saveState.value==='conflict',hasMarks:id=>annotations.value.some(a=>a.unitId===id),select:selectUnit,
+    changed:pages=>{contentVersion.value++;isPlaying.value=false;pendingRedub.value=null;for(const slide of session.slides)if(pages.includes(slide.page))slide.sampleGenerated=false;markDirty();}});
   return {
+    saveManualQuiz:offline.saveManualQuiz,editChapter:offline.editChapter,saveManualBoard:offline.saveManualBoard,undoTeachingEdit:offline.undoTeachingEdit,
     adoptTeachingGroup: teachingActions.adoptTeachingGroup, canUndoTeachingGroup: teachingActions.canUndoTeachingGroup,
     undoTeachingGroup: teachingActions.undoTeachingGroup,
     projectId,

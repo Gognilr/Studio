@@ -166,15 +166,12 @@ async fn reservation_is_atomic_across_restarts_and_revisions() {
 
 #[tokio::test]
 async fn window_cache_survives_database_reopen_but_not_changed_material_or_permission() {
+    window_cache_case().await;
+}
+
+async fn window_cache_case() {
     use sqlx::sqlite::SqliteConnectOptions;
-    let dir = std::env::temp_dir().join(format!(
-        "studio-window-{}-{}.sqlite",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = std::env::temp_dir().join(format!("studio-window-{}.sqlite", uuid::Uuid::new_v4()));
     let options = SqliteConnectOptions::new()
         .filename(&dir)
         .create_if_missing(true);
@@ -201,13 +198,13 @@ async fn window_cache_survives_database_reopen_but_not_changed_material_or_permi
         Some("{\"fictional\":true}"),
         "completed",
         Some(1),
-        Some(120),
-        Some(32),
+        (Some(120), Some(32)),
         60,
     )
     .await
     .unwrap();
     pool.close().await;
+    drop(pool);
     let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
     let (spent, calls, prior) = ledger::inspect(&pool, false, &p, None, false)
         .await
@@ -251,8 +248,7 @@ async fn window_cache_survives_database_reopen_but_not_changed_material_or_permi
         None,
         "cancelled_unknown",
         None,
-        None,
-        None,
+        (None, None),
         80,
     )
     .await
@@ -275,7 +271,79 @@ async fn window_cache_survives_database_reopen_but_not_changed_material_or_permi
         .await
         .is_err());
     pool.close().await;
-    std::fs::remove_file(dir).unwrap();
+    drop(pool);
+    remove_closed_test_db(&dir).await.unwrap();
+}
+
+// SQLx pool close is awaited first. Windows can briefly retain a file handle
+// across worker teardown; retry only the specific sharing violation and only
+// for a bounded interval. Never hide a persistent lock or another IO error.
+async fn remove_closed_test_db(path: &std::path::Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        match std::fs::remove_file(path) {
+            Err(error)
+                if cfg!(windows)
+                    && error.raw_os_error() == Some(32)
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+#[tokio::test]
+async fn window_cache_ten_hot_and_ten_concurrent_independent_databases() {
+    for i in 1..=10 {
+        window_cache_case().await;
+        println!("hot case {i}: passed");
+    }
+    let mut tasks = Vec::new();
+    for i in 1..=10 {
+        tasks.push(tokio::spawn(async move {
+            window_cache_case().await;
+            println!("concurrent case {i}: passed");
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn closed_test_db_cleanup_distinguishes_short_and_long_windows_locks() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = std::env::temp_dir().join(format!("studio-lock-{}.sqlite", uuid::Uuid::new_v4()));
+    let open_exclusive = || {
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap()
+    };
+    let held = open_exclusive();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        drop(held);
+    });
+    remove_closed_test_db(&path).await.unwrap();
+    worker.join().unwrap();
+    assert!(!path.exists());
+
+    let held = open_exclusive();
+    let start = std::time::Instant::now();
+    let error = remove_closed_test_db(&path).await.unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(32));
+    assert!(start.elapsed() >= std::time::Duration::from_millis(500));
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    assert!(path.exists());
+    drop(held);
+    remove_closed_test_db(&path).await.unwrap();
+    assert!(!path.exists());
 }
 
 #[test]

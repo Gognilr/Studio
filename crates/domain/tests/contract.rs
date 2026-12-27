@@ -151,3 +151,52 @@ fn negative_variants_report_exact_page_and_unit() {
         .iter()
         .any(|i| i.code == "INVALID_QUIZ_PAIR_ORDER"));
 }
+
+#[test]
+fn s07_question_cards_have_production_bounds_and_cannot_cross_chapters() {
+    let b = std::fs::read(examples_dir().join("source.json")).unwrap();
+    let src: SourceDeck = serde_json::from_slice(&b).unwrap();
+    let lesson: TeachingProposal =
+        serde_json::from_slice(&std::fs::read(examples_dir().join("lesson.json")).unwrap())
+            .unwrap();
+    let valid = proposal_to_draft(&src, &lesson, &sha256_hex(&b)).unwrap();
+    for case in ["cross", "wrong_answer", "13_options", "long_card"] {
+        let mut d = valid.clone();
+        match case {
+            "cross" => {
+                d.chapters.push(DraftChapter {
+                    id: 77,
+                    title: "新章".into(),
+                });
+                d.units[2].chapter = 77;
+            }
+            "wrong_answer" => {
+                d.units[2].card.as_mut().unwrap().answer = Some("非选项".into());
+            }
+            "13_options" => {
+                for u in &mut d.units[1..] {
+                    u.card.as_mut().unwrap().options =
+                        (0..13).map(|n| format!("选项{n}")).collect();
+                }
+            }
+            _ => {
+                for u in &mut d.units[1..] {
+                    u.card.as_mut().unwrap().question = "题".repeat(1001);
+                }
+            }
+        }
+        let code = if case == "cross" {
+            "CROSS_CHAPTER_QUIZ"
+        } else {
+            "INVALID_QUIZ_CARD"
+        };
+        assert!(
+            validate_draft(&d)
+                .unwrap_err()
+                .issues()
+                .iter()
+                .any(|i| i.code == code),
+            "{case}"
+        );
+    }
+}

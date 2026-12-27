@@ -88,10 +88,10 @@ pub async fn finish(
     content: Option<&str>,
     state: &str,
     actual: Option<i64>,
-    prompt: Option<i64>,
-    completion: Option<i64>,
+    tokens: (Option<i64>, Option<i64>),
     elapsed: i64,
 ) -> Result<(), &'static str> {
+    let (prompt, completion) = tokens;
     let mut tx = pool.begin().await.map_err(|_| "无法写入本机回执。")?;
     sqlx::query("UPDATE model_call_receipts_v1 SET actual=?,state=?,prompt_tokens=?,completion_tokens=?,elapsed_ms=? WHERE request_id=?").bind(actual).bind(state).bind(prompt).bind(completion).bind(elapsed).bind(id).execute(&mut *tx).await.map_err(|_|"无法更新费用回执。")?;
     sqlx::query("UPDATE model_windows_v1 SET validated_content=?,state=? WHERE request_id=?")

@@ -166,6 +166,15 @@ fn real_media_must_match_a_separate_review_before_export() {
     ));
     assert!(!request.output_parent_dir.exists());
     request.primary_review.approved = true; // TEST FIXTURE, not a product or human attestation.
+    assert!(matches!(
+        deliver_bundle(&request),
+        Err(ExportError::PrimaryReviewRequired)
+    ));
+    assert!(!request.output_parent_dir.exists());
+    // TEST_ONLY: exercise physical copy and readback with fabricated declarations. No person signed.
+    request.primary_review.reviewer = "TEST_ONLY".into();
+    request.primary_review.continuous_human_listening_performed = true;
+    request.primary_review.continuous_motion_watch_performed = true;
     let (out, idx) = deliver_bundle(&request).unwrap();
     for name in [
         "course.mp4",

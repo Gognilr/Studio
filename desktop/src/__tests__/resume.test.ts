@@ -144,6 +144,46 @@ describe('Project entry points and receipt-driven persistence', () => {
     await flushPromises();
   }
 
+  it('retains the selected course, filter, scroll and keyboard focus after returning to a 100-course library', async () => {
+    const rows = Array.from({length:100}, (_, index) => ({
+      ...opened.project, id:'synthetic-'+index, title:'虚构培训专题 '+index,
+    }));
+    const keep = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd,args) => {
+      if (cmd === 'project_list') return ok(rows);
+      if (cmd === 'project_open') return ok({...opened,project:rows[98]}, opened.project.active_rev, 9);
+      return keep(cmd,args);
+    });
+    await useStudioStore().refreshProjects();
+    await wrapper.get('.footer-left button').trigger('click');
+    await flushPromises();
+    expect(wrapper.findAll('.resume-row')).toHaveLength(100);
+    await wrapper.get('.resume-search').setValue('虚构培训');
+    wrapper.get('ul.resume-list').element.scrollTop = 360;
+    await wrapper.get('[data-open="synthetic-98"]').trigger('click'); await flushPromises();
+    expect(wrapper.find('.library-view').exists()).toBe(false);
+    await wrapper.get('.brand-home-btn').trigger('click'); await flushPromises();
+    expect(wrapper.find('.library-view').exists()).toBe(true);
+    expect((wrapper.get('.resume-search').element as HTMLInputElement).value).toBe('虚构培训');
+    expect(wrapper.get('ul.resume-list').element.scrollTop).toBe(360);
+    expect(document.activeElement?.getAttribute('data-open')).toBe('synthetic-98');
+  });
+
+  it('keeps unchanged saves at the same version and asks to review an alternate reading', async () => {
+    await openRecent();
+    const editor = useEditorStore();
+    const old = editor.draftSeq;
+    for (let i = 0; i < 3; i++) {
+      saveShortcut(); await flushPromises();
+    }
+    expect(editor.draftSeq).toBe(old);
+    expect(requests('draft_save')).toHaveLength(0);
+    editor.updateUnitTtsInput('a1', '可以开门');
+    expect(editor.selectedUnit?.reviewed).toBe(false);
+    expect(editor.undoLastEdit()).toBe(true);
+    expect(editor.selectedUnit?.reviewed).toBe(false);
+  });
+
   it('reports known capability gaps and read-only state instead of claiming the runtime is ready', async () => {
     const studio = useStudioStore();
     const base = { app_version: 'test', os: 'windows', arch: 'x64', read_only_store: false };
@@ -384,6 +424,24 @@ describe('Project entry points and receipt-driven persistence', () => {
     expect(session.slideImages).toEqual({ 1: pageHash });
     expect(session.missingImagePages).toHaveLength(0);
     expect(wrapper.get('.slide-thumb-img').attributes('src')).toBe('data:image/png;base64,' + pagePng);
+  });
+
+  it('preserves an existing image on cancelled replacement and restores the verified original only after confirmation',async()=>{
+    opened.workspace!.last_step='intake';opened.workspace!.slide_images={1:pageHash};
+    opened.deck!.slides[0]!.image_data_url='data:image/png;base64,'+pagePng;
+    opened.deck!.slides[0]!.missing_image=false;await openRecent();
+    const click=async(t:string)=>{await wrapper.findAll('button').find(b=>b.text()===t)!.trigger('click');await flushPromises()};
+    const session=useImportSessionStore();
+    await click('更换本页图片');
+    const input=wrapper.get('input[aria-label="选择页面 PNG"]');
+    Object.defineProperty(input.element,'files',{value:[pageFile()]});await input.trigger('change');
+    await click('取消');expect(requests('deck_stage_image')).toHaveLength(0);
+    expect(session.slideImages[1]).toBe(pageHash);
+    await click('恢复原页图');expect(requests('deck_original_image')).toHaveLength(0);
+    invokeMock.mockResolvedValueOnce(ok(null));await click('确认本页更改');
+    await vi.waitFor(()=>expect(requests('project_save_workspace')).toHaveLength(1));
+    expect(requests('deck_original_image')[0].body).toEqual({page:1,source_slug:'deck-a',source_sha256:sha,slide_id:825});
+    expect(session.missingImagePages).toHaveLength(1);expect(session.slideImages[1]).toBeUndefined();
   });
 
   it('keeps missing pages on rejected PNGs, mismatched receipts or late replies after switching projects', async () => {

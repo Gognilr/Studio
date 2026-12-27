@@ -1,11 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::Command;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::watch;
 
 #[derive(Debug, Error)]
@@ -24,6 +22,26 @@ pub enum RunnerError {
     LockBusy(u32),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl RunnerError {
+    /// Fixed, content-free categories for UI and durable event receipts.
+    /// Never return subprocess text, OS message, path, raw exit value, or receipt contents.
+    pub fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::Timeout(_) => "MEDIA_TOOL_TIMEOUT",
+            Self::Cancelled => "MEDIA_TOOL_CANCELLED",
+            Self::NonZeroExit { .. } => "MEDIA_TOOL_NONZERO",
+            Self::MissingReceipt(_) => "MEDIA_TOOL_RECEIPT_MISSING",
+            Self::Spawn(_) => "MEDIA_TOOL_LAUNCH_FAILED",
+            Self::LockBusy(_) => "MEDIA_TOOL_BUSY",
+            Self::Io(e) if e.to_string() == "MEDIA_TOOL_OUTPUT_LIMIT" => "MEDIA_TOOL_OUTPUT_LIMIT",
+            Self::Io(e) if e.to_string() == "MEDIA_TOOL_LAUNCH_FAILED" => {
+                "MEDIA_TOOL_LAUNCH_FAILED"
+            }
+            Self::Io(_) => "MEDIA_TOOL_IO_FAILED",
+        }
+    }
 }
 
 /// Fixed command allowlist for managed engine execution (ZK-09).
@@ -100,90 +118,53 @@ impl Drop for ProcessLock {
 /// cancellation channel, and receipt cross-check.
 pub async fn run_managed_command(
     opts: RunnerOptions,
-    mut cancel_rx: Option<watch::Receiver<bool>>,
+    cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<RunnerResult, RunnerError> {
     let mut cmd = Command::new(&opts.executable);
     cmd.args(&opts.args)
         .current_dir(&opts.cwd)
         .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        .env("PYTHONIOENCODING", "utf-8");
+    let limit = opts.max_log_bytes.clamp(1024, 8 * 1024 * 1024);
+    let timeout = opts.timeout_ms;
+    // Preserve future cancellation on drop as well as explicit revocation: never detach a live tool.
+    struct Abort(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Abort {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
-
-    let mut child = cmd.spawn().map_err(RunnerError::Spawn)?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let max_bytes = opts.max_log_bytes.max(1024);
-
-    let out_task = tokio::spawn(async move {
-        let mut buf = String::new();
-        let mut truncated = false;
-        if let Some(out) = stdout_pipe {
-            let mut reader = BufReader::new(out).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if buf.len() + line.len() < max_bytes {
-                    buf.push_str(&line);
-                    buf.push('\n');
-                } else {
-                    truncated = true;
-                }
-            }
-        }
-        (buf, truncated)
-    });
-
-    let err_task = tokio::spawn(async move {
-        let mut buf = String::new();
-        let mut truncated = false;
-        if let Some(err) = stderr_pipe {
-            let mut reader = BufReader::new(err).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if buf.len() + line.len() < max_bytes {
-                    buf.push_str(&line);
-                    buf.push('\n');
-                } else {
-                    truncated = true;
-                }
-            }
-        }
-        (buf, truncated)
-    });
-
-    let timeout = tokio::time::sleep(Duration::from_millis(opts.timeout_ms));
-    tokio::pin!(timeout);
-
-    let status = tokio::select! {
-        res = child.wait() => res?,
-        _ = &mut timeout => {
-            let _ = child.kill().await;
-            return Err(RunnerError::Timeout(opts.timeout_ms));
-        }
-        _ = async {
-            if let Some(rx) = cancel_rx.as_mut() {
-                while !*rx.borrow() {
-                    if rx.changed().await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                }
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => {
-            let _ = child.kill().await;
-            return Err(RunnerError::Cancelled);
-        }
+    let abort = Abort(Default::default());
+    let stop = abort.0.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        studio_media::run_owned_tool(
+            &mut cmd,
+            Duration::from_millis(timeout),
+            None,
+            8 * 1024 * 1024,
+            || {
+                stop.load(std::sync::atomic::Ordering::Acquire)
+                    || cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+            },
+        )
+    })
+    .await
+    .map_err(|_| std::io::Error::other("MANAGED_TOOL_WORKER_FAILED"))?
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => RunnerError::Timeout(timeout),
+        std::io::ErrorKind::Interrupted => RunnerError::Cancelled,
+        _ => RunnerError::Io(e),
+    })?;
+    let status = output.status;
+    let text = |bytes: Vec<u8>| {
+        let n = bytes.len();
+        (
+            String::from_utf8_lossy(&bytes[..n.min(limit)]).into_owned(),
+            n > limit,
+        )
     };
-
-    let (stdout, out_trunc) = out_task.await.unwrap_or_default();
-    let (stderr, err_trunc) = err_task.await.unwrap_or_default();
+    let (stdout, out_trunc) = text(output.stdout);
+    let (stderr, err_trunc) = text(output.stderr);
 
     if !status.success() {
         return Err(RunnerError::NonZeroExit {
@@ -209,4 +190,47 @@ pub async fn run_managed_command(
         truncated_logs: out_trunc || err_trunc,
         receipt_verified,
     })
+}
+
+#[cfg(all(test, windows))]
+mod s06_safe_failure {
+    use super::*;
+    #[tokio::test]
+    async fn managed_categories_are_distinct_and_contain_no_tool_output_or_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = "s06-private-fixture";
+        let opts = |script: &str,
+                    timeout_ms: u64,
+                    exe: PathBuf,
+                    expected_receipt: Option<PathBuf>| RunnerOptions {
+            command: ManagedCommand::FixtureWorker,
+            executable: exe,
+            args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script.into(),
+            ],
+            cwd: dir.path().to_path_buf(),
+            timeout_ms,
+            max_log_bytes: 4096,
+            expected_receipt,
+        };
+        let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        for (script,time,exe,receipt,expect) in [
+            ("Start-Sleep -Seconds 30",1000,powershell.clone(),None,"MEDIA_TOOL_TIMEOUT"),
+            ("[Console]::Error.WriteLine('s06-private-fixture'); exit 17",15000,powershell.clone(),None,"MEDIA_TOOL_NONZERO"),
+            ("$o=[Console]::OpenStandardOutput();$b=New-Object byte[] 65536;for($i=0;$i -lt 144;$i++){$o.Write($b,0,$b.Length)}",30000,powershell.clone(),None,"MEDIA_TOOL_OUTPUT_LIMIT"),
+            ("exit 0",15000,dir.path().join(fake),None,"MEDIA_TOOL_LAUNCH_FAILED"),
+            ("exit 0",15000,powershell.clone(),Some(dir.path().join(fake)),"MEDIA_TOOL_RECEIPT_MISSING")
+        ] {
+            let why=run_managed_command(opts(script,time,exe,receipt),None).await.unwrap_err().diagnostic_code();
+            assert_eq!(why,expect);assert!(!why.contains(fake));
+        }
+        assert_eq!(
+            RunnerError::Io(std::io::Error::other(fake)).diagnostic_code(),
+            "MEDIA_TOOL_IO_FAILED"
+        );
+    }
 }

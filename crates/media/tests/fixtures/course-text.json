@@ -1,0 +1,118 @@
+[
+  {
+    "id": "LF",
+    "source": "甲。\n乙。",
+    "ok": true
+  },
+  {
+    "id": "CRLF",
+    "source": "甲。\r\n乙。",
+    "ok": true
+  },
+  {
+    "id": "CR",
+    "source": "甲。\r乙。",
+    "ok": true
+  },
+  {
+    "id": "blank",
+    "source": "甲。\n\n乙。",
+    "ok": true
+  },
+  {
+    "id": "unicode",
+    "source": "𠮷、MCP、三分钟。",
+    "ok": true
+  },
+  {
+    "id": "no-notes",
+    "source": "虚构页。正文一。\n正文二。",
+    "title": "虚构页",
+    "body": "正文一。\n正文二。",
+    "ok": true
+  },
+  {
+    "id": "old-single",
+    "source": "旧单行稿。",
+    "ok": true
+  },
+  {
+    "id": "map-pair",
+    "source": "甲。\r\n乙。",
+    "reading": "A。\nB。",
+    "ok": true
+  },
+  {
+    "id": "missing-pair",
+    "source": "甲。\r\n乙。",
+    "reading": "A。",
+    "ok": false
+  },
+  {
+    "id": "space-only-row",
+    "source": "甲\n \n乙",
+    "ok": false
+  },
+  {
+    "id": "default-120",
+    "source": "甲",
+    "repeat": 120,
+    "ok": true
+  },
+  {
+    "id": "default-121",
+    "source": "甲",
+    "repeat": 121,
+    "ok": true
+  },
+  {
+    "id": "default-600",
+    "source": "甲",
+    "repeat": 600,
+    "ok": true
+  },
+  {
+    "id": "default-601",
+    "source": "甲",
+    "repeat": 601,
+    "ok": true
+  },
+  {
+    "id": "default-1800",
+    "source": "甲",
+    "repeat": 1800,
+    "ok": true
+  },
+  {
+    "id": "default-1801",
+    "source": "甲",
+    "repeat": 1801,
+    "ok": false
+  },
+  {
+    "id": "default-30000",
+    "source": "甲",
+    "repeat": 30000,
+    "ok": false
+  },
+  {
+    "id": "default-30001",
+    "source": "甲",
+    "repeat": 30001,
+    "ok": false
+  },
+  {
+    "id": "alternate-120",
+    "source": "甲",
+    "repeat": 120,
+    "reading": "甲。",
+    "ok": true
+  },
+  {
+    "id": "alternate-121",
+    "source": "甲",
+    "repeat": 121,
+    "reading": "甲。",
+    "ok": false
+  }
+]

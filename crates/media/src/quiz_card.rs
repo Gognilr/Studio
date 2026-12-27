@@ -7,7 +7,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub struct QuizCard {
 const RENDERER: &str = r#"
 import io, json, sys, unicodedata
 from PIL import Image, ImageDraw, ImageFont
-card=json.load(sys.stdin)
+card=json.loads(sys.stdin.buffer.read().decode('utf-8', errors='strict'))
 normal=ImageFont.truetype(sys.argv[1],36)
 bold=ImageFont.truetype(sys.argv[2],44)
 im=Image.new('RGB',(1920,1080),'#f1f4f9')
@@ -174,40 +174,25 @@ pub fn render_quiz_card(
     }
     let mut cmd = Command::new(&python);
     crate::hide_window(&mut cmd);
-    let mut child = cmd
-        .args(["-I", "-B", "-c", RENDERER])
+    cmd.args(["-I", "-B", "-c", RENDERER])
         .arg(font)
         .arg(bold)
-        .current_dir(python.parent().ok_or("missing runtime directory")?)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(err)?;
+        .current_dir(python.parent().ok_or("missing runtime directory")?);
     let bytes = serde_json::to_vec(card).map_err(err)?;
-    if let Err(e) = child
-        .stdin
-        .take()
-        .ok_or("missing quiz renderer input")?
-        .write_all(&bytes)
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(err(e));
-    }
-    let result = child.wait_with_output().map_err(err)?;
+    let result = crate::bounded_tool::run_owned_tool(
+        &mut cmd,
+        std::time::Duration::from_secs(120),
+        Some(bytes),
+        16 * 1024 * 1024,
+        || false,
+    )
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => "MEDIA_TOOL_TIMEOUT",
+        std::io::ErrorKind::Interrupted => "CANCELLED",
+        _ => "QUIZ_TOOL_FAILED",
+    })?;
     if !result.status.success() {
-        return Err(format!(
-            "offline quiz renderer failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-                .chars()
-                .rev()
-                .take(500)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect::<String>()
-        ));
+        return Err("QUIZ_TOOL_FAILED".into());
     }
     let data = result.stdout;
     if !(33..=16 * 1024 * 1024).contains(&data.len())
@@ -287,7 +272,7 @@ mod tests {
         data.takeaway = Some("按规定检查后再操作。".into());
         render_quiz_card(&p, &f, &b, &a, &data).unwrap();
         assert_ne!(fs::read(&q).unwrap(), fs::read(&a).unwrap());
-        let check=Command::new(&p).args(["-I","-c","from PIL import Image, ImageChops; import sys; q=Image.open(sys.argv[1]); a=Image.open(sys.argv[2]); assert q.size==a.size==(1920,1080); d=ImageChops.difference(q,a); box=d.getbbox(); assert box and box[1]>300 and box[3]<850"]).arg(&q).arg(&a).status().unwrap();
+        let check=Command::new(&p).args(["-I","-B","-c","from PIL import Image, ImageChops; import sys; q=Image.open(sys.argv[1]); a=Image.open(sys.argv[2]); assert q.size==a.size==(1920,1080); d=ImageChops.difference(q,a); box=d.getbbox(); assert box and box[1]>300 and box[3]<850"]).arg(&q).arg(&a).status().unwrap();
         assert!(check.success());
         let too_dense = dir.join("too-dense.png");
         data.options = vec!["安全".repeat(400), "B".into()];

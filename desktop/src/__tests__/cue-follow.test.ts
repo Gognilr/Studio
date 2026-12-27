@@ -64,8 +64,10 @@ describe('cue list follows current page without taking focus', () => {
 
   it('expands clicked collapsed cue without breaking IME input', async () => {
     const { wrapper, editor } = setup();
-    // Only the active card renders a textarea; other cards are collapsed summaries
-    expect(wrapper.findAll('textarea')).toHaveLength(1);
+    // Each active card has one original and one multiline alternate. Collapsed cards have neither.
+    expect(wrapper.findAll('.cue-card.active textarea.cue-textarea')).toHaveLength(1);
+    expect(wrapper.findAll('.cue-card.active textarea.tts-input')).toHaveLength(1);
+    expect(wrapper.findAll('.cue-card.collapsed textarea')).toHaveLength(0);
     const secondCard = wrapper.findAll('.cue-card')[1]!;
     expect(secondCard.classes()).toContain('collapsed');
     await secondCard.trigger('click');
@@ -73,7 +75,7 @@ describe('cue list follows current page without taking focus', () => {
     expect(editor.selectedUnitId).toBe(editor.units[1]!.id);
     expect(editor.selectedPage).toBe(editor.units[1]!.page);
 
-    const field = wrapper.get('.cue-card.active textarea');
+    const field = wrapper.get('.cue-card.active .cue-textarea');
     const original = editor.units[0]!.narration;
     const before = editor.units[1]!.narration;
     (field.element as HTMLTextAreaElement).focus();

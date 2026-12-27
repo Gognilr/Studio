@@ -37,14 +37,14 @@ fn fixture(root: &Path) -> ExportRequest {
         unresolved_blockers: 0,
     };
     let primary_review = PrimaryReviewAttestation {
-        reviewer: "主审".into(),
+        reviewer: "TEST_ONLY".into(),
         approved: true,
         reviewed_scene_ids: plan.scene_ids.clone(),
         basis: r"本机测试依据 C:\Users\Example\private".into(),
         media_bundle_sha256: digest,
         qc_receipt_id: "qc-1".into(),
-        continuous_human_listening_performed: false,
-        continuous_motion_watch_performed: false,
+        continuous_human_listening_performed: true, // TEST_ONLY declaration, never an actual human approval
+        continuous_motion_watch_performed: true,
     };
     ExportRequest {
         bundle_name: "课程".into(),
@@ -103,6 +103,30 @@ fn empty_or_incomplete_and_duplicate_sets_are_not_deliveries() {
     fs::write(&good.source_files[0].1, []).unwrap();
     assert!(deliver_bundle(&good).is_err());
     assert!(!good.output_parent_dir.exists());
+}
+
+#[test]
+fn each_omitted_declaration_wrong_order_or_unacceptable_name_rejects_without_writing() {
+    let dir = tempdir().unwrap();
+    let good = fixture(dir.path());
+    for n in 0..8 {
+        let mut req = good.clone();
+        match n {
+            0 => req.primary_review.continuous_human_listening_performed = false,
+            1 => req.primary_review.continuous_motion_watch_performed = false,
+            2 => {
+                req.primary_review.continuous_human_listening_performed = false;
+                req.primary_review.continuous_motion_watch_performed = false;
+            }
+            3 => req.primary_review.reviewed_scene_ids.reverse(),
+            4 => req.machine_review.checked_scene_ids.reverse(),
+            5 => req.primary_review.reviewer = "字".repeat(65),
+            6 => req.primary_review.reviewer = "测试\n".into(),
+            _ => req.primary_review.reviewer = "   ".into(),
+        }
+        assert!(deliver_bundle(&req).is_err(), "case {n}");
+        assert!(!req.output_parent_dir.exists(), "case {n} wrote files");
+    }
 }
 
 #[test]

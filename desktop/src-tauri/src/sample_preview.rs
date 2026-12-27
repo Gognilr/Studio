@@ -10,6 +10,7 @@ use studio_export::{media_bundle_sha256, MediaPlan};
 use studio_media::sample_stream::{Cue, CHUNK, MAX_INLINE};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
+type InlineSample = (Arc<Vec<u8>>, String, Vec<f32>, Vec<Cue>);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SampleBody {
@@ -18,6 +19,8 @@ pub struct SampleBody {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SampleResult {
+    #[serde(default)]
+    extra_ids: Vec<String>,
     job_id: String,
     scene_ids: Vec<String>,
     duration_ms: u64,
@@ -132,13 +135,13 @@ pub(crate) async fn media_make_sample(
     let made=tokio::task::spawn_blocking(move||->Result<Entry,String>{
         let (draft,current)=handle.block_on(state_copy.store.load_verified_draft(&rev_id,rev)).map_err(|_|"请先保存当前讲稿")?;
         if current!=seq{return Err("讲稿版本已变化".into());}
-        let selected=select(&draft,&req.body.extra_ids)?.into_iter().collect::<BTreeSet<_>>();
+        let ordered=select(&draft,&req.body.extra_ids)?; let selected=ordered.iter().cloned().collect::<BTreeSet<_>>();
         let sample_root=render_worker::child(&state_copy.data_dir,"samples")?;
         let parent=render_worker::child(&sample_root,&rev_id)?;
         let job_dir=render_worker::child(&parent,&job_id)?;
-        let prepared=handle.block_on(render_inputs::prepare_selected(&state_copy,&resources,&rev_id,rev,seq,&job_dir,Some(&selected),|_,_|Ok(())))?;
+        let prepared=handle.block_on(render_inputs::prepare_selected(&state_copy,&resources,(&rev_id,rev,seq),&job_dir,Some(&selected),|_,_|Ok(())))?;
         let ids:Vec<_>=prepared.scenes.iter().map(|s|s.id.clone()).collect();
-        if ids.len()!=selected.len() || !ids.iter().all(|s|selected.contains(s)){return Err("样片语段与所选范围不一致".into());}
+        if ids!=ordered{return Err("样片语段与所选范围不一致".into());}
         let chapters: BTreeSet<_>=prepared.scenes.iter().map(|s|s.chapter).collect();
         let work=render_worker::child(&parent,&prepared.plan_sha)?;
         let output=studio_media::native_render::render_course(&work,&prepared.ffmpeg,&prepared.ffprobe,&prepared.scenes,|_|Ok(()))?;
@@ -146,7 +149,8 @@ pub(crate) async fn media_make_sample(
         let plan=MediaPlan{project_id:rev_id,revision:rev,draft_seq:seq,job_id:job_id.clone(),course_plan_sha256:prepared.plan_sha,chapter_ids:chapters.into_iter().collect(),scene_ids:ids.clone()};
         let sha=media_bundle_sha256(&plan,&output.files).map_err(|_|"样片媒体校验失败")?;
         let cues=studio_media::sample_stream::timeline(&output.srt_content,&ids,&output.review_points,output.duration_ms)?;
-        let result=SampleResult{job_id,scene_ids:ids,duration_ms:output.duration_ms};
+        let extra_ids=draft.units.iter().filter(|u|req.body.extra_ids.contains(&u.id)).map(|u|u.id.clone()).collect();
+        let result=SampleResult{job_id,scene_ids:ids,extra_ids,duration_ms:output.duration_ms};
         let manifest=serde_json::json!({"purpose":"sample_only","plan":&plan,"sample":&result,"media_sha256":&sha});
         studio_store::atomic_write(&job_dir.join("sample-manifest.json"),&serde_json::to_vec_pretty(&manifest).map_err(|_|"样片清单不可用")?).map_err(|_|"无法写入样片清单")?;
         Ok(Entry{plan,files:output.files,sha,result,cues})
@@ -184,11 +188,10 @@ pub(crate) async fn media_open_sample(
         return Ok(delivery::stale());
     };
     let job = &req.body.job_id;
-    let binding = samples
-        .entries
-        .lock()
-        .ok()
-        .and_then(|m| m.get(job).map(|e| (e.plan.course_plan_sha256.clone(), e.plan.scene_ids.clone())));
+    let binding = samples.entries.lock().ok().and_then(|m| {
+        m.get(job)
+            .map(|e| (e.plan.course_plan_sha256.clone(), e.plan.scene_ids.clone()))
+    });
     let Some((sha, scene_ids)) = binding else {
         return Ok(delivery::stale());
     };
@@ -278,9 +281,17 @@ pub(crate) async fn resume(
             cues: v.cues,
         }
     };
-    render_inputs::validate_sample_source(state, id, r, s, &entry.plan.course_plan_sha256, &entry.plan.scene_ids, true)
-        .await
-        .ok()?;
+    render_inputs::validate_sample_source(
+        state,
+        id,
+        r,
+        s,
+        &entry.plan.course_plan_sha256,
+        &entry.plan.scene_ids,
+        true,
+    )
+    .await
+    .ok()?;
     entry.path(id, r, s, &entry.plan.job_id).ok()?;
     let result = entry.result.clone();
     let mut m = samples.entries.lock().ok()?;
@@ -340,9 +351,17 @@ pub(crate) async fn media_sample_stream_info(
     else {
         return Ok(delivery::stale());
     };
-    if render_inputs::validate_sample_source(&state, id, r, s, &e.plan.course_plan_sha256, &e.plan.scene_ids, true)
-        .await
-        .is_err()
+    if render_inputs::validate_sample_source(
+        &state,
+        id,
+        r,
+        s,
+        &e.plan.course_plan_sha256,
+        &e.plan.scene_ids,
+        true,
+    )
+    .await
+    .is_err()
     {
         return Ok(delivery::stale());
     }
@@ -352,29 +371,27 @@ pub(crate) async fn media_sample_stream_info(
     let plan = e.plan.course_plan_sha256.clone();
     let scene_ids = e.plan.scene_ids.clone();
     let duration = e.result.duration_ms;
-    let handle = tokio::task::spawn_blocking(
-        move || -> Result<Option<(Arc<Vec<u8>>, String, Vec<f32>, Vec<Cue>)>, String> {
-            let p = e.path(&own, r, s, &j)?;
-            let size = std::fs::metadata(p).map_err(|_| "样片不完整")?.len();
-            if size > MAX_INLINE || duration > 14_400_000 {
-                return Ok(None);
-            }
-            let mut rd = std::fs::File::open(p).map_err(|_| "样片不可读")?;
-            use std::io::Read;
-            let mut data = Vec::with_capacity(size as usize);
-            std::io::Read::take(&mut rd, MAX_INLINE + 1)
-                .read_to_end(&mut data)
-                .map_err(|_| "样片加载失败")?;
-            if data.len() as u64 != size || size == 0 {
-                return Err("样片已变化".into());
-            }
-            let (ffmpeg, _) = studio_engine::voice::production_media_tools(&resources)?;
-            let peaks = studio_media::sample_stream::peaks(&ffmpeg, p, duration)?;
-            e.path(&own, r, s, &j)?;
-            let sha = studio_domain::sha256_hex(&data);
-            Ok(Some((Arc::new(data), sha, peaks, e.cues)))
-        },
-    )
+    let handle = tokio::task::spawn_blocking(move || -> Result<Option<InlineSample>, String> {
+        let p = e.path(&own, r, s, &j)?;
+        let size = std::fs::metadata(p).map_err(|_| "样片不完整")?.len();
+        if size > MAX_INLINE || duration > 14_400_000 {
+            return Ok(None);
+        }
+        let mut rd = std::fs::File::open(p).map_err(|_| "样片不可读")?;
+        use std::io::Read;
+        let mut data = Vec::with_capacity(size as usize);
+        std::io::Read::take(&mut rd, MAX_INLINE + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| "样片加载失败")?;
+        if data.len() as u64 != size || size == 0 {
+            return Err("样片已变化".into());
+        }
+        let (ffmpeg, _) = studio_engine::voice::production_media_tools(&resources)?;
+        let peaks = studio_media::sample_stream::peaks(&ffmpeg, p, duration)?;
+        e.path(&own, r, s, &j)?;
+        let sha = studio_domain::sha256_hex(&data);
+        Ok(Some((Arc::new(data), sha, peaks, e.cues)))
+    })
     .await
     .map_err(|_| "样片读取已中断")?;
     let (data, sha, peaks, cues) = match handle {

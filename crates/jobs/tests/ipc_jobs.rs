@@ -348,3 +348,125 @@ async fn reopened_library_interrupts_old_job_and_never_promotes_old_sql_success(
     assert_ne!(retry.0.job_id, before.job_id);
     assert_eq!(retry.0.state, "queued");
 }
+
+#[tokio::test]
+async fn s06_local_render_timing_window_survives_database_reopen() {
+    let dir = tempdir().unwrap();
+    let store = StudioStore::open(dir.path()).await.unwrap().store;
+    let draft = dummy_draft();
+    let p = store
+        .create_project(&draft.title, &draft.source_sha256, &draft)
+        .await
+        .unwrap();
+    let jobs = JobManager::new(store.clone());
+    let old = jobs
+        .start_job("s06-old", &p.id, 1, "sample")
+        .await
+        .unwrap()
+        .0;
+    let cur = jobs
+        .start_job("s06-now", &p.id, 1, "sample")
+        .await
+        .unwrap()
+        .0;
+    for i in 1..=23u32 {
+        let unit = format!("fixture-{i}");
+        let a = jobs
+            .record_event(
+                &old.job_id,
+                "render",
+                "running",
+                Some(&unit),
+                i - 1,
+                Some(24),
+                "processing_unit",
+            )
+            .await
+            .unwrap();
+        let k = if i <= 21 {
+            "unit_computed"
+        } else {
+            "unit_reused"
+        };
+        let b = jobs
+            .record_event(
+                &old.job_id,
+                "render",
+                "running",
+                Some(&unit),
+                i,
+                Some(24),
+                k,
+            )
+            .await
+            .unwrap();
+        let start = i64::from(i) * 100000;
+        let delta = if i == 17 { 9999 } else { i64::from(i) };
+        // Controlled test clock: replace the durable timestamp, no product clock hook.
+        for (e, t) in [(a, start), (b, start + delta)] {
+            sqlx::query("UPDATE events SET safe_payload=json_set(safe_payload,'$.at_ms',?1),created_at=?2 WHERE job_id=?3 AND seq=?4")
+                .bind(t).bind(format!("{t:012}")).bind(&old.job_id).bind(e.seq as i64).execute(store.pool()).await.unwrap();
+        }
+    }
+    let _ = jobs
+        .record_event(
+            &old.job_id,
+            "render",
+            "running",
+            Some("paused"),
+            23,
+            Some(24),
+            "processing_unit",
+        )
+        .await
+        .unwrap();
+    let _ = jobs
+        .record_event(
+            &old.job_id,
+            "render",
+            "paused",
+            Some("paused"),
+            23,
+            Some(24),
+            "paused_at_boundary",
+        )
+        .await
+        .unwrap();
+    let _ = jobs
+        .record_event(
+            &old.job_id,
+            "render",
+            "running",
+            Some("paused"),
+            24,
+            Some(24),
+            "unit_computed",
+        )
+        .await
+        .unwrap();
+    drop(jobs);
+    store.pool().close().await;
+    drop(store);
+    let reopened = StudioStore::open(dir.path()).await.unwrap().store;
+    let jobs = JobManager::new(reopened);
+    let want = (2..=21i64)
+        .map(|x| if x == 17 { 9999 } else { x })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        jobs.prior_render_samples(&p.id, &cur.job_id, "unit_computed")
+            .await
+            .unwrap(),
+        want
+    );
+    assert_eq!(
+        jobs.prior_render_samples(&p.id, &cur.job_id, "unit_reused")
+            .await
+            .unwrap(),
+        vec![22, 23]
+    );
+    assert!(jobs
+        .prior_render_samples("other-project", &cur.job_id, "unit_computed")
+        .await
+        .unwrap()
+        .is_empty());
+}

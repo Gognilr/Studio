@@ -28,10 +28,12 @@ fn clean_workspace(w: Option<Workspace>, draft: &DraftCourse) -> Workspace {
         last_step: "script".into(),
         teaching_style: "practical".into(),
         reviewed_ids: vec![],
+        review_bindings: BTreeMap::new(),
         model_sources: BTreeMap::new(),
         annotations: vec![],
     });
     w.reviewed_ids.clear();
+    w.review_bindings.clear();
     w.speaker_id = None;
     w.speaker_rev = None;
     w.last_step = "script".into();
@@ -182,7 +184,7 @@ pub(super) async fn rebind(
     w.slide_images.clear();
     // Change the sequence before publishing the new workspace. A crash between
     // these writes is a recoverable unreviewed draft, never previous approval.
-    let seq = match store.save_draft(&id, r, s, &draft).await {
+    let seq = match store.save_draft_context(&id, r, s, &draft, true).await {
         Ok(v) => v,
         Err(e) => {
             // This unique stage has never been attached to a workspace; a stale competing
@@ -274,8 +276,16 @@ mod tests {
         w.reviewed_ids = vec!["u1".into()];
         w.speaker_id = Some("synthetic".into());
         w.speaker_rev = Some(1);
+        assert_eq!(
+            store
+                .save_draft_context(&id, 1, 2, &draft, true)
+                .await
+                .unwrap(),
+            3
+        );
+        let w = w.bind_test_reviews(&id, 1, 3, &draft);
         assert!(matches!(
-            save_workspace(&store, scoped(&id, 1, 2, w)).await,
+            save_workspace(&store, scoped(&id, 1, 3, w)).await,
             IpcResponse::Ok { .. }
         ));
         assert!(matches!(
@@ -287,16 +297,19 @@ mod tests {
             revision: Some(2),
             draft_seq: Some(1),
             ..
-        } = fork(&store, scoped(&id, 1, 2, ForkBody {})).await
+        } = fork(&store, scoped(&id, 1, 3, ForkBody {})).await
         else {
             panic!("copy not forked")
         };
         let fresh = f.workspace.unwrap();
         assert!(fresh.reviewed_ids.is_empty() && fresh.speaker_id.is_none());
-        assert_eq!(fresh.model_sources.get("u1").map(String::as_str), Some(trace));
+        assert_eq!(
+            fresh.model_sources.get("u1").map(String::as_str),
+            Some(trace)
+        );
         assert_eq!(f.deck.unwrap().page_count, 1);
         assert_eq!(f.draft.units[0].narration, "保留这句话");
-        let old = load_workspace(&store, &id, 1, 2, &draft).unwrap();
+        let old = load_workspace(&store, &id, 1, 3, &draft).unwrap();
         assert_eq!(old.reviewed_ids, ["u1"]);
         assert_eq!(old.speaker_id.as_deref(), Some("synthetic"));
         assert!(matches!(

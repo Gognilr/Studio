@@ -36,6 +36,34 @@ fn bad() -> String {
     "交付历史不可用，已交付的文件不会因此被删除。".into()
 }
 impl StudioStore {
+    /// At most a single final filesystem rename while the current revision cannot
+    /// be changed. No media bytes are processed here. The transaction has no
+    /// writes: failure to close SQLite must not turn an already-published file into a false failure.
+    pub async fn publish_if_current(
+        &self,
+        id: &str,
+        rev: u32,
+        seq: u32,
+        publish: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        if self.is_read_only() {
+            return Err(bad());
+        }
+        let mut tx = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|_| bad())?;
+        let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects p JOIN revisions r ON p.id=r.project_id AND p.active_rev=r.rev WHERE p.id=? AND r.rev=? AND r.draft_seq=? AND p.archived_at IS NULL)")
+            .bind(id).bind(rev).bind(seq).fetch_one(&mut *tx).await.map_err(|_|bad())?;
+        if !current {
+            return Err(bad());
+        }
+        let result = publish().map_err(|_| bad());
+        drop(tx);
+        result
+    }
+
     /// Only called after the native exporter successfully commits and returns its concrete index.
     /// It is not exposed to IPC as a write command.
     pub async fn record_native_delivery(
@@ -62,6 +90,14 @@ impl StudioStore {
             .execute(&mut *tx)
             .await
             .map_err(|_| bad())?;
+        // Serialized write transaction: retrying the exact same recorded physical publication
+        // must not create another history row; same content in a different target is distinct.
+        let found:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM delivered_bundles WHERE project_id=? AND rev=? AND seq=? AND bundle_hash=? AND delivered_at=? AND payload=?)")
+            .bind(id).bind(entry.version).bind(entry.seq).bind(hash).bind(&entry.delivered_at).bind(&payload)
+            .fetch_one(&mut *tx).await.map_err(|_|bad())?;
+        if found {
+            return tx.commit().await.map_err(|_| bad());
+        }
         let res=sqlx::query("INSERT INTO delivered_bundles(project_id,rev,seq,bundle_hash,delivered_at,payload) SELECT project_id,?,?,?, ?,? FROM revisions WHERE project_id=? AND rev=? AND draft_seq>=?")
        .bind(entry.version).bind(entry.seq).bind(hash).bind(entry.delivered_at).bind(payload).bind(id).bind(entry.version).bind(entry.seq).execute(&mut *tx).await.map_err(|_|bad())?;
         if res.rows_affected() != 1 {
@@ -141,6 +177,18 @@ mod tests {
             .record_native_delivery(&id, &hash, record.clone())
             .await
             .unwrap();
+        store
+            .record_native_delivery(&id, &hash, record.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .project_delivery_records(&id, 1, 1)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         record.files = vec!["../private".into()];
         assert!(store
             .record_native_delivery(&id, &hash, record)
@@ -153,6 +201,24 @@ mod tests {
             .is_empty());
         let rev = store.fork_current_revision(&id, 1, 1).await.unwrap();
         assert_eq!(rev, 2);
+        // A staged candidate was copied when v1 was current; a new revision
+        // appeared before the final atomic rename. The previous file must survive.
+        let old = root.path().join("test-only-old");
+        let tmp = root.path().join("test-only-staged");
+        let target = root.path().join("test-only-new");
+        std::fs::write(&old, b"unchanged").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        assert!(store
+            .publish_if_current(&id, 1, 1, || std::fs::rename(&tmp, &target))
+            .await
+            .is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&old).unwrap(), b"unchanged");
+        store
+            .publish_if_current(&id, 2, 1, || std::fs::rename(&tmp, &target))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert!(store.project_delivery_records(&id, 1, 1).await.is_err());
         store.pool().close().await;
         drop(store);

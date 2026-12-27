@@ -146,7 +146,7 @@ describe('Waveform extraction, playback sync, WaveRail controls, and ProductionV
         referenceText: '参考句',
         noiseWarning: false,
         sampleDurationMs: 4000,
-        speakerRev: 1,
+        grant:{scope:'delivery',keep_playback:true,expires_unix:null},speakerRev: 1,
       }];
       session.selectedSpeakerId = 'spk-1';
 

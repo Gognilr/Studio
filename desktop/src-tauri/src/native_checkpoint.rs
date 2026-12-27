@@ -82,13 +82,24 @@ pub(crate) struct PlaybackGrant {
     speaker_id: String,
     pub(crate) revision: u32,
     source_sha: String,
+    // Old DPAPI records were deliberately playback-only.
+    #[serde(default = "legacy_playback")]
+    keep_playback: bool,
+    #[serde(default)]
+    expires_unix: Option<u64>,
+    #[serde(default)]
+    pub(crate) revoked: bool,
+}
+fn legacy_playback() -> bool {
+    true
 }
 pub(crate) fn voice_fingerprint(p: &VerifiedSpeakerProfile) -> String {
     // Reimporting the same recording with corrected reference text changes how it
     // is synthesized even if the process-local id/revision is reused after a restart.
     studio_domain::sha256_hex(
         &serde_json::to_vec(&(
-            "voice-input/v1",
+            "voice-input/v2",
+            &p.grant_id,
             &p.id,
             p.speaker_rev,
             &p.reference_audio_sha256,
@@ -97,9 +108,10 @@ pub(crate) fn voice_fingerprint(p: &VerifiedSpeakerProfile) -> String {
         .expect("string tuple writes to memory"),
     )
 }
-pub(crate) fn remember_speaker(s: &AppState, p: &VerifiedSpeakerProfile) {
-    if !s.store.is_read_only() && !p.revoked {
-        save(
+pub(crate) fn remember_speaker(s: &AppState, p: &VerifiedSpeakerProfile) -> bool {
+    !s.store.is_read_only()
+        && !p.revoked
+        && save(
             &s.data_dir,
             Kind::PlaybackGrant,
             &p.id,
@@ -107,17 +119,55 @@ pub(crate) fn remember_speaker(s: &AppState, p: &VerifiedSpeakerProfile) {
                 speaker_id: p.id.clone(),
                 revision: p.speaker_rev,
                 source_sha: voice_fingerprint(p),
+                keep_playback: p.grant.keep_playback,
+                expires_unix: p.grant.expires_unix,
+                revoked: false,
             },
-        );
-    }
+        )
+}
+pub(crate) fn retire_speaker(s: &AppState, id: &str, revision: u32) -> bool {
+    !s.store.is_read_only()
+        && save(
+            &s.data_dir,
+            Kind::PlaybackGrant,
+            id,
+            &PlaybackGrant {
+                speaker_id: id.into(),
+                revision,
+                source_sha: String::new(),
+                keep_playback: false,
+                revoked: true,
+                expires_unix: None,
+            },
+        )
 }
 pub(crate) fn remembered_voice(s: &AppState, id: &str, rev: u32) -> Option<String> {
     let v: PlaybackGrant = read(&s.data_dir, Kind::PlaybackGrant, id)?;
     (v.speaker_id == id
+        && !v.revoked
+        && v.keep_playback
+        && v.expires_unix
+            .is_none_or(|end| studio_engine::speaker::unix_now() < end)
         && v.revision == rev
         && v.source_sha.len() == 64
         && v.source_sha.bytes().all(|c| c.is_ascii_hexdigit()))
     .then_some(v.source_sha)
+}
+// Process-local explicit authorization epoch. An application restart never
+// restores synthesis or review permission from a playback-only DPAPI record.
+pub(crate) fn review_epoch(s: &AppState, p: &VerifiedSpeakerProfile) -> Result<String, String> {
+    if s.store.is_read_only() || p.revoked {
+        return Err("当前声音授权不可用于疑音复核".into());
+    }
+    static SESSION: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
+    Ok(studio_domain::sha256_hex(
+        &serde_json::to_vec(&(
+            SESSION.get_or_init(uuid::Uuid::new_v4).as_bytes(),
+            &s.data_dir,
+            p,
+        ))
+        .map_err(|_| "声音授权无效")?,
+    ))
 }
 /// Only under the known native job namespace and expected producer naming.
 pub(crate) fn relative_output(
@@ -209,7 +259,7 @@ struct SavedRender {
     machine: studio_export::MachineReview,
     frames: std::collections::BTreeMap<String, Vec<studio_media::native_render::ReviewPoint>>,
 }
-pub(crate) fn persist_render(root: &Path, r: &delivery::Render) {
+pub(crate) fn persist_render(root: &Path, r: &delivery::Render) -> bool {
     if let Some(dir) = relative_output(root, "productions", &r.plan, &r.files) {
         save(
             root,
@@ -222,7 +272,9 @@ pub(crate) fn persist_render(root: &Path, r: &delivery::Render) {
                 machine: r.machine.clone(),
                 frames: r.frames.clone(),
             },
-        );
+        )
+    } else {
+        false
     }
 }
 
@@ -327,6 +379,9 @@ pub(crate) async fn project_resume_media(
     if production.is_none() {
         production = restore_render(&state, &receipts, id, r, s).await;
     }
+    if production.is_none() {
+        production = state.jobs.latest_failed_production(id, r, s).await;
+    }
     let sample = sample_preview::resume(&state, &samples, id, r, s).await;
     Ok(IpcResponse::success(
         ResumeState { sample, production },
@@ -366,6 +421,77 @@ mod tests {
             Some("render-1")
         );
         assert!(relative_output(&root, "samples", &p, &out).is_none());
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn s05_os_sealed_playback_expiry_withdrawal_and_write_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("owned");
+        let store = StudioStore::open(&root).await.unwrap().store;
+        let state = AppState {
+            jobs: JobManager::new(store.clone()),
+            store,
+            tokens: FileRefRegistry::new(),
+            speakers: Mutex::new(SpeakerRegistry::default()),
+            credentials: Mutex::new(CredentialVault::default()),
+            data_dir: root.clone(),
+            app_root: root.clone(),
+        };
+        let mut p = VerifiedSpeakerProfile {
+            id: "s05-test".into(),
+            display_name: "TEST_ONLY".into(),
+            speaker_rev: 4,
+            operator_attested_by: "TEST_ONLY".into(),
+            reference_text: "虚构参考句".into(),
+            reference_audio_sha256: "a".repeat(64),
+            reference_duration_ms: 4000,
+            revoked: false,
+            grant_id: "a".into(),
+            grant: studio_engine::speaker::VoiceGrant {
+                scope: studio_engine::speaker::LocalUse::Delivery,
+                keep_playback: false,
+                expires_unix: None,
+            },
+        };
+        assert!(remember_speaker(&state, &p));
+        assert!(remembered_voice(&state, &p.id, 4).is_none());
+        p.grant.keep_playback = true;
+        assert!(remember_speaker(&state, &p));
+        let fp = voice_fingerprint(&p);
+        assert_eq!(remembered_voice(&state, &p.id, 4), Some(fp));
+        assert!(remembered_voice(&state, &p.id, 3).is_none());
+        assert!(state
+            .speakers
+            .lock()
+            .unwrap()
+            .verify_use(&p.id, 4, studio_engine::speaker::LocalUse::Delivery)
+            .is_err());
+        let protected = file(&root, Kind::PlaybackGrant, &p.id, false).unwrap();
+        let bytes = std::fs::read(&protected).unwrap();
+        assert!(!bytes
+            .windows(p.reference_text.len())
+            .any(|x| x == p.reference_text.as_bytes()));
+        p.grant.expires_unix = Some(1);
+        assert!(remember_speaker(&state, &p));
+        assert!(remembered_voice(&state, &p.id, 4).is_none());
+        assert!(retire_speaker(&state, &p.id, 5));
+        assert!(
+            read::<PlaybackGrant>(&root, Kind::PlaybackGrant, &p.id)
+                .unwrap()
+                .revoked
+        );
+        assert!(remembered_voice(&state, &p.id, 4).is_none());
+        // Controlled sharing violation in our own throwaway record only.
+        use std::os::windows::fs::OpenOptionsExt;
+        let denial = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&protected)
+            .unwrap();
+        assert!(!retire_speaker(&state, &p.id, 6));
+        drop(denial);
+        assert!(retire_speaker(&state, &p.id, 6));
+        state.store.pool().close().await;
     }
     #[cfg(windows)]
     #[test]

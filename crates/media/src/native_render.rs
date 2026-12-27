@@ -98,12 +98,12 @@ static TRUSTED_CACHE: OnceLock<Mutex<CacheIndex>> = OnceLock::new();
 fn cache_index() -> &'static Mutex<CacheIndex> {
     TRUSTED_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
-const CLIP_SEAL_DOMAIN: &[u8] = b"Studio-native-clip-v1";
+pub(crate) const CLIP_SEAL_DOMAIN: &[u8] = b"Studio-native-clip-v1";
 #[derive(serde::Serialize, serde::Deserialize)]
-struct ProtectedClip {
-    key: String,
-    filename: String,
-    digest: String,
+pub(crate) struct ProtectedClip {
+    pub(crate) key: String,
+    pub(crate) filename: String,
+    pub(crate) digest: String,
 }
 fn restored_clip(cache: &Path, key: &str) -> Option<(PathBuf, String)> {
     for entry in fs::read_dir(cache).ok()?.flatten().take(10_000) {
@@ -212,10 +212,8 @@ fn sha(path: &Path) -> Result<String, String> {
     Ok(hex::encode(h.finalize()))
 }
 fn go(command: &mut Command) -> Result<Output, String> {
-    let o = crate::hide_window(command)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(err)?;
+    let o =
+        crate::bounded_tool::output(command, std::time::Duration::from_secs(1800)).map_err(err)?;
     if !o.status.success() {
         return Err(format!(
             "media subprocess failed ({}): {}",
@@ -277,7 +275,7 @@ fn wav_duration(ffmpeg: &Path, ffprobe: &Path, wav: &Path) -> Result<u64, String
         return Err("narration WAV is effectively silent".into());
     }
     let ms = (duration(&p)? * 1000.0).ceil();
-    if ms < 1.0 || ms > 3_600_000.0 {
+    if !(1.0..=3_600_000.0).contains(&ms) {
         return Err("unsupported narration duration".into());
     }
     Ok(ms as u64)
@@ -358,6 +356,17 @@ fn verify(
     }
     Ok(())
 }
+#[cfg(windows)]
+fn check_windows_work_dir(dir: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    // CreateProcessW may reject an extended-length child working directory.
+    // Conservatively include the verbatim prefix, leaving room for the NUL.
+    if dir.as_os_str().encode_wide().count() >= 260 {
+        return Err("Windows 媒体工作目录过长；请将项目放入较短的本机目录后重试。".into());
+    }
+    Ok(())
+}
+
 fn fresh_dir(root: &Path) -> Result<PathBuf, String> {
     let ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -463,6 +472,14 @@ fn mux(
             .file_name()
             .and_then(|x| x.to_str())
             .ok_or("invalid generated clip alias")?;
+        let index = file
+            .strip_prefix("unit-")
+            .and_then(|f| f.strip_suffix(".mkv"));
+        if u.clip.parent() != Some(dir)
+            || !index.is_some_and(|s| s.len() == 6 && s.bytes().all(|c| c.is_ascii_digit()))
+        {
+            return Err("unexpected generated clip alias".into());
+        }
         lines.push_str(&format!(
             "file '{file}'\nduration {:.3}\n",
             u.total as f64 / 1000.0
@@ -475,7 +492,9 @@ fn mux(
         .args([
             "-nostdin", "-v", "error", "-xerror", "-f", "concat", "-safe", "1", "-i",
         ])
-        .arg(&concat);
+        // Resolve segment names against the private working directory, not
+        // against a Windows verbatim path interpreted as an FFmpeg URL.
+        .arg(concat.file_name().ok_or("missing generated concat name")?);
     if let Some(m) = metadata {
         cmd.args(["-f", "ffmetadata", "-i"]).arg(m);
     }
@@ -551,7 +570,15 @@ pub fn render_course(
     scenes: &[RenderScene],
     on_boundary: impl FnMut(usize) -> Result<(), String>,
 ) -> Result<RenderedCourse, String> {
-    render_cached(work_dir, None, ffmpeg, ffprobe, scenes, on_boundary)
+    render_cached(
+        work_dir,
+        None,
+        None,
+        RenderTools { ffmpeg, ffprobe },
+        scenes,
+        on_boundary,
+        |_, _| Ok(()),
+    )
 }
 /// Only the native worker supplies the per-project private cache directory. Outputs,
 /// signed plans and human review remain revision/sequence specific, never cached together.
@@ -563,6 +590,77 @@ pub fn render_course_with_project_cache(
     scenes: &[RenderScene],
     on_boundary: impl FnMut(usize) -> Result<(), String>,
 ) -> Result<RenderedCourse, String> {
+    render_project_course(
+        work_dir,
+        project_cache,
+        None,
+        RenderTools { ffmpeg, ffprobe },
+        scenes,
+        on_boundary,
+        |_, _| Ok(()),
+    )
+}
+/// Chapter IDs remain the only filesystem names. Only frozen draft titles are used for metadata.
+pub fn render_named_project_course(
+    work_dir: &Path,
+    project_cache: &Path,
+    titles: &BTreeMap<u32, String>,
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    scenes: &[RenderScene],
+    on_boundary: impl FnMut(usize) -> Result<(), String>,
+) -> Result<RenderedCourse, String> {
+    render_named_project_course_with_progress(
+        work_dir,
+        project_cache,
+        titles,
+        RenderTools { ffmpeg, ffprobe },
+        scenes,
+        on_boundary,
+        |_, _| Ok(()),
+    )
+}
+#[derive(Clone, Copy)]
+pub struct RenderTools<'a> {
+    pub ffmpeg: &'a Path,
+    pub ffprobe: &'a Path,
+}
+pub fn render_named_project_course_with_progress(
+    work_dir: &Path,
+    project_cache: &Path,
+    titles: &BTreeMap<u32, String>,
+    tools: RenderTools<'_>,
+    scenes: &[RenderScene],
+    on_boundary: impl FnMut(usize) -> Result<(), String>,
+    on_done: impl FnMut(usize, bool) -> Result<(), String>,
+) -> Result<RenderedCourse, String> {
+    let ids: BTreeSet<_> = scenes.iter().map(|s| s.chapter).collect();
+    if ids != titles.keys().copied().collect()
+        || titles
+            .values()
+            .any(|v| v.trim().is_empty() || v.chars().any(char::is_control))
+    {
+        return Err("invalid chapter titles for frozen render plan".into());
+    }
+    render_project_course(
+        work_dir,
+        project_cache,
+        Some(titles),
+        tools,
+        scenes,
+        on_boundary,
+        on_done,
+    )
+}
+fn render_project_course(
+    work_dir: &Path,
+    project_cache: &Path,
+    titles: Option<&BTreeMap<u32, String>>,
+    tools: RenderTools<'_>,
+    scenes: &[RenderScene],
+    on_boundary: impl FnMut(usize) -> Result<(), String>,
+    on_done: impl FnMut(usize, bool) -> Result<(), String>,
+) -> Result<RenderedCourse, String> {
     let work = makedir(work_dir)?;
     let shared = makedir(project_cache)?;
     if work.parent() != shared.parent()
@@ -571,16 +669,26 @@ pub fn render_course_with_project_cache(
     {
         return Err("invalid project cache scope".into());
     }
-    render_cached(&work, Some(&shared), ffmpeg, ffprobe, scenes, on_boundary)
+    render_cached(
+        &work,
+        Some(&shared),
+        titles,
+        tools,
+        scenes,
+        on_boundary,
+        on_done,
+    )
 }
 fn render_cached(
     work_dir: &Path,
     shared: Option<&Path>,
-    ffmpeg: &Path,
-    ffprobe: &Path,
+    titles: Option<&BTreeMap<u32, String>>,
+    tools: RenderTools<'_>,
     scenes: &[RenderScene],
     mut on_boundary: impl FnMut(usize) -> Result<(), String>,
+    mut on_done: impl FnMut(usize, bool) -> Result<(), String>,
 ) -> Result<RenderedCourse, String> {
+    let RenderTools { ffmpeg, ffprobe } = tools;
     if scenes.is_empty() {
         return Err("empty render plan".into());
     }
@@ -594,6 +702,8 @@ fn render_cached(
         path: dir.clone(),
         committed: false,
     };
+    #[cfg(windows)]
+    check_windows_work_dir(&dir)?;
     let mut seen = BTreeSet::new();
     let mut chapter_seen = BTreeSet::new();
     let mut chapter = 0;
@@ -835,6 +945,7 @@ fn render_cached(
             wav_hash: wh,
             motion_hash,
         });
+        on_done(i, reuse)?;
     }
     on_boundary(scenes.len())?;
     let mut files = vec![];
@@ -852,11 +963,25 @@ fn render_cached(
         let seq = &units[at..end];
         let name = format!("chapter-{ch}");
         let total = seq.iter().map(|u| u.total).sum::<u64>();
+        let title = titles
+            .and_then(|m| m.get(&ch))
+            .cloned()
+            .unwrap_or_else(|| format!("Chapter {ch}"));
+        let escaped: String = title
+            .chars()
+            .flat_map(|c| {
+                if ['\\', '=', ';', '#'].contains(&c) {
+                    vec!['\\', c]
+                } else {
+                    vec![c]
+                }
+            })
+            .collect();
         metadata.push_str(&format!(
-            "[CHAPTER]\nTIMEBASE=1/1000\nSTART={cursor}\nEND={}\ntitle=Chapter {ch}\n",
+            "[CHAPTER]\nTIMEBASE=1/1000\nSTART={cursor}\nEND={}\ntitle={escaped}\n",
             cursor + total
         ));
-        list.push(json!({"chapter":ch,"start_ms":cursor,"duration_ms":total,"file":format!("{name}.mp4")}));
+        list.push(json!({"chapter":ch,"title":title,"start_ms":cursor,"duration_ms":total,"file":format!("{name}.mp4")}));
         files.push(mux(&ffmpeg, &ffprobe, &dir, seq, &name, None, 0)?);
         let sn = format!("{name}.srt");
         let path = dir.join(&sn);
@@ -897,6 +1022,18 @@ fn render_cached(
         .find(|(name, _)| name == "course.mp4")
         .ok_or("missing full video")?;
     let duration_ms = (duration(&probe(&ffprobe, &full.1)?)? * 1000.0).round() as u64;
+    if let Some(titles) = titles {
+        let actual = probe(&ffprobe, &full.1)?;
+        let chapters = actual["chapters"]
+            .as_array()
+            .ok_or("missing chapter metadata")?;
+        for (row, ch) in list.iter().zip(chapters) {
+            let id = row["chapter"].as_u64().ok_or("missing chapter id")? as u32;
+            if ch["tags"]["title"].as_str() != titles.get(&id).map(String::as_str) {
+                return Err("published chapter title differs from frozen draft".into());
+            }
+        }
+    }
     let mut review_points = BTreeMap::new();
     let mut cursor = 0u64;
     for u in &units {
@@ -995,6 +1132,73 @@ mod tests {
             pause_ms: 200,
             thinking_ms: 400,
         }
+    }
+    #[test]
+    #[ignore = "needs real offline FFmpeg/ffprobe"]
+    fn s07_named_chapters_survive_mux_and_have_local_and_full_subtitles() {
+        let f = PathBuf::from(
+            std::env::var_os("STUDIO_TEST_FFMPEG").unwrap_or_else(|| "/usr/bin/ffmpeg".into()),
+        );
+        let p = PathBuf::from(
+            std::env::var_os("STUDIO_TEST_FFPROBE").unwrap_or_else(|| "/usr/bin/ffprobe".into()),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let r = tmp.path();
+        let mut a = fixture(&f, r, "a", "red", 440);
+        let mut b = fixture(&f, r, "b", "blue", 660);
+        a.thinking_ms = 6000;
+        b.chapter = 2;
+        let titles = BTreeMap::from([(1, "核对：第一章".into()), (2, "记录;#=\\案例".into())]);
+        let mut completion = Vec::new();
+        let out = render_named_project_course_with_progress(
+            &r.join("render"),
+            &r.join("shared-unit-assets"),
+            &titles,
+            RenderTools {
+                ffmpeg: &f,
+                ffprobe: &p,
+            },
+            &[a, b],
+            |_| Ok(()),
+            |idx, reused| {
+                completion.push((idx, reused));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(completion, vec![(0, false), (1, false)]);
+        let file = |n: &str| out.files.iter().find(|x| x.0 == n).unwrap().1.clone();
+        let info = probe(&p, &file("course.mp4")).unwrap();
+        assert_eq!(info["chapters"][0]["tags"]["title"], titles[&1]);
+        assert_eq!(info["chapters"][1]["tags"]["title"], titles[&2]);
+        assert_eq!(
+            info["chapters"][1]["start_time"]
+                .as_str()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap(),
+            6.6
+        );
+        assert!(fs::read_to_string(file("chapter-2.srt"))
+            .unwrap()
+            .contains("00:00:00,000"));
+        assert!(out.srt_content.contains("00:00:06,600"));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn long_windows_work_dir_is_refused_before_media_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert!(check_windows_work_dir(&root).is_ok());
+        let long = root
+            .join("深".repeat(95))
+            .join("层".repeat(95))
+            .join("长".repeat(95));
+        fs::create_dir_all(&long).unwrap();
+        let actual = long.canonicalize().unwrap();
+        assert!(check_windows_work_dir(&actual)
+            .unwrap_err()
+            .contains("较短"));
     }
     #[test]
     fn rejects_invalid_asr_cues() {
@@ -1109,6 +1313,7 @@ mod tests {
         );
         let root = fresh_dir(&std::env::temp_dir()).unwrap();
         let mut a = fixture(&f, &root, "a", "red", 440);
+        a.thinking_ms = 6000;
         let mut b = fixture(&f, &root, "b", "blue", 880);
         b.chapter = 2;
         let mut boundaries = vec![];
@@ -1119,12 +1324,21 @@ mod tests {
         .unwrap();
         assert_eq!(boundaries, [0, 1, 2]);
         assert_eq!(out.files.len(), 6);
-        assert_eq!(out.duration_ms, 2000);
+        assert_eq!(out.duration_ms, 7600);
+        assert!(out.srt_content.contains("00:00:00,600 --> 00:00:06,600"));
         assert_eq!(out.present_wav_unit_ids, ["a", "b"]);
-        assert!(out.srt_content.contains("00:00:01,000 --> 00:00:01,400"));
+        assert!(out.srt_content.contains("00:00:06,600 --> 00:00:07,000"));
         let full = &out.files.iter().find(|f| f.0 == "course.mp4").unwrap().1;
         let info = probe(&p, full).unwrap();
         assert_eq!(info["chapters"].as_array().unwrap().len(), 2);
+        if let Some(dir) = std::env::var_os("STUDIO_S02_EVIDENCE") {
+            let dir = PathBuf::from(dir).join("two-chapters");
+            fs::create_dir(&dir).unwrap();
+            for (name, path) in &out.files {
+                fs::copy(path, dir.join(Path::new(name).file_name().unwrap())).unwrap();
+            }
+            fs::write(dir.join("probe.json"), info.to_string()).unwrap();
+        }
         let cache = root.join("work/native-unit-cache");
         let files_per_clip = if crate::protected_cache::seal(CLIP_SEAL_DOMAIN, b"test").is_some() {
             3

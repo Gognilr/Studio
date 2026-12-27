@@ -1,5 +1,7 @@
 //! Local-only speech entry point. The caller supplies text and an in-memory
 //! authorization revision, never a command, profile file, output path or a receipt.
+#[path = "voice_review.rs"]
+pub mod voice_review;
 use crate::{
     registry::sha256_hex, run_managed_command, speaker::ActiveVoice, ManagedCommand, RunnerError,
     RunnerOptions, SpeakerRegistry,
@@ -15,10 +17,13 @@ use std::{
 };
 use studio_media::{
     audio_export::{decode_pcm16, mono_wave, EngineAudioReport},
-    speech::{plan_offline_units, OfflineUnit},
+    speech::{plan_course_text, plan_offline_units, OfflineUnit},
     verify_standalone_audio, AudioExportInput, AudioExportReceipt,
 };
 use tempfile::Builder;
+
+#[path = "delivery_retry.rs"]
+mod delivery_retry;
 
 #[path = "preview_worker.rs"]
 mod preview_worker;
@@ -38,9 +43,9 @@ const IO: &str = "离线配音工作目录不可用，请检查本机磁盘、�
 const PINNED: &[(&str, &str)] = &[
     (PYTHON,"10d845f50a2af64e3500bb2fcb348b5bc98a75d8ddada63e45ba1da6a1fc79d1"),
     ("runtime/python/python312.dll","c19758a4dfccc35b5f4da513945dfab85e70bed8cdbf4bc25587662fa7f457d2"),
-    (CLI,"eeac367190bac2dbf440481e1d61fef7b9e7a6f00a6955757f1dbeba7db74972"),
-    ("app/speech_engine.py","cad040c762db04c19ca051556e44d03bfacb7ad19dfde09594f05822ff0d2801"),
-    (GUARD,"ddbddffcadcd3cdd37080aecfe24f598736c8b4fae5ac8486d90b594a9e16da2"),
+    (CLI,"b34ba1936ba17b81c8f1d27b99cd25d5375114e213adae42cf315264d9113107"),
+    ("app/speech_engine.py","e5b49717bab5f7dde903ce1d7404ee6ca06101b891389153b643173abdeca5f6"),
+    (GUARD,"a34d4e44a8c88495481c21e7da2978511c4af052bc09c4b16fce3eeb58cb6bf7"),
     ("runtime/ffmpeg/bin/ffmpeg.exe","09948d4cdd0650da6ff5a87577469f2a218dc2615ae379f8f734d24c49de0f73"),
     ("runtime/ffmpeg/bin/ffprobe.exe","a6618e99bb58869ded3c6f37b53aa1a8d701c3591dbb7b5b317d47369c112be2"),
     ("runtime/GPT-SoVITS/GPT_SoVITS/TTS_infer_pack/TTS.py","cdc51d91d13649274f1d75b81566239e82660053140627a2d5454b5945d07161"),
@@ -78,10 +83,13 @@ impl VerifiedPins {
                 }
             }
         }
+        if !self.files.is_empty() {
+            crate::runtime_inventory::verify(root)?;
+        }
         Ok(())
     }
 }
-fn runtime_root(resources: &Path) -> Result<PathBuf, String> {
+pub fn runtime_root(resources: &Path) -> Result<PathBuf, String> {
     pinned_runtime(resources).map(|(root, _)| root)
 }
 fn pinned_runtime(resources: &Path) -> Result<(PathBuf, VerifiedPins), String> {
@@ -127,6 +135,7 @@ fn pinned_runtime(resources: &Path) -> Result<(PathBuf, VerifiedPins), String> {
                 same_file::Handle::from_file(file).map_err(|_| missing())?,
             ));
         }
+        crate::runtime_inventory::verify(&root)?;
         return Ok((root, VerifiedPins { files }));
     }
     Err("未安装 TrainingVoiceOffline 离线配音引擎。".into())
@@ -206,7 +215,7 @@ pub struct VoiceRequest<'a> {
     pub mode: VoiceMode,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PublishedAudio {
     #[serde(flatten)]
     pub receipt: AudioExportReceipt,
@@ -214,6 +223,146 @@ pub struct PublishedAudio {
     pub speaker_rev: u32,
     pub output_dir: PathBuf,
     verified: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DraftSegment {
+    pub id: String,
+    pub original: String,
+    pub reading: String,
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub pcm_sha256: String,
+}
+pub struct PreparedAudio {
+    pub segments: Vec<DraftSegment>,
+    pub receipt: PublishedAudio,
+    wav: Vec<Vec<u8>>,
+    mp3: Vec<Vec<u8>>,
+}
+impl PreparedAudio {
+    fn from_run(
+        dir: &Path,
+        mut receipt: PublishedAudio,
+        units: &[OfflineUnit],
+        ends: &[u64],
+    ) -> Result<Self, String> {
+        if units.len() != ends.len() || ends.is_empty() {
+            return Err(BAD_RECEIPT.into());
+        }
+        let mut start = 0;
+        let mut segments = Vec::new();
+        for (u, end) in units.iter().zip(ends) {
+            if *end <= start {
+                return Err(BAD_RECEIPT.into());
+            }
+            segments.push(DraftSegment {
+                id: u.id.clone(),
+                original: u.narration.clone(),
+                reading: u.tts_input.clone(),
+                start_frame: start,
+                end_frame: *end,
+                pcm_sha256: String::new(),
+            });
+            start = *end;
+        }
+        let wav = fs::read(dir.join("完整配音.wav")).map_err(|_| IO)?;
+        let mp3 = fs::read(dir.join("完整配音.mp3")).map_err(|_| IO)?;
+        let pcm = decode_pcm16(&wav).map_err(|_| BAD_RECEIPT)?;
+        if pcm.rate != 48000 || pcm.frames != start || pcm.channels != 1 {
+            return Err(BAD_RECEIPT.into());
+        }
+        for s in &mut segments {
+            let bytes = pcm
+                .data
+                .get((2 * s.start_frame) as usize..(2 * s.end_frame) as usize)
+                .ok_or(BAD_RECEIPT)?;
+            s.pcm_sha256 = sha256_hex(bytes);
+        }
+        let pack = |b: &[u8]| {
+            b.chunks(1024 * 1024)
+                .map(|chunk| {
+                    studio_media::protected_cache::seal(b"Studio.S08.staged.v1", chunk)
+                        .ok_or_else(|| IO.to_string())
+                })
+                .collect::<Result<Vec<_>, String>>()
+        };
+        receipt.output_dir = PathBuf::new();
+        Ok(Self {
+            segments,
+            receipt,
+            wav: pack(&wav)?,
+            mp3: pack(&mp3)?,
+        })
+    }
+    fn unpack(&self, chunks: &[Vec<u8>], expect: &str) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        for chunk in chunks {
+            out.extend(
+                studio_media::protected_cache::open(b"Studio.S08.staged.v1", chunk)
+                    .ok_or(BAD_RECEIPT)?,
+            );
+        }
+        if sha256_hex(&out) != expect {
+            return Err(BAD_RECEIPT.into());
+        }
+        Ok(out)
+    }
+    pub fn segment_wav(&self, id: &str) -> Result<Vec<u8>, String> {
+        let s = self
+            .segments
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or(BAD_RECEIPT)?;
+        let wav = self.unpack(&self.wav, &self.receipt.receipt.audio_sha256)?;
+        let pcm = decode_pcm16(&wav).map_err(|_| BAD_RECEIPT)?;
+        let span = pcm
+            .data
+            .get((2 * s.start_frame) as usize..(2 * s.end_frame) as usize)
+            .ok_or(BAD_RECEIPT)?;
+        mono_wave(pcm.rate, span).map_err(|_| BAD_RECEIPT.to_string())
+    }
+    pub fn publish(&self, data: &Path, script: &str) -> Result<PublishedAudio, String> {
+        if sha256_hex(script.as_bytes()) != self.receipt.receipt.script_sha256 {
+            return Err(BAD_RECEIPT.into());
+        }
+        let wav = self.unpack(&self.wav, &self.receipt.receipt.audio_sha256)?;
+        let mp3 = self.unpack(&self.mp3, &self.receipt.receipt.mp3_sha256)?;
+        let parent = data.join("audio-exports");
+        fs::create_dir_all(&parent).map_err(|_| IO)?;
+        if parent.canonicalize().map_err(|_| IO)?
+            != data.canonicalize().map_err(|_| IO)?.join("audio-exports")
+        {
+            return Err(IO.into());
+        }
+        let temp = Builder::new()
+            .prefix(".pending-")
+            .tempdir_in(&parent)
+            .map_err(|_| IO)?;
+        let target = parent.join(format!(
+            "Studio-Audio-{}",
+            temp.path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(".pending-"))
+                .ok_or(IO)?
+        ));
+        let mut receipt = self.receipt.clone();
+        receipt.output_dir = target.clone();
+        for (name, bytes) in [
+            ("完整配音.wav", wav.as_slice()),
+            ("完整配音.mp3", mp3.as_slice()),
+            ("讲稿.txt", script.as_bytes()),
+        ] {
+            fs::write(temp.path().join(name), bytes).map_err(|_| IO)?;
+            if sha256_hex(&fs::read(temp.path().join(name)).map_err(|_| IO)?) != sha256_hex(bytes) {
+                return Err(IO.into());
+            }
+        }
+        write_json(&temp.path().join("配音回执.json"), &receipt)?;
+        fs::rename(temp.path(), &target).map_err(|_| IO)?;
+        Ok(receipt)
+    }
 }
 
 /// Timing supplied only by the checked offline ASR receipt, relative to the
@@ -232,13 +381,14 @@ pub enum VoiceOutput {
         cues: Vec<AlignedCue>,
         char_times_ms: Vec<u64>,
         duration_ms: u64,
+        review_id: Option<String>,
     },
     Preview {
         wav: Vec<u8>,
         duration_ms: u64,
         needs_review: bool,
     },
-    Standalone(PublishedAudio),
+    Standalone(PreparedAudio),
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
@@ -278,6 +428,15 @@ struct Session<'a> {
     voice: &'a ActiveVoice,
 }
 
+// Opt-in local timing. No paths, speech, speaker IDs, hashes or command arguments.
+fn perf_event(stage: &'static str, start: std::time::Instant, ok: bool, units: usize) {
+    if std::env::var_os("STUDIO_S12_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!(
+            "STUDIO_PERF {}",
+            json!({"v":1,"stage":stage,"elapsed_us":start.elapsed().as_micros().min(u64::MAX as u128) as u64,"ok":ok,"units":units})
+        );
+    }
+}
 impl Session<'_> {
     async fn run(&self, stage: ManagedCommand) -> Result<String, String> {
         use ManagedCommand::*;
@@ -337,6 +496,7 @@ impl Session<'_> {
         if *self.voice.cancellation.borrow() {
             return Err(REVOKED.into());
         }
+        let start = std::time::Instant::now();
         let result = run_managed_command(
             RunnerOptions {
                 command: stage,
@@ -349,12 +509,30 @@ impl Session<'_> {
             },
             Some(self.voice.cancellation.clone()),
         )
-        .await
-        .map_err(|e| match e {
+        .await;
+        perf_event(
+            match stage {
+                AudioSelftest => "selftest",
+                VoiceEnrol => "enrol",
+                VoiceGenerate => "synthesis_and_whisper",
+                VoiceReceiptGuard => "receipt_guard",
+                VoiceExport => "export_decode",
+                _ => "other",
+            },
+            start,
+            result.is_ok(),
+            0,
+        );
+        let result = result.map_err(|e| match e {
             RunnerError::Cancelled => REVOKED.to_string(),
-            RunnerError::Timeout(_) => format!("离线配音「{name}」超时，请缩短讲稿后重试。"),
+            RunnerError::Timeout(_) => {
+                format!("离线配音「{name}」超时，请缩短讲稿后重试。 [MEDIA_TOOL_TIMEOUT]")
+            }
             // Engine tracebacks can contain the recording text, transcript or private paths.
-            _ => format!("离线配音「{name}」失败，请核对本机 CPU 模型、运行依赖与目录权限。"),
+            other => format!(
+                "离线配音「{name}」失败，请核对本机 CPU 模型、运行依赖与目录权限。 [{}]",
+                other.diagnostic_code()
+            ),
         })?;
         if *self.voice.cancellation.borrow() {
             return Err(REVOKED.into());
@@ -422,8 +600,10 @@ struct CheckedUnits {
     rate: u32,
     needs_review: bool,
     export_frames: u64,
+    ends: Vec<u64>,
     cues: Vec<AlignedCue>,
     char_times_ms: Vec<u64>,
+    review: Vec<voice_review::Captured>,
 }
 
 /// Validate ASR timing against the original PCM samples (not a reported
@@ -514,14 +694,17 @@ fn check_units(
     speaker_id: &str,
     preview: bool,
     precise: bool,
+    allow_review: bool,
 ) -> Result<CheckedUnits, String> {
     let mut checked = CheckedUnits {
         samples: Vec::new(),
         rate: 0,
         needs_review: false,
         export_frames: 0,
+        ends: Vec::new(),
         cues: Vec::new(),
         char_times_ms: Vec::new(),
+        review: Vec::new(),
     };
     for u in units {
         let id = &u.id;
@@ -549,15 +732,22 @@ fn check_units(
             .as_bool()
             .ok_or(BAD_RECEIPT)?;
         if needs_review && (!preview || precise) {
-            return Err(format!(
-                "第 {id} 段转写与读音不一致，需核对讲稿或词表后重新生成，未导出。"
-            ));
+            if precise && allow_review {
+                checked
+                    .review
+                    .push(voice_review::capture(out, u, &subtitle, &audio)?);
+            } else {
+                return Err(format!(
+                    "第 {id} 段转写与读音不一致，需核对讲稿或词表后重新生成，未导出。"
+                ));
+            }
         }
         checked.needs_review |= needs_review;
         checked.rate = pcm.rate;
         // scipy.signal.resample_poly produces ceil(in_frames * up / down) frames.
         checked.export_frames += (pcm.frames * 48_000).div_ceil(u64::from(pcm.rate))
             + (u.pause_after * 48_000.0).round() as u64;
+        checked.ends.push(checked.export_frames);
         if precise {
             let offset_frames = checked.samples.len() as u64 / 2;
             let (cues, times) = aligned_cues(&subtitle, &u.narration, &pcm, offset_frames)
@@ -654,7 +844,88 @@ pub async fn synthesize(
     registry: &Mutex<SpeakerRegistry>,
     request: VoiceRequest<'_>,
 ) -> Result<VoiceOutput, String> {
-    synthesize_controlled(resources, data, registry, request, None).await
+    synthesize_controlled(resources, data, registry, request, None, None, None).await
+}
+
+pub fn standalone_plan(
+    script: &str,
+    glossary: &str,
+    readings: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Vec<OfflineUnit>, String> {
+    if script.trim().is_empty() || script.contains('\0') || script.chars().count() > 30000 {
+        return Err("请提供 1 至 30000 字的有效原稿。".into());
+    }
+    let mut units = Vec::new();
+    for line in script.split(['\r', '\n']).filter(|s| !s.trim().is_empty()) {
+        for mut u in plan_offline_units(line, glossary, 1.)? {
+            if units.len() >= 500 {
+                return Err("超过 500 个语段，请分次制作。".into());
+            }
+            u.id = format!("u{:04}", units.len() + 1);
+            u.pause_after = 0.4;
+            if let Some(alt) = readings.and_then(|r| r.get(&u.id)) {
+                let pair = plan_course_text(&u.narration, alt, glossary, 1.)?;
+                if pair.units.len() != 1 {
+                    return Err("本句替读须能精确对应原句。".into());
+                }
+                u.tts_input = pair.units[0].tts_input.clone();
+            }
+            units.push(u);
+        }
+    }
+    if let Some(map) = readings {
+        if map.keys().any(|k| !units.iter().any(|u| &u.id == k)) {
+            return Err("替读不属于当前讲稿。".into());
+        }
+    }
+    if let Some(last) = units.last_mut() {
+        last.pause_after = 0.;
+    }
+    Ok(units)
+}
+pub async fn synthesize_standalone(
+    resources: &Path,
+    data: &Path,
+    registry: &Mutex<SpeakerRegistry>,
+    request: VoiceRequest<'_>,
+    readings: &std::collections::BTreeMap<String, String>,
+) -> Result<VoiceOutput, String> {
+    if !matches!(request.mode, VoiceMode::Standalone) {
+        return Err(BAD_RECEIPT.into());
+    }
+    synthesize_controlled(
+        resources,
+        data,
+        registry,
+        request,
+        None,
+        None,
+        Some(readings),
+    )
+    .await
+}
+
+/// The course audition uses the same text plan, but never grants a production receipt.
+pub async fn synthesize_course_audition(
+    resources: &Path,
+    data: &Path,
+    registry: &Mutex<SpeakerRegistry>,
+    request: VoiceRequest<'_>,
+    original: &str,
+) -> Result<VoiceOutput, String> {
+    if !matches!(request.mode, VoiceMode::Preview) {
+        return Err("试听不能作为交付".into());
+    }
+    synthesize_controlled(
+        resources,
+        data,
+        registry,
+        request,
+        None,
+        Some(original),
+        None,
+    )
+    .await
 }
 
 pub struct CourseVoiceControls<'a> {
@@ -664,6 +935,7 @@ pub struct CourseVoiceControls<'a> {
     pub seed: u32,
     pub critical_phrases: &'a [String],
     pub protected_terms: &'a [String],
+    pub review_binding: Option<&'a voice_review::ReviewBinding>,
 }
 
 /// Course units use the same pinned offline engine and receipt verification as
@@ -682,12 +954,23 @@ pub async fn synthesize_course_unit(
     {
         return Err("课程语音参数无效".into());
     }
-    synthesize_controlled(resources, data, registry, request, Some(controls)).await
+    synthesize_controlled(
+        resources,
+        data,
+        registry,
+        request,
+        Some(controls),
+        None,
+        None,
+    )
+    .await
 }
 
 const COURSE_SEAL_DOMAIN: &[u8] = b"Studio-current-course-voice-v1";
 #[derive(serde::Serialize, serde::Deserialize)]
 struct VoiceReceipt {
+    #[serde(default)]
+    cleanup_binding: Option<(String, String)>,
     key: String,
     wav_sha256: String,
     cues: Vec<AlignedCue>,
@@ -706,7 +989,10 @@ fn course_cache_key(
     }
     Ok(sha256_hex(
         &serde_json::to_vec(&(
-            "studio-course-voice-v1",
+            (
+                "studio-course-voice-v4/bounded-asr-counts",
+                crate::runtime_inventory::version_key(),
+            ),
             PINNED,
             controls.cache_scope,
             controls.subtitle_text,
@@ -717,7 +1003,12 @@ fn course_cache_key(
             controls.seed,
             controls.critical_phrases,
             controls.protected_terms,
-            &voice.profile.reference_audio_sha256,
+            (
+                &voice.profile.id,
+                voice.profile.speaker_rev,
+                &voice.profile.grant_id,
+                &voice.profile.reference_audio_sha256,
+            ),
             &voice.profile.reference_text,
         ))
         .map_err(|_| BAD_RECEIPT)?,
@@ -734,6 +1025,43 @@ fn voice_cache_root(data: &Path, create: bool) -> Option<PathBuf> {
         }
     }
     (root.is_dir() && root.canonicalize().ok().as_ref() == Some(&root)).then_some(root)
+}
+/// No new voice grant is acquired. Historical output paths are never enumerated.
+pub fn clean_revoked_generated_voice(
+    data: &Path,
+    project: &str,
+    revoked: &std::collections::BTreeSet<String>,
+    days: u32,
+    token: Option<&str>,
+) -> Result<studio_media::clip_cleanup::CleanupResult, String> {
+    let _busy = VOICE_BUSY
+        .try_lock()
+        .map_err(|_| "WORKER_BUSY".to_string())?;
+    let Some(root) = voice_cache_root(data, false) else {
+        if token.is_some()
+            || data
+                .join("protected-course-voice")
+                .symlink_metadata()
+                .is_ok()
+        {
+            return Err("CACHE_ROOT_UNAVAILABLE".into());
+        }
+        return Ok(Default::default());
+    };
+    let p = sha256_hex(project.as_bytes());
+    studio_media::clip_cleanup::managed_voice_pairs(&root, days, token, |raw, name| {
+        let b = studio_media::protected_cache::open(COURSE_SEAL_DOMAIN, raw)?;
+        let r: VoiceReceipt = serde_json::from_slice(&b).ok()?;
+        let (project, grant) = r.cleanup_binding?;
+        (r.key.len() == 64
+            && r.key.bytes().all(|x| x.is_ascii_hexdigit())
+            && name.starts_with(&r.key)
+            && name.len() > 64
+            && project == p
+            && revoked.contains(&grant)
+            && r.wav_sha256.len() == 64)
+            .then_some(r.wav_sha256)
+    })
 }
 fn parse_cached_voice(
     r: VoiceReceipt,
@@ -752,7 +1080,7 @@ fn parse_cached_voice(
             .iter()
             .map(|c| c.text.replace('\n', ""))
             .collect::<String>()
-            != narration
+            != narration.replace(['\n', '\r'], "")
         || r.cues
             .iter()
             .any(|c| c.end_ms <= c.start_ms || c.end_ms > duration)
@@ -769,49 +1097,127 @@ fn parse_cached_voice(
         cues: r.cues,
         char_times_ms: r.char_times_ms,
         duration_ms: r.duration_ms,
+        review_id: None,
     })
 }
-fn load_course_voice(data: &Path, key: &str, narration: &str) -> Option<VoiceOutput> {
+// A hint can only save directory enumeration. It is never a grant, a signature,
+// or evidence that the selected WAV still matches its authenticated receipt.
+const COURSE_HINT_DOMAIN: &[u8] = b"studio.course.cache-hint.v1";
+fn cache_hint_dir(root: &Path, create: bool) -> Option<PathBuf> {
+    let d = root.join(".index-v1");
+    if create && !d.exists() {
+        let _ = fs::create_dir(&d);
+    }
+    (d.is_dir() && d.canonicalize().ok().as_ref() == Some(&d)).then_some(d)
+}
+fn valid_index_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|x| x.is_ascii_hexdigit())
+}
+fn indexed() -> bool {
+    std::env::var_os("STUDIO_S12_COURSE_INDEX").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+fn save_course_hint(root: &Path, key: &str, path: &Path) -> Option<()> {
+    if !valid_index_key(key) {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    if !name.starts_with(key)
+        || name.len() > 120
+        || !name.bytes().all(|x| x.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let d = cache_hint_dir(root, true)?;
+    let protected = studio_media::protected_cache::seal(COURSE_HINT_DOMAIN, name.as_bytes())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&d).ok()?;
+    std::io::Write::write_all(&mut tmp, &protected).ok()?;
+    tmp.persist(d.join(key)).ok()?;
+    Some(())
+}
+fn load_course_hint(root: &Path, key: &str) -> Option<PathBuf> {
+    if !valid_index_key(key) {
+        return None;
+    }
+    let d = cache_hint_dir(root, false)?;
+    let protected = read_output(&d, key, 4096).ok()?;
+    let bytes = studio_media::protected_cache::open(COURSE_HINT_DOMAIN, &protected)?;
+    let name = std::str::from_utf8(&bytes).ok()?;
+    (name.len() > key.len()
+        && name.len() <= 120
+        && name.starts_with(key)
+        && name.bytes().all(|x| x.is_ascii_alphanumeric()))
+    .then(|| root.join(name))
+}
+fn validated_course_entry(path: &Path, key: &str, narration: &str) -> Option<VoiceOutput> {
+    if !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path) {
+        return None;
+    }
+    let protected = read_output(path, "voice.protected", 8 * MIB).ok()?;
+    let bytes = studio_media::protected_cache::open(COURSE_SEAL_DOMAIN, &protected)?;
+    let receipt = serde_json::from_slice::<VoiceReceipt>(&bytes).ok()?;
+    if receipt.key != key {
+        return None;
+    }
+    parse_cached_voice(
+        receipt,
+        read_output(path, "voice.wav", 32 * MIB).ok()?,
+        key,
+        narration,
+    )
+}
+fn lookup_course_voice(
+    data: &Path,
+    key: &str,
+    narration: &str,
+    use_index: bool,
+    count: &mut usize,
+) -> Option<VoiceOutput> {
     let root = voice_cache_root(data, false)?;
-    for entry in fs::read_dir(&root).ok()?.flatten().take(10000) {
-        let path = entry.path();
-        if !entry.file_name().to_string_lossy().starts_with(key)
-            || !path.is_dir()
-            || path.canonicalize().ok().as_ref() != Some(&path)
+    if use_index {
+        if let Some(hit) =
+            load_course_hint(&root, key).and_then(|p| validated_course_entry(&p, key, narration))
         {
+            return Some(hit);
+        }
+    }
+    // The legacy 10,000-entry cap made valid candidates beyond that position invisible.
+    for entry in fs::read_dir(&root).ok()?.flatten() {
+        *count += 1;
+        if !entry.file_name().to_string_lossy().starts_with(key) {
             continue;
         }
-        let Some(b) = studio_media::protected_cache::read_bounded(
-            &path.join("voice.protected"),
-            8 * MIB as u64,
-        )
-        .and_then(|b| studio_media::protected_cache::open(COURSE_SEAL_DOMAIN, &b)) else {
-            continue;
-        };
-        let Ok(r) = serde_json::from_slice::<VoiceReceipt>(&b) else {
-            continue;
-        };
-        let Ok(wav) = read_output(&path, "voice.wav", 32 * MIB) else {
-            continue;
-        };
-        if let Some(v) = parse_cached_voice(r, wav, key, narration) {
+        let path = entry.path();
+        if let Some(v) = validated_course_entry(&path, key, narration) {
+            if use_index {
+                let _ = save_course_hint(&root, key, &path);
+            }
             return Some(v);
         }
     }
     None
 }
-fn save_course_voice(data: &Path, key: &str, result: &VoiceOutput) {
+fn load_course_voice(data: &Path, key: &str, narration: &str) -> Option<VoiceOutput> {
+    lookup_course_voice(data, key, narration, indexed(), &mut 0)
+}
+fn save_course_voice(
+    data: &Path,
+    key: &str,
+    result: &VoiceOutput,
+    cleanup_binding: Option<(String, String)>,
+) {
     let VoiceOutput::Course {
         wav,
         wav_sha256,
         cues,
         char_times_ms,
         duration_ms,
+        review_id: None,
     } = result
     else {
         return;
     };
     let receipt = VoiceReceipt {
+        cleanup_binding,
         key: key.into(),
         wav_sha256: wav_sha256.clone(),
         cues: cues.clone(),
@@ -827,7 +1233,7 @@ fn save_course_voice(data: &Path, key: &str, result: &VoiceOutput) {
     let Some(root) = voice_cache_root(data, true) else {
         return;
     };
-    let Ok(dir) = Builder::new().prefix(key).tempdir_in(root) else {
+    let Ok(dir) = Builder::new().prefix(key).tempdir_in(&root) else {
         return;
     };
     let write = |name: &str, content: &[u8]| -> std::io::Result<()> {
@@ -840,7 +1246,10 @@ fn save_course_voice(data: &Path, key: &str, result: &VoiceOutput) {
         file.sync_all()
     };
     if write("voice.wav", wav).is_ok() && write("voice.protected", &protected).is_ok() {
-        let _ = dir.keep();
+        let entry = dir.keep();
+        if indexed() {
+            let _ = save_course_hint(&root, key, &entry);
+        }
     }
 }
 
@@ -850,62 +1259,112 @@ async fn synthesize_controlled(
     registry: &Mutex<SpeakerRegistry>,
     request: VoiceRequest<'_>,
     controls: Option<CourseVoiceControls<'_>>,
+    audition_source: Option<&str>,
+    standalone_readings: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<VoiceOutput, String> {
-    let _guard = VOICE_BUSY
-        .try_lock()
-        .map_err(|_| "本机已有配音任务运行，请稍后重试。")?;
-    let mut units = plan_offline_units(request.script, request.glossary, request.speed)?;
+    let _guard = VOICE_BUSY.lock().await; // FIFO; a dropped waiting future never takes the lane.
     let precise = controls.is_some();
-    if let Some(controls) = controls.as_ref() {
-        if controls.subtitle_text.trim().is_empty()
-            || controls.subtitle_text.contains(['\n', '\r', '\0'])
-        {
-            return Err("原稿字幕包含空文本或换行，请拆成独立课程语段".into());
+    let course_plan = controls
+        .as_ref()
+        .map(|c| c.subtitle_text)
+        .or(audition_source)
+        .map(|source| plan_course_text(source, request.script, request.glossary, request.speed))
+        .transpose()?;
+    let units = match &course_plan {
+        Some(plan) => plan.units.clone(),
+        None if matches!(request.mode, VoiceMode::Standalone) => {
+            standalone_plan(request.script, request.glossary, standalone_readings)?
         }
-        if controls.subtitle_text != request.script {
-            // One spoken block can safely retain the one authored subtitle
-            // string. Multiple custom-reading blocks need an explicit mapping,
-            // not guessed proportional splitting.
-            if units.len() != 1 || controls.subtitle_text.chars().count() > 120 {
-                return Err("自定义读音与原稿不同且超过单块限制，请拆分语段后重试".into());
-            }
-            units[0].narration = controls.subtitle_text.to_owned();
-        }
-    }
+        None => plan_offline_units(request.script, request.glossary, request.speed)?,
+    };
     let preview = matches!(request.mode, VoiceMode::Preview);
     if preview && request.script.chars().count() > 1800 {
         return Err("本段试听超过 1800 字，请先拆分。".into());
     }
+    let purpose = if !preview {
+        crate::speaker::LocalUse::Delivery
+    } else if precise {
+        crate::speaker::LocalUse::Production
+    } else {
+        crate::speaker::LocalUse::Audition
+    };
     let voice = registry
         .lock()
         .map_err(|_| REVOKED)?
         .snapshot(request.speaker_id, request.speaker_rev)
         .map_err(|_| REVOKED)?;
+    if !voice
+        .profile
+        .grant
+        .permits(purpose, crate::speaker::unix_now())
+    {
+        return Err(REVOKED.into());
+    }
     // The course internally also uses VoiceMode::Preview to request a WAV.
     // Only the explicit audition lane may omit ASR; final paths retain their guard.
+    let use_formal = cfg!(windows)
+        && precise
+        && preview
+        && std::env::var_os("STUDIO_S12_FORMAL_WORKER").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+    preview_worker::formal::retire_unrelated(resources, data, &voice, use_formal).await?;
     if preview && !precise {
         let output = preview_worker::render(resources, data, voice, units).await?;
         registry
             .lock()
             .map_err(|_| REVOKED)?
-            .verify_active_for_job(request.speaker_id, request.speaker_rev)
+            .verify_use(request.speaker_id, request.speaker_rev, purpose)
             .map_err(|_| REVOKED)?;
         return Ok(output);
     }
+    let resources_for_worker = resources;
     let resources = resources.to_path_buf();
-    let root = tokio::task::spawn_blocking(move || runtime_root(&resources))
+    let start = std::time::Instant::now();
+    let verified = tokio::task::spawn_blocking(move || pinned_runtime(&resources))
         .await
-        .map_err(|_| IO)??;
+        .map_err(|_| IO)?;
+    perf_event(
+        "initial_runtime_verify",
+        start,
+        verified.is_ok(),
+        units.len(),
+    );
+    let (root, pins) = verified?;
     let cache_key = controls
         .as_ref()
         .map(|c| course_cache_key(c, &request, &voice))
         .transpose()?;
     if let (Some(key), Some(c)) = (&cache_key, controls.as_ref()) {
-        if let Some(result) = load_course_voice(data, key, c.subtitle_text) {
+        if let Some(binding) = c.review_binding {
+            if let Some(result) =
+                voice_review::resume(data, binding, &voice.profile, key, c.subtitle_text)?
+            {
+                registry
+                    .lock()
+                    .map_err(|_| REVOKED)?
+                    .verify_use(request.speaker_id, request.speaker_rev, purpose)
+                    .map_err(|_| REVOKED)?;
+                pins.check_paths(&root)?;
+                return Ok(result);
+            }
+        }
+        let start = std::time::Instant::now();
+        let cached = load_course_voice(data, key, c.subtitle_text);
+        perf_event(
+            if cached.is_some() {
+                "course_cache_hit"
+            } else {
+                "course_cache_miss"
+            },
+            start,
+            true,
+            units.len(),
+        );
+        if let Some(result) = cached {
             registry
                 .lock()
                 .map_err(|_| REVOKED)?
-                .verify_active_for_job(request.speaker_id, request.speaker_rev)
+                .verify_use(request.speaker_id, request.speaker_rev, purpose)
                 .map_err(|_| REVOKED)?;
             return Ok(result);
         }
@@ -913,32 +1372,25 @@ async fn synthesize_controlled(
     // A failed runtime check or encrypted final-cache hit needs no second model.
     preview_worker::release_for_final().await?;
     fs::create_dir_all(data).map_err(|_| IO)?;
-    let scratch = Builder::new()
-        .prefix(".speech-")
-        .tempdir_in(data)
-        .map_err(|_| IO)?;
-    let work = scratch.path();
+    let delivery_key = (cfg!(windows) && standalone_readings.is_some() && !preview)
+        .then(|| delivery_retry::key(data, &root, &voice, &request))
+        .transpose()?;
+    let (scratch, restore) = delivery_retry::begin(data, delivery_key.as_deref(), &voice)?;
+    let run = if delivery_key.is_some() {
+        let p = scratch.path().join("run");
+        fs::create_dir(&p).map_err(|_| IO)?;
+        p
+    } else {
+        scratch.path().to_path_buf()
+    };
+    let work = run.as_path();
     let session = Session {
         root: &root,
         work,
         voice: &voice,
     };
-    let stdout = session.run(ManagedCommand::AudioSelftest).await?;
-    check_selftest(&stdout, &root)?;
-    // The private reference, enrolment, model paths and intermediate WAVs never
-    // leave this per-run temporary directory, even for successful standalone jobs.
-    let reference = work.join("reference.wav");
-    fs::write(&reference, &voice.bytes).map_err(|_| IO)?;
-    write_json(
-        &work.join("recordings.json"),
-        &json!({"recordings":[{
-            "id":"neutral","file":reference,"text":voice.profile.reference_text,"text_confirmed":true
-        }]}),
-    )?;
-    session.run(ManagedCommand::VoiceEnrol).await?;
-    check_enrolment(work, &voice)?;
     let mut plan = json!({"title":"独立配音","units":units});
-    if let Some(controls) = controls {
+    if let Some(controls) = controls.as_ref() {
         for u in plan["units"].as_array_mut().ok_or(BAD_RECEIPT)? {
             u["temperature"] = json!(controls.temperature);
             u["seed"] = json!(controls.seed);
@@ -946,22 +1398,112 @@ async fn synthesize_controlled(
         plan["critical_phrases"] = json!(controls.critical_phrases);
         plan["protected_terms"] = json!(controls.protected_terms);
     }
-    write_json(&work.join("script.json"), &plan)?;
-    session.run(ManagedCommand::VoiceGenerate).await?;
-    let stdout = session.run(ManagedCommand::VoiceReceiptGuard).await?;
-    let marker = format!("AUDIO_INPUTS_CURRENT {}", units.len());
-    if !stdout.lines().any(|l| l.trim() == marker) || read_json(work, "script.json")? != plan {
-        return Err(BAD_RECEIPT.into());
-    }
-    check_enrolment(work, &voice)?;
     let out = work.join("session");
-    let checked = check_units(&out, &units, request.speaker_id, preview, precise)?;
+    let review_binding = controls.as_ref().and_then(|c| c.review_binding);
+    let checked = if use_formal {
+        let worker_voice = registry
+            .lock()
+            .map_err(|_| REVOKED)?
+            .snapshot(request.speaker_id, request.speaker_rev)
+            .map_err(|_| REVOKED)?;
+        if !worker_voice.cancellation.same_channel(&voice.cancellation) {
+            return Err(REVOKED.into());
+        }
+        preview_worker::formal::render(
+            resources_for_worker,
+            data,
+            worker_voice,
+            plan,
+            units.clone(),
+            review_binding.is_some(),
+        )
+        .await?
+    } else {
+        preview_worker::formal::stop().await?;
+        let stdout = session.run(ManagedCommand::AudioSelftest).await?;
+        check_selftest(&stdout, &root)?;
+        // The private reference, enrolment, model paths and intermediate WAVs never
+        // leave this per-run temporary directory, even for successful standalone jobs.
+        if let (Some(saved), Some(key)) = (restore.as_ref(), delivery_key.as_ref()) {
+            let begin = std::time::Instant::now();
+            let count = saved.restore(work, key, &units)?;
+            perf_event("delivery_restored_guarded_units", begin, true, count);
+        } else {
+            let reference = work.join("reference.wav");
+            fs::write(&reference, &voice.bytes).map_err(|_| IO)?;
+            write_json(
+                &work.join("recordings.json"),
+                &json!({"recordings":[{
+                    "id":"neutral","file":reference,"text":voice.profile.reference_text,"text_confirmed":true
+                }]}),
+            )?;
+            session.run(ManagedCommand::VoiceEnrol).await?;
+        }
+        check_enrolment(work, &voice)?;
+        write_json(&work.join("script.json"), &plan)?;
+        let generated = session.run(ManagedCommand::VoiceGenerate).await?;
+        if let Some(saved) = restore.as_ref() {
+            let begin = std::time::Instant::now();
+            let count = saved.verify_reused(work, &units, &generated)?;
+            perf_event(
+                "delivery_actual_tts_and_alignment_cache_hits",
+                begin,
+                true,
+                count,
+            );
+            let new = generated
+                .lines()
+                .filter(|l| l.trim_start().starts_with("VOICE_READY "))
+                .count();
+            perf_event("delivery_actual_new_tts_units", begin, true, new);
+        }
+        let stdout = session.run(ManagedCommand::VoiceReceiptGuard).await?;
+        let marker = format!("AUDIO_INPUTS_CURRENT {}", units.len());
+        if !stdout.lines().any(|l| l.trim() == marker) || read_json(work, "script.json")? != plan {
+            return Err(BAD_RECEIPT.into());
+        }
+        check_enrolment(work, &voice)?;
+        let verdict = check_units(
+            &out,
+            &units,
+            request.speaker_id,
+            preview,
+            precise,
+            review_binding.is_some(),
+        );
+        if let (Some(key), Err(message)) = (delivery_key.as_ref(), &verdict) {
+            if units.iter().any(|u| {
+                *message
+                    == format!(
+                        "第 {} 段转写与读音不一致，需核对讲稿或词表后重新生成，未导出。",
+                        u.id
+                    )
+            }) {
+                pins.check_paths(&root)?;
+                registry
+                    .lock()
+                    .map_err(|_| REVOKED)?
+                    .verify_use(request.speaker_id, request.speaker_rev, purpose)
+                    .map_err(|_| REVOKED)?;
+                if let Some(saved) =
+                    delivery_retry::capture_qualified(work, key, &units, request.speaker_id)?
+                {
+                    delivery_retry::park(scratch, key.clone(), voice.cancellation.clone(), saved)?;
+                }
+                return Err(message.clone());
+            }
+        }
+        verdict?
+    };
+    let pending = checked.review;
     let result = if preview {
         let wav = mono_wave(checked.rate, &checked.samples).map_err(|e| e.to_string())?;
         let pcm = decode_pcm16(&wav).map_err(|e| e.to_string())?;
         let duration_ms = pcm.duration_ms();
         if precise {
-            if checked.needs_review || checked.cues.last().is_none_or(|c| c.end_ms > duration_ms) {
+            if (checked.needs_review && pending.is_empty())
+                || checked.cues.last().is_none_or(|c| c.end_ms > duration_ms)
+            {
                 return Err(BAD_RECEIPT.into());
             }
             let duration_ms = (pcm.frames * 1000).div_ceil(u64::from(pcm.rate));
@@ -969,8 +1511,12 @@ async fn synthesize_controlled(
                 wav_sha256: sha256_hex(&wav),
                 wav,
                 cues: checked.cues,
-                char_times_ms: checked.char_times_ms,
+                char_times_ms: course_plan
+                    .as_ref()
+                    .ok_or(BAD_RECEIPT)?
+                    .original_times(&checked.char_times_ms)?,
                 duration_ms,
+                review_id: None,
             }
         } else {
             VoiceOutput::Preview {
@@ -984,28 +1530,44 @@ async fn synthesize_controlled(
             return Err("输出过长，请分次生成。".into());
         }
         session.run(ManagedCommand::VoiceExport).await?;
-        let (dir, mut receipt) = stage_export(
-            &out,
-            &data.join("audio-exports"),
-            &request,
-            &units,
-            checked.export_frames,
-        )?;
+        let (dir, mut receipt) = stage_export(&out, work, &request, &units, checked.export_frames)?;
         let reg = registry.lock().map_err(|_| REVOKED)?;
-        reg.verify_active_for_job(request.speaker_id, request.speaker_rev)
+        reg.verify_use(request.speaker_id, request.speaker_rev, purpose)
             .map_err(|_| REVOKED)?;
+        pins.check_paths(&root)?;
         receipt.verified = true;
-        write_json(&dir.path().join("配音回执.json"), &receipt)?;
-        let _ = dir.keep();
-        return Ok(VoiceOutput::Standalone(receipt));
+        // All temporary cleartext belongs to the anonymous private run. Only sealed
+        // buffers survive this return. Nothing enters audio-exports before review.
+        let prepared = PreparedAudio::from_run(dir.path(), receipt, &units, &checked.ends)?;
+        return Ok(VoiceOutput::Standalone(prepared));
     };
-    registry
-        .lock()
-        .map_err(|_| REVOKED)?
-        .verify_active_for_job(request.speaker_id, request.speaker_rev)
+    let live = registry.lock().map_err(|_| REVOKED)?;
+    live.verify_use(request.speaker_id, request.speaker_rev, purpose)
         .map_err(|_| REVOKED)?;
+    pins.check_paths(&root)?;
+    if !pending.is_empty() {
+        voice_review::persist(
+            data,
+            review_binding.ok_or(BAD_RECEIPT)?,
+            &voice.profile,
+            cache_key.as_deref().ok_or(BAD_RECEIPT)?,
+            &result,
+            pending,
+        )?;
+        return Err("正式疑音待复听：请听原始正式语段后明确接受或拒绝，未导出。".into());
+    }
     if let Some(key) = cache_key.as_ref() {
-        save_course_voice(data, key, &result);
+        save_course_voice(
+            data,
+            key,
+            &result,
+            review_binding.map(|b| {
+                (
+                    sha256_hex(b.project_id.as_bytes()),
+                    sha256_hex(voice.profile.grant_id.as_bytes()),
+                )
+            }),
+        );
     }
     Ok(result)
 }
@@ -1090,7 +1652,18 @@ mod tests {
         registry
             .lock()
             .unwrap()
-            .import_with_attestation(recording(), true, "tester")
+            .import_scoped(
+                recording(),
+                true,
+                "tester",
+                crate::speaker::VoiceGrant {
+                    scope: crate::speaker::LocalUse::Delivery,
+                    keep_playback: false,
+                    expires_unix: None,
+                },
+                0,
+                "fixture".into(),
+            )
             .unwrap();
         assert!(matches!(run().await,Err(ref e) if e.contains("python.exe")));
         fs::create_dir_all(runtime.join("runtime/python")).unwrap();
@@ -1125,6 +1698,7 @@ mod tests {
         let folder = tempdir().unwrap();
         let wav = synthetic_wav(32000, 1);
         let receipt = || VoiceReceipt {
+            cleanup_binding: None,
             key: "expected".into(),
             wav_sha256: sha256_hex(&wav),
             cues: vec![AlignedCue {
@@ -1152,10 +1726,138 @@ mod tests {
         .unwrap();
         assert!(load_course_voice(folder.path(), "expected", "原稿").is_none());
         let value = parse_cached_voice(receipt(), wav, "expected", "原稿").unwrap();
-        save_course_voice(folder.path(), "expected", &value);
+        save_course_voice(folder.path(), "expected", &value, None);
         assert_eq!(
             load_course_voice(folder.path(), "expected", "原稿").is_some(),
             cfg!(windows)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "explicit 10,000-entry S12 Windows benchmark"]
+    fn s12_ten_thousand_entries_index_reads_verified_wav_and_rebuilds() {
+        let t = tempfile::tempdir().unwrap();
+        let root = voice_cache_root(t.path(), true).unwrap();
+        for i in 0..10000 {
+            fs::create_dir(root.join(format!("{i:064x}-noise"))).unwrap();
+        }
+        let key = "f".repeat(64);
+        let wav = synthetic_wav(32000, 1);
+        let output = VoiceOutput::Course {
+            wav_sha256: sha256_hex(&wav),
+            wav,
+            cues: vec![AlignedCue {
+                start_ms: 0,
+                end_ms: 1000,
+                text: "甲".to_string(),
+            }],
+            char_times_ms: vec![0, 1000],
+            duration_ms: 1000,
+            review_id: None,
+        };
+        save_course_voice(t.path(), &key, &output, None);
+        for indexed in [false, true, true, true, false, false] {
+            let start = std::time::Instant::now();
+            let mut n = 0;
+            assert!(lookup_course_voice(t.path(), &key, "甲", indexed, &mut n).is_some());
+            eprintln!(
+                "S12_INDEX indexed={indexed} enumerated={n} elapsed_us={}",
+                start.elapsed().as_micros()
+            );
+        }
+        let path = load_course_hint(&root, &key).unwrap();
+        let hint = cache_hint_dir(&root, false).unwrap().join(&key);
+        fs::write(&hint, b"forged hint").unwrap();
+        let mut n = 0;
+        assert!(lookup_course_voice(t.path(), &key, "甲", true, &mut n).is_some() && n > 0);
+        fs::remove_file(hint).unwrap();
+        let mut n = 0;
+        assert!(lookup_course_voice(t.path(), &key, "甲", true, &mut n).is_some() && n > 0);
+        let mut n = 0;
+        assert!(lookup_course_voice(t.path(), &key, "甲", true, &mut n).is_some() && n == 0);
+        assert!(lookup_course_voice(t.path(), &key, "乙", true, &mut n).is_none());
+        fs::write(path.join("voice.wav"), b"changed").unwrap();
+        assert!(lookup_course_voice(t.path(), &key, "甲", true, &mut n).is_none());
+        fs::rename(&path, root.join("unrelated-dir")).unwrap();
+        assert!(lookup_course_voice(t.path(), &key, "甲", true, &mut n).is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn revoked_cache_requires_authentic_project_grant_and_preview_before_erasure() {
+        let _serial = TEST_SERIAL.lock().await;
+        let t = tempdir().unwrap();
+        let project = "fictional";
+        let grant = sha256_hex(b"fictional-revoked-grant");
+        let wav = synthetic_wav(32000, 1);
+        let output = VoiceOutput::Course {
+            wav: wav.clone(),
+            wav_sha256: sha256_hex(&wav),
+            cues: vec![],
+            char_times_ms: vec![],
+            duration_ms: 1000,
+            review_id: None,
+        };
+        for (ch, owner) in [
+            ('a', Some((sha256_hex(project.as_bytes()), grant.clone()))),
+            ('b', None),
+            ('c', Some((sha256_hex(b"other"), grant.clone()))),
+        ] {
+            save_course_voice(t.path(), &ch.to_string().repeat(64), &output, owner);
+        }
+        let cache = voice_cache_root(t.path(), false).unwrap();
+        for e in fs::read_dir(&cache).unwrap() {
+            let file = e.unwrap().path().join("voice.wav");
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(86400 * 8),
+                )
+                .unwrap();
+        }
+        let archive = t.path().join("fictional-delivery.wav");
+        fs::write(&archive, &wav).unwrap();
+        let keys = std::collections::BTreeSet::from([grant]);
+        assert_eq!(
+            clean_revoked_generated_voice(t.path(), project, &Default::default(), 7, None)
+                .unwrap()
+                .eligible,
+            0
+        );
+        let report = clean_revoked_generated_voice(t.path(), project, &keys, 7, None).unwrap();
+        assert_eq!((report.eligible, report.protected), (1, 2));
+        {
+            let _lane = VOICE_BUSY.lock().await;
+            assert!(matches!(
+                clean_revoked_generated_voice(t.path(), project, &keys, 7, Some(&report.token)),
+                Err(ref e) if e == "WORKER_BUSY"
+            ));
+            assert_eq!(fs::read(&archive).unwrap(), wav);
+            assert_eq!(
+                fs::read_dir(&cache)
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| e.path().join("voice.wav").exists())
+                    .count(),
+                3
+            );
+        }
+        assert!(clean_revoked_generated_voice(t.path(), project, &keys, 7, Some("stale")).is_err());
+        let removed =
+            clean_revoked_generated_voice(t.path(), project, &keys, 7, Some(&report.token))
+                .unwrap();
+        assert_eq!((removed.removed, removed.failed), (1, 0));
+        assert_eq!(fs::read(archive).unwrap(), wav);
+        assert_eq!(
+            fs::read_dir(&cache)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().join("voice.wav").exists())
+                .count(),
+            2
         );
     }
 
@@ -1200,17 +1902,17 @@ mod tests {
         let mut subtitle = json!({"audio_sha256":sha,"narration":u.narration,"signal_ok":true,"needs_speech_review":true});
         let sub_path = dir.join("subtitle/u0001.json");
         write_json(&sub_path, &subtitle).unwrap();
-        assert!(check_units(dir, &units, "test", false, false).is_err());
-        assert!(check_units(dir, &units, "different", true, false).is_err());
-        let preview = check_units(dir, &units, "test", true, false).unwrap();
+        assert!(check_units(dir, &units, "test", false, false, false).is_err());
+        assert!(check_units(dir, &units, "different", true, false, false).is_err());
+        let preview = check_units(dir, &units, "test", true, false, false).unwrap();
         assert!(preview.needs_review);
         assert_eq!(preview.export_frames, 48000);
         assert_eq!(mono_wave(preview.rate, &preview.samples).unwrap(), wav);
         subtitle["signal_ok"] = json!(false);
         write_json(&sub_path, &subtitle).unwrap();
-        assert!(check_units(dir, &units, "test", true, false).is_err());
+        assert!(check_units(dir, &units, "test", true, false, false).is_err());
         fs::write(dir.join("voice/u0001.wav"), b"RIFF$\0\0\0").unwrap();
-        assert!(check_units(dir, &units, "test", true, false).is_err());
+        assert!(check_units(dir, &units, "test", true, false, false).is_err());
     }
 
     #[test]
@@ -1275,5 +1977,37 @@ mod tests {
             strip_windows_verbatim(Path::new(r"E:\normal\path")),
             PathBuf::from(r"E:\normal\path")
         );
+    }
+}
+
+#[cfg(test)]
+mod s08_plan_tests {
+    use super::*;
+    #[test]
+    fn exact_f2_and_local_reading_do_not_replace_original() {
+        let t = "甲段整理文件。\r\n乙段核对日期。\r\n丙段保存结果。";
+        let base = standalone_plan(t, "", None).unwrap();
+        assert_eq!(base.len(), 3);
+        let r = [("u0002".into(), "乙段核对完成日期。".into())].into();
+        let changed = standalone_plan(t, "", Some(&r)).unwrap();
+        for i in 0..3 {
+            assert_eq!(changed[i].narration, base[i].narration);
+            assert_eq!(changed[i].tts_input == base[i].tts_input, i != 1);
+        }
+        assert!(
+            standalone_plan(t, "", Some(&[("u0099".into(), "不存在。".into())].into())).is_err()
+        );
+    }
+    #[test]
+    fn standalone_boundaries_and_glossary() {
+        assert!(standalone_plan("  \n", "", None).is_err());
+        assert!(standalone_plan("a\0b", "", None).is_err());
+        assert!(standalone_plan(&"🍃".repeat(30_000), "", None).is_ok());
+        assert!(standalone_plan(&"🍃".repeat(30_001), "", None).is_err());
+        let eps = standalone_plan(&"甲".repeat(121), "", None).unwrap();
+        assert_eq!(eps.len(), 2);
+        let x = standalone_plan("MCP\n下一句", "MCP => M-C-P", None).unwrap();
+        assert_eq!(x[0].narration, "MCP");
+        assert_eq!(x[0].tts_input, "M-C-P");
     }
 }

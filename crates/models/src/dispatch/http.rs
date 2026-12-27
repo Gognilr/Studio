@@ -34,13 +34,16 @@ where
 {
     tokio::select! {biased; _=cancel=>Err("已中止本机网络任务，已送达服务商的内容不能撤回，费用未知。"),r=operation=>r}
 }
-pub async fn send(p: &Prepared, secret: &str) -> Result<Reply, &'static str> {
-    let client = reqwest::Client::builder()
-        .https_only(true)
+fn bounded_http_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(60))
+}
+pub async fn send(p: &Prepared, secret: &str) -> Result<Reply, &'static str> {
+    let client = bounded_http_client()
+        .https_only(true)
         .build()
         .map_err(|_| "无法初始化 HTTPS 客户端。")?;
     exchange(&client, &p.endpoint, &p.body, secret).await
@@ -103,6 +106,49 @@ mod tests {
         net::TcpListener,
         thread,
     };
+
+    #[tokio::test]
+    async fn s11_single_window_has_a_real_sixty_second_network_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(75)))
+                .unwrap();
+            let mut body = [0u8; 4096];
+            assert!(socket.read(&mut body).unwrap() > 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8000\r\n\r\n{")
+                .unwrap();
+            while let Ok(n) = socket.read(&mut body) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        // Production uses the identical deadlines, but additionally requires HTTPS.
+        let client = bounded_http_client().no_proxy().build().unwrap();
+        let start = std::time::Instant::now();
+        let r = exchange(
+            &client,
+            &format!("http://{address}"),
+            &json!({}),
+            "fictional",
+        )
+        .await;
+        assert!(r.is_err());
+        let duration = start.elapsed();
+        assert!(
+            duration >= Duration::from_secs(55) && duration < Duration::from_secs(75),
+            "{duration:?}"
+        );
+        eprintln!("S11 actual request elapsed {duration:?}");
+        drop(client);
+        tokio::task::spawn_blocking(move || server.join().unwrap())
+            .await
+            .unwrap();
+    }
     #[tokio::test]
     async fn cancellation_drops_a_real_stalled_loopback_response() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -148,25 +194,70 @@ mod tests {
     }
     #[tokio::test]
     async fn optional_fixed_probe_sends_only_the_constant_and_checks_the_marker() {
-        use crate::dispatch::probe::{Probe, TEXT, verify};
-        let lock=super::super::tests::fixture();
-        let p=Probe{project:lock.project,revision:1,seq:1,source_sha:lock.scope.source_sha256,provider:lock.scope.provider,base_url:lock.scope.base_url,
-            model:"fake".into(),budget_usd_cents:200,max_calls:2,price:lock.price}.prepare("e2f4f852-7e5b-4dbb-9f8a-56b17aca7d1e").unwrap();
-        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();let addr=listener.local_addr().unwrap();
-        let server=thread::spawn(move || {
-            use std::io::{BufRead,BufReader};
-            let (mut c,_)=listener.accept().unwrap(); let mut r=BufReader::new(&c);let mut len=None;
-            loop {let mut l=String::new();assert!(r.read_line(&mut l).unwrap()>0);if l=="\r\n"{break}
-                if let Some(n)=l.to_ascii_lowercase().strip_prefix("content-length:"){len=Some(n.trim().parse::<usize>().unwrap());}}
-            let mut body=vec![0;len.unwrap()];r.read_exact(&mut body).unwrap();
-            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-                json!({"model":"fake","max_tokens":16,"stream":false,"messages":[{"role":"user","content":TEXT}]}));
+        use crate::dispatch::probe::{verify, Probe, TEXT};
+        let lock = super::super::tests::fixture();
+        let p = Probe {
+            project: lock.project,
+            revision: 1,
+            seq: 1,
+            source_sha: lock.scope.source_sha256,
+            provider: lock.scope.provider,
+            base_url: lock.scope.base_url,
+            model: "fake".into(),
+            budget_usd_cents: 200,
+            max_calls: 2,
+            price: lock.price,
+        }
+        .prepare("e2f4f852-7e5b-4dbb-9f8a-56b17aca7d1e")
+        .unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let (mut c, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(&c);
+            let mut len = None;
+            loop {
+                let mut l = String::new();
+                assert!(r.read_line(&mut l).unwrap() > 0);
+                if l == "\r\n" {
+                    break;
+                }
+                if let Some(n) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = Some(n.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut body = vec![0; len.unwrap()];
+            r.read_exact(&mut body).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                json!({"model":"fake","max_tokens":16,"stream":false,"messages":[{"role":"user","content":TEXT}]})
+            );
             let out=json!({"choices":[{"message":{"content":"STUDIO_OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":4}}).to_string();
-            write!(c,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",out.len(),out).unwrap();
+            write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                out.len(),
+                out
+            )
+            .unwrap();
         });
-        let client=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
-        let res=exchange(&client,&format!("http://{addr}/v1/chat/completions"),&p.body,"fictional").await.unwrap();
-        server.join().unwrap();verify(&res.content.unwrap()).unwrap();assert_eq!(res.usage.unwrap().completion_tokens,4);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let res = exchange(
+            &client,
+            &format!("http://{addr}/v1/chat/completions"),
+            &p.body,
+            "fictional",
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        verify(&res.content.unwrap()).unwrap();
+        assert_eq!(res.usage.unwrap().completion_tokens, 4);
     }
     // Wire-level test, an isolated loopback fixture. Public send() remains HTTPS-only.
     #[tokio::test]

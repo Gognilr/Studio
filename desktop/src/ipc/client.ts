@@ -47,7 +47,9 @@ export interface LegacySpeakerInputPayload {
   reference_audio_bytes: number[];
 }
 
+export interface LocalVoiceGrant { scope: 'audition' | 'production' | 'delivery'; keep_playback: boolean; expires_unix: number | null }
 export interface VerifiedSpeakerProfileResult {
+  grant: LocalVoiceGrant;
   id: string;
   display_name: string;
   speaker_rev: number;
@@ -290,10 +292,12 @@ export async function saveProjectWorkspace(
   projectId: string,
   revision: number,
   draftSeq: number,
-  workspace: ProjectWorkspace
+  workspace: ProjectWorkspace,
+  confirmOnly = false
 ): Promise<IpcResponse<number>> {
   if (!isTauriRuntime()) return noProjectStore();
   return invoke<IpcResponse<number>>('project_save_workspace', {
+    ...(confirmOnly ? {confirmOnly:true} : {}),
     req: makeRequest(workspace, { project_id: projectId, base_revision: revision, draft_seq: draftSeq }),
   });
 }
@@ -315,10 +319,12 @@ export async function saveDraft(
   projectId: string,
   baseRevision: number,
   draftSeq: number,
-  draft: DraftCourse
+  draft: DraftCourse,
+  advanceContext = false
 ): Promise<IpcResponse<number>> {
   if (isTauriRuntime()) {
     return invoke<IpcResponse<number>>('draft_save', {
+      ...(advanceContext ? { advanceContext: true } : {}),
       req: makeRequest(
         { draft },
         { project_id: projectId, base_revision: baseRevision, draft_seq: draftSeq }
@@ -326,6 +332,25 @@ export async function saveDraft(
     });
   }
   return noProjectStore();
+}
+
+export interface SpeechReviewItem {
+  review_id: string; unit_id: string; page: number; segment_id: string;
+  source: string; spoken: string; recognized: string; wav_sha: string;
+  seconds: number; machine_reason: string; reviewer?:string|null; srt_sha:string; machine_receipt_sha:string; decision: 'pending' | 'accepted' | 'rejected';
+}
+export interface SpeechReviewPlayback { item: SpeechReviewItem; ticket: string; audio_data_url: string }
+export async function listSpeechReviews(lock: ProductionLock): Promise<IpcResponse<SpeechReviewItem[]>> {
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke('media_speech_review_list', {req: makeRequest({}, lock)});
+}
+export async function playSpeechReview(lock: ProductionLock, item: SpeechReviewItem): Promise<IpcResponse<SpeechReviewPlayback>> {
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke('media_speech_review_play', {req: makeRequest({unit_id:item.unit_id,review_id:item.review_id,segment_id:item.segment_id},lock)});
+}
+export async function decideSpeechReview(lock: ProductionLock, item: SpeechReviewItem, ticket:string, accepted:boolean, heard:boolean): Promise<IpcResponse<boolean>> {
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke('media_speech_review_decide',{req:makeRequest({unit_id:item.unit_id,review_id:item.review_id,segment_id:item.segment_id,ticket,accepted,heard},lock)});
 }
 
 export async function startJob(
@@ -338,6 +363,10 @@ export async function startJob(
   });
 }
 
+export async function priorProductionTimings(lock:ProductionLock,jobId:string):Promise<IpcResponse<Record<string,number[]>>>{
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke('production_prior_timings',{req:makeRequest({job_id:jobId},lock)});
+}
 export async function fetchJobEvents(
   lock: ProductionLock,
   jobId: string,
@@ -399,6 +428,24 @@ interface SlideImageReceipt {
   aspect_mismatch: boolean;
 }
 
+export async function deckOfficeStatus(slug:string,sha:string):Promise<IpcResponse<string>>{
+  if(!isTauriRuntime())return noProjectStore();
+  return invoke('deck_office_status',{req:makeRequest({source_slug:slug,source_sha256:sha,page:0,slide_id:0})});
+}
+export interface RecoveredPage {page:number;slide_id:number;sha:string;image:string}
+export async function readPagePack(input:{source_slug:string;source_sha256:string;pack:string}):Promise<IpcResponse<RecoveredPage[]>>{
+  if(!isTauriRuntime())return noProjectStore();
+  return invoke('deck_import_page_pack',{req:makeRequest(input)});
+}
+export async function savePagePack(input:{source_slug:string;source_sha256:string}):Promise<IpcResponse<string>>{
+  if(!isTauriRuntime())return noProjectStore();
+  return invoke('deck_export_page_pack',{req:makeRequest(input)});
+}
+export async function originalDeckImage(input:{source_slug:string;source_sha256:string;page:number;slide_id:number}):Promise<IpcResponse<string|null>> {
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke<IpcResponse<string|null>>('deck_original_image',{req:makeRequest(input)});
+}
+
 export async function stageDeckImage(input: {
   source_slug: string;
   source_sha256: string;
@@ -410,14 +457,15 @@ export async function stageDeckImage(input: {
   return invoke<IpcResponse<SlideImageReceipt>>('deck_stage_image', { req: makeRequest(input) });
 }
 
-export async function listSpeakers(): Promise<IpcResponse<VerifiedSpeakerProfileResult[]>> {
+type SpeakerSummary=Pick<VerifiedSpeakerProfileResult,"id"|"display_name"|"speaker_rev"|"revoked"|"reference_duration_ms"|"grant">;
+export async function listSpeakers(): Promise<IpcResponse<SpeakerSummary[]>> {
   if (!isTauriRuntime()) {
     return { ok: true, revision: null, draft_seq: null, data: [] };
   }
   try {
-    return await invoke<IpcResponse<VerifiedSpeakerProfileResult[]>>('speaker_list');
+    return await invoke<IpcResponse<SpeakerSummary[]>>('speaker_list');
   } catch {
-    return { ok: true, revision: null, draft_seq: null, data: [] };
+    return {ok:false,error:{code:'SPEAKER_LIST_FAILED',stage:'voice',message:'读不到本机授权清单。',retryable:true,page:null,unit_id:null,action:'重新打开声音中心',trace_id:'voice-list'}};
   }
 }
 
@@ -445,12 +493,16 @@ export async function importSpeaker(payload: {
   input: LegacySpeakerInputPayload;
   operator_confirmed: boolean;
   operator_name: string;
+  grant: LocalVoiceGrant;
 }): Promise<IpcResponse<VerifiedSpeakerProfileResult>> {
   return voiceCommand('speaker_import', payload);
 }
 
-export async function revokeSpeaker(speakerId: string): Promise<IpcResponse<number>> {
-  return voiceCommand('speaker_revoke', { speaker_id: speakerId });
+export function playbackPermission(id:string,version:number):Promise<IpcResponse<boolean>> {
+  return voiceCommand('speaker_playback_permission',{speaker_id:id,speaker_rev:version});
+}
+export async function revokeSpeaker(speakerId: string, speakerRev:number): Promise<IpcResponse<number>> {
+  return voiceCommand('speaker_revoke', { speaker_id: speakerId, speaker_rev:speakerRev });
 }
 
 export async function storeModelKey(
@@ -623,6 +675,7 @@ export async function runMachineQc(
 }
 
 export interface MediaReviewInfo {
+  source_files?: {relative_path:string;bytes:number;sha256:string}[];
   job_id: string;
   qc_receipt_id: string;
   scene_ids: string[];
@@ -634,6 +687,7 @@ async function mediaCommand<T>(command: string, lock: ProductionLock, body: obje
   return invoke<IpcResponse<T>>(command, { req: makeRequest(body, lock) });
 }
 export interface SampleRenderResult {
+  extra_ids?: string[];
   job_id: string;
   scene_ids: string[];
   duration_ms: number;
@@ -676,11 +730,15 @@ export interface ReviewSceneFrame {
   jpeg_base64: string;
 }
 export interface ReviewSceneResult {
+  cues?: SampleCue[];
   scene_id: string;
   frames: ReviewSceneFrame[];
 }
 export function fetchReviewScene(lock: ProductionLock, job_id: string, scene_id: string) {
   return mediaCommand<ReviewSceneResult>('media_review_scene', lock, { job_id, scene_id });
+}
+export function endReviewFrames(lock: ProductionLock, job_id: string) {
+  return mediaCommand<boolean>('media_end_review_frames', lock, { job_id });
 }
 export function fetchMediaReview(lock: ProductionLock, job_id: string) {
   return mediaCommand<MediaReviewInfo>('media_review_info', lock, { job_id });
@@ -694,8 +752,9 @@ export function submitMediaReview(lock: ProductionLock, body: {
 }) {
   return mediaCommand<boolean>('media_primary_review', lock, body);
 }
-export function pickExportDir(lock: ProductionLock, job_id: string) {
-  return mediaCommand<string>('export_pick_dir', lock, { job_id });
+export function retryExportHistory(lock: ProductionLock,job_id:string){return mediaCommand<boolean>('export_retry_history',lock,{job_id});}
+export function pickExportDir(lock: ProductionLock, job_id: string, qc_receipt_id:string,bundle_name:string) {
+  return mediaCommand<{token:string;target:string}>('export_pick_dir', lock, { job_id,qc_receipt_id,bundle_name });
 }
 
 export async function deliverExportBundle(lock: ProductionLock, payload: {
@@ -716,11 +775,21 @@ export async function synthesizePreviewAudio(payload: SpeakerBinding & {
   unit_id: string;
   page: number;
   text: string;
+  source_text?: string;
   speed?: number;
 }): Promise<IpcResponse<SynthesizePreviewResult>> {
   return voiceCommand('media_synthesize_preview', { ...payload, speed: payload.speed ?? 1.0 });
 }
 
+export interface StandaloneSegment {id:string; original:string; reading:string; start_frame:number; end_frame:number}
+export interface AudioPlanUnit {id:string;narration:string;tts_input:string;}
+export const planStandaloneAudio=(script:string,glossary:string,readings:Record<string,string>)=>voiceCommand<AudioPlanUnit[]>('media_plan_audio',{script,glossary,readings});
+export interface StandaloneStage {token:string; segments:StandaloneSegment[]; heard?:string[]}
+export const stageStandaloneAudio=(payload:SpeakerBinding & {full_script:string;glossary:string;previous_token?:string})=>voiceCommand<StandaloneStage>('media_stage_audio',payload);
+export const readStandaloneSegment=(token:string,id:string)=>voiceCommand<{url:string;nonce:string}>('media_review_staged_audio',{action:'listen',token,id});
+export const attestStandaloneSegment=(token:string,id:string,nonce:string)=>voiceCommand<boolean>('media_review_staged_audio',{action:'heard',token,id,nonce});
+export const publishStandaloneStage=(token:string)=>voiceCommand<AudioExportReceiptResult>('media_review_staged_audio',{action:'publish',token});
+export const discardStandaloneStage=(token:string)=>voiceCommand<boolean>('media_review_staged_audio',{action:'discard',token});
 export async function exportStandaloneAudio(payload: SpeakerBinding & {
   full_script: string;
   glossary: string;
@@ -804,4 +873,17 @@ export interface ProjectDeliveryHistoryEntry {
 }
 export function fetchProjectDeliveryHistory(lock: ProductionLock) {
   return mediaCommand<ProjectDeliveryHistoryEntry[]>('project_delivery_history',lock,{});
+}
+
+export function retryProductionCheckpoint(lock:ProductionLock,jobId:string):Promise<IpcResponse<boolean>> {
+  return invoke('production_retry_checkpoint',{req:makeRequest({job_id:jobId},lock)});
+}
+
+export interface CacheMaintenanceResult {receipt:{eligible:number;bytes:number;protected:number;removed:number;removed_bytes:number;failed:number};ticket:string|null}
+export function manageClipCache(lock:ProductionLock,days:number,ticket:string|null,revokedVoice=false):Promise<IpcResponse<CacheMaintenanceResult>> {
+  return invoke('production_manage_cache',{req:makeRequest({retention_days:days,ticket,revoked_voice:revokedVoice},lock)});
+}
+
+export function exportJobDiagnostics(lock:ProductionLock,jobId:string):Promise<IpcResponse<string|null>>{
+  return invoke('production_diagnostics_export',{req:makeRequest({job_id:jobId},lock)});
 }
