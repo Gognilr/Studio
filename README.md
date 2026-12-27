@@ -6,7 +6,7 @@ Windows 桌面培训课件制作工具：把 PPT 课件做成带讲稿、配音�
 
 ## 当前状态（2026-12-27）
 
-独立审核后进入整改计划阶段。开发模型从[整改总入口](docs/studio-v1-plan/remediation/README.md)和[本轮台账](docs/studio-v1-plan/remediation/STATUS.md)接手，首项为补图异常与失败副本。上一轮的 16 张执行卡已交回执，当前仍暂缓正式交付。
+**当前执行[第二轮整改计划](docs/studio-v1-plan/remediation-round2/README.md)。** 首轮候选 C 独立复审有 8 组工程通过、7 组需返工，另有正式配音 F2 第三句未通过。先核[首轮开发基线](docs/studio-v1-plan/remediation-round2/BASELINE.md)，再按[第二轮台账](docs/studio-v1-plan/remediation-round2/STATUS.md)接手。计划提交不含隔离交付的首轮产品变更。已通过且不受影响的项目沿用原证据。
 
 **本人离线自用工程候选；不是可安装或可分发版本。** [现状、实物与门禁](docs/runbook/v1-self-use.md)区分已实现、Windows 局部实跑及仍需现场验证的步骤。后续改动以同一版本的实际程序、运行时和独立验收结果为准。
 
