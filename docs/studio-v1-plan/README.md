@@ -1,6 +1,8 @@
 # 智课工坊 V1 整改与界面改造
 
-**本轮从[独立审核整改计划](remediation/README.md)接手，按[整改台账](remediation/STATUS.md)执行。** 上一轮 16 张卡均已交回执，见[原执行台账](STATUS.md)和[原终审](FINAL-REVIEW.md)。原 60 项已并入卡内验收条款，[覆盖表](COVERAGE.md) 可按问题或原编号查找。
+**本轮先读[第二轮整改计划](remediation-round2/README.md)与[候选 C 基线](remediation-round2/BASELINE.md)，按[第二轮台账](remediation-round2/STATUS.md)串行执行。** 范围为复审退回的 7 组问题和正式配音 F2，已过且未受影响的直接引用证据。
+
+历史资料包括[首轮整改计划](remediation/README.md)、[原执行台账](STATUS.md)和[原终审](FINAL-REVIEW.md)。原 60 项已并入卡内验收条款，[覆盖表](COVERAGE.md)可按问题或原编号查找。
 
 目标是让培训人员在 Windows 上断网完成一节有讲稿、配音、字幕、互动题和章节的视频课。修改一处后，只重做受影响的内容，旧签收不得沿用。
 
