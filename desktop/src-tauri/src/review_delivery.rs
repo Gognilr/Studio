@@ -6,8 +6,110 @@ use std::path::Path;
 use std::process::Command;
 use studio_jobs::FileTokenPurpose;
 
+/// The durable recovery key discloses neither the destination nor reviewer in the database.
+pub(crate) fn publication_proof(target: &Path, index: &DeliveryIndex) -> Result<String, String> {
+    let path = target.to_str().ok_or("目标目录不可编码")?;
+    let bytes = serde_json::to_vec(&(path, index)).map_err(|_| "交付索引不可编码")?;
+    Ok(studio_engine::registry::sha256_hex(&bytes))
+}
+pub(crate) async fn verify_existing(path: &Path) -> Result<(String, DeliveryIndex), String> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (raw_hash, i) = studio_export::verified_publication(&path)
+            .map_err(|_| "交付目录或文件与原清单不一致")?;
+        let exact = serde_json::to_vec_pretty(&i).map_err(|_| "无法核对交付索引")?;
+        if studio_engine::registry::sha256_hex(&exact) != raw_hash {
+            return Err("交付索引字节已改变".into());
+        }
+        let abs = path.canonicalize().map_err(|_| "无法核对交付目录")?;
+        Ok((publication_proof(&abs, &i)?, i))
+    })
+    .await
+    .map_err(|_| "文件核对中断")?
+}
+pub(crate) async fn register_existing(
+    store: &StudioStore,
+    id: &str,
+    r: u32,
+    s: u32,
+    path: &Path,
+) -> Result<(), String> {
+    let (proof, i) = verify_existing(path).await?;
+    register_verified(store, id, r, s, &proof, i).await
+}
+pub(crate) async fn register_verified(
+    store: &StudioStore,
+    id: &str,
+    r: u32,
+    s: u32,
+    proof: &str,
+    i: DeliveryIndex,
+) -> Result<(), String> {
+    if !store.publication_prepared(id, r, s, proof).await? {
+        return Err("所选目录没有与当前项目、版本及文件相符的交付恢复凭据。".into());
+    }
+    store
+        .record_native_delivery(
+            id,
+            &i.media_bundle_sha256,
+            studio_store::delivery_history::DeliveryRecord {
+                media_bundle_sha256: String::new(),
+                delivered_at: i.exported_at,
+                version: r,
+                seq: s,
+                delivery_name: i.bundle_name,
+                files: i.files.into_iter().map(|f| f.relative_path).collect(),
+            },
+        )
+        .await
+}
+#[tauri::command]
+pub(crate) async fn export_recover_history(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<legacy_commands::Empty>,
+) -> Result<IpcResponse<bool>, String> {
+    let Some((id, r, s)) = delivery::scope(&req) else {
+        return Ok(delivery::stale());
+    };
+    if state
+        .store
+        .project_delivery_records(id, r, s)
+        .await
+        .is_err()
+    {
+        return Ok(delivery::stale());
+    }
+    let picked = tokio::task::spawn_blocking(|| {
+        select_directory("选择已写出的交付包目录，仅核对并补记历史")
+    })
+    .await
+    .map_err(|_| "目录选择中断")??;
+    let Some(path) = picked else {
+        return Ok(IpcResponse::failure(
+            "CANCELLED",
+            "未选择交付包，不修改历史。",
+            true,
+            None,
+        ));
+    };
+    if state
+        .store
+        .project_delivery_records(id, r, s)
+        .await
+        .is_err()
+    {
+        return Ok(delivery::stale());
+    }
+    match register_existing(&state.store, id, r, s, &path).await {
+        Ok(()) => Ok(IpcResponse::success(true, Some(r), Some(s))),
+        Err(e) => Ok(IpcResponse::failure("HISTORY_UNCONFIRMED", &e, true, None)),
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct ReviewInfo {
+    media_bundle_sha256: String,
+    reviewer: Option<String>,
     job_id: String,
     qc_receipt_id: String,
     scene_ids: Vec<String>,
@@ -97,6 +199,11 @@ pub(crate) async fn media_review_info(
     };
     Ok(IpcResponse::success(
         ReviewInfo {
+            media_bundle_sha256: r.machine.media_bundle_sha256.clone(),
+            reviewer: r
+                .primary
+                .as_ref()
+                .map(|p| studio_export::scrub_absolute_paths(&p.reviewer)),
             job_id: job.clone(),
             qc_receipt_id: r.machine.receipt_id.clone(),
             scene_ids: r.plan.scene_ids.clone(),
@@ -910,4 +1017,115 @@ fn occupied_even_empty_final_name_never_replaces_or_damages_the_staged_bundle() 
     publish_no_replace(&src, &fresh).unwrap();
     assert!(!src.exists() && target.is_dir());
     assert_eq!(std::fs::read(fresh.join("data")).unwrap(), b"TEST_ONLY");
+}
+
+#[cfg(test)]
+mod publication_recovery_tests {
+    use super::*;
+    #[tokio::test]
+    async fn fix11_reopen_verified_files_registers_once_without_rewriting_or_restoring_approval() {
+        // Local history-only component fixture. No review signature, voice grant, or playable candidate.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let db = root.join("data");
+        let store = StudioStore::open(&db).await.unwrap().store;
+        let draft:studio_domain::DraftCourse=serde_json::from_value(serde_json::json!({"schema_version":1,"title":"虚构核对","audience":"测试","source_sha256":"a".repeat(64),"page_count":1,"chapters":[{"id":1,"title":"章"}],"core_items":[{"id":"k","page":1,"text":"点"}],"units":[{"id":"u","page":1,"chapter":1,"kind":"lecture","narration":"句","core_ids":["k"]}]})).unwrap();
+        let id = store
+            .create_project("虚构", &draft.source_sha256, &draft)
+            .await
+            .unwrap()
+            .id;
+        let target = root.join("sample_v2");
+        let stage = root.join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let bytes = b"TEST_ONLY inventory fixture";
+        let names = ["course.mp4", "course.srt", "review.json"];
+        let index = DeliveryIndex {
+            bundle_name: "sample_v2".into(),
+            reviewer: "TEST_ONLY".into(),
+            exported_at: "2026-12-27T10:00:00Z".into(),
+            media_bundle_sha256: "a".repeat(64),
+            files: names
+                .iter()
+                .map(|name| studio_export::ExportedFileEntry {
+                    relative_path: (*name).into(),
+                    bytes: bytes.len() as u64,
+                    sha256: studio_engine::registry::sha256_hex(bytes),
+                })
+                .collect(),
+        };
+        for name in names {
+            std::fs::write(stage.join(name), bytes).unwrap();
+        }
+        std::fs::write(
+            stage.join("delivery-index.json"),
+            serde_json::to_vec_pretty(&index).unwrap(),
+        )
+        .unwrap();
+        store
+            .prepare_publication(&id, 1, 1, &publication_proof(&target, &index).unwrap())
+            .await
+            .unwrap();
+        assert!(register_existing(&store, &id, 1, 1, &target).await.is_err()); // interruption before final rename
+        std::fs::rename(&stage, &target).unwrap();
+        let modified = target
+            .join("course.mp4")
+            .metadata()
+            .unwrap()
+            .modified()
+            .unwrap();
+        // A real SQLite failure AFTER publication; do not retry writing the media.
+        sqlx::query("CREATE TABLE delivered_bundles(bad_column INTEGER)")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(register_existing(&store, &id, 1, 1, &target).await.is_err());
+        sqlx::query("DROP TABLE delivered_bundles")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        drop(store);
+        let reopened = StudioStore::open(&db).await.unwrap().store;
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let copy = other.join("sample_v2");
+        std::fs::create_dir(&copy).unwrap();
+        for name in names.into_iter().chain(["delivery-index.json"]) {
+            std::fs::copy(target.join(name), copy.join(name)).unwrap();
+        }
+        assert!(register_existing(&reopened, &id, 1, 1, &copy)
+            .await
+            .is_err());
+        assert!(register_existing(&reopened, &id, 1, 2, &target)
+            .await
+            .is_err());
+        std::fs::write(target.join("course.srt"), b"changed").unwrap();
+        assert!(register_existing(&reopened, &id, 1, 1, &target)
+            .await
+            .is_err());
+        std::fs::remove_file(target.join("course.srt")).unwrap();
+        assert!(register_existing(&reopened, &id, 1, 1, &target)
+            .await
+            .is_err());
+        std::fs::write(target.join("course.srt"), bytes).unwrap();
+        for _ in 0..2 {
+            register_existing(&reopened, &id, 1, 1, &target)
+                .await
+                .unwrap();
+        }
+        let rows = reopened.project_delivery_records(&id, 1, 1).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].media_bundle_sha256, index.media_bundle_sha256);
+        assert_eq!(rows[0].delivery_name, "sample_v2");
+        assert_eq!(
+            target
+                .join("course.mp4")
+                .metadata()
+                .unwrap()
+                .modified()
+                .unwrap(),
+            modified
+        );
+        assert_eq!(std::fs::read(target.join("course.mp4")).unwrap(), bytes);
+    }
 }

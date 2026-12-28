@@ -10,6 +10,8 @@ import sqlite3
 import stat
 import tempfile
 
+from snapshot_references import resolve as references
+
 SEAL = "snapshot.json"
 DB = "library.snapshot.sqlite"
 RESERVE = 16 * 1024 * 1024
@@ -126,8 +128,9 @@ def snapshot(source, destination):
                     d = rows[f"{pid}/versions/v{rev:04d}/draft.json"]
                     require(d[1] == pointer[1], "active draft changed or requires journal recovery")
 
+            assets, scope = references(source, src, normal, digest)
             dbsize = src.execute("pragma page_size").fetchone()[0] * src.execute("pragma page_count").fetchone()[0]
-            room(dst.parent, dbsize + sum(v[0] for v in rows.values() if v))
+            room(dst.parent, dbsize + sum(v[0] for v in rows.values() if v) + sum(v[0] for v in assets.values() if v))
             with output(dst):
                 (dst / "projects").mkdir()
                 with contextlib.closing(sqlite3.connect(dst / DB)) as target:
@@ -140,7 +143,13 @@ def snapshot(source, destination):
                 require((inventory(project) if project.exists() else {}) == rows,
                         "project files changed during capture")
                 require(inventory(dst / "projects") == rows, "incomplete external files")
-                put_seal(dst, {"kind": "studio-offline-inspection-v1", "schema": 1, "projects": rows, "db": digest(dst / DB)})
+                clone(source, dst, assets)
+                require(references(source, src, normal, digest) == (assets, scope),
+                        "referenced files or checkpoint changed during capture")
+                with contextlib.closing(sqlite3.connect((dst / DB).as_uri()+"?immutable=1&mode=ro", uri=True)) as check:
+                    require(references(dst, check, normal, digest) == (assets, scope), "copy references mismatch")
+                put_seal(dst, {"kind": "studio-offline-inspection-v2", "schema": 1,
+                               "projects": rows, "assets": assets, "scope": scope, "db": digest(dst / DB)})
     return digest(dst / SEAL)[1]
 
 
@@ -149,23 +158,38 @@ def inspect(source, destination, expected_sha):
     # expected digest comes from the caller's prior capture record, never from this copy.
     require(digest(source / SEAL)[1] == expected_sha, "snapshot receipt mismatch")
     record = json.loads((source / SEAL).read_bytes())
-    require(record["kind"] == "studio-offline-inspection-v1" and record["schema"] == 1,
+    require(record["kind"] in ("studio-offline-inspection-v1","studio-offline-inspection-v2") and record["schema"] == 1,
             "unsupported recovery snapshot")
     # Derive paths exclusively from filesystem entries, not from arbitrary manifest paths.
     actual = inventory(source / "projects")
     require(actual == record["projects"] and digest(source / DB) == record["db"], "incomplete snapshot")
-    room(dst.parent, record["db"][0] + sum(v[0] for v in actual.values() if v))
+    assets = {}
+    scope = {"legacy": "v1: project tree and SQLite only; referenced external assets NOT verified",
+             "activation": False, "grants_and_signoff": "not restored"}
+    if record["kind"].endswith("-v2"):
+        with contextlib.closing(sqlite3.connect((source/DB).as_uri()+"?immutable=1&mode=ro", uri=True)) as check:
+            assets, scope = references(source, check, normal, digest)
+        require(assets == record["assets"] and scope == record["scope"], "external asset inventory mismatch")
+    room(dst.parent, record["db"][0] + sum(v[0] for v in actual.values() if v)
+         + sum(v[0] for v in assets.values() if v))
     with output(dst):
-        clone(source, dst, {DB: record["db"], "projects": None, **{"projects/"+k:v for k,v in actual.items()}})
+        clone(source, dst, {DB: record["db"], "projects": None, **{"projects/"+k:v for k,v in actual.items()}, **assets})
         # No library.sqlite, active pointer, rights restore, or running production version switch.
-        put_seal(dst, {"kind": "inspection-copy-only", "source_receipt": expected_sha})
+        if record["kind"].endswith("-v2"):
+            with contextlib.closing(sqlite3.connect((dst/DB).as_uri()+"?immutable=1&mode=ro", uri=True)) as check:
+                require(references(dst, check, normal, digest) == (assets, scope), "independent copy incomplete")
+        put_seal(dst, {"kind": "inspection-copy-only", "source_receipt": expected_sha, "scope": scope})
+    return scope
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="action", required=True)
     for act in ["capture", "inspect"]:
-        s = sub.add_parser(act)
+        hint = ("Capture committed project references; finish saving any recovered editor first."
+                if act == "capture" else
+                "Recheck referenced assets against the native deck contract; never reactivate a library or consent.")
+        s = sub.add_parser(act, description=hint)
         s.add_argument("source", type=Path)
         s.add_argument("new_destination", type=Path)
         if act == "inspect":
@@ -174,4 +198,4 @@ if __name__ == "__main__":
     if a.action == "capture":
         print(snapshot(a.source, a.new_destination))
     else:
-        inspect(a.source, a.new_destination, a.receipt_sha256)
+        print(json.dumps(inspect(a.source, a.new_destination, a.receipt_sha256), ensure_ascii=False))

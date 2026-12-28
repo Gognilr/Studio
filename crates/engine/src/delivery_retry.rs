@@ -196,7 +196,7 @@ fn quality(sub: &Value) -> bool {
         && sub["recognized"]
             .as_str()
             .is_some_and(|x| !x.trim().is_empty())
-        && sub["alignment_policy"] == "studio-align-v2/bounded-counts"
+        && sub["alignment_policy"] == super::ALIGN_POLICY
         && sub["human_listening_performed"] == false
 }
 // Caller may enter ONLY after a successful complete fresh Python input guard,
@@ -215,7 +215,7 @@ pub(super) fn capture_qualified(
         if sub["needs_speech_review"] == true {
             continue;
         }
-        if !quality(&sub) {
+        if !quality(&sub) || !super::receipt_facts_current(u, &sub) {
             return Err(BAD_RECEIPT.into());
         }
         // Do not convert merely generated/unknown rows into qualified items.
@@ -300,7 +300,7 @@ mod tests {
         let count = u.narration.chars().count();
         json!({"needs_speech_review":flag,"signal_ok":true,"audio_sha256":sha,
            "narration":u.narration,"recognized":u.narration,"raw_phoneme_ratio":1.0,"phoneme_ratio":1.0,
-           "critical_flags":[],"alignment_policy":"studio-align-v2/bounded-counts","human_listening_performed":false,
+           "critical_flags":[],"alignment_policy":super::ALIGN_POLICY,"human_listening_performed":false,
            "seconds":1.0,"char_times":(0..=count).map(|i|i as f64/count as f64).collect::<Vec<_>>(),
            "cues":[{"text":u.narration,"start":0.0,"end":1.0}]})
     }

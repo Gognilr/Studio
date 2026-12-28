@@ -114,5 +114,83 @@
     "repeat": 121,
     "reading": "甲。",
     "ok": false
+  },
+  {
+    "id": "FIX06-1",
+    "source": "等待10分钟。",
+    "reading": "等待100分钟。",
+    "ok": false
+  },
+  {
+    "id": "FIX06-2",
+    "source": "等待10分钟。",
+    "reading": "等待一百分钟。",
+    "ok": false
+  },
+  {
+    "id": "FIX06-3",
+    "source": "等待10分钟。",
+    "reading": "等待10秒。",
+    "ok": false
+  },
+  {
+    "id": "FIX06-4",
+    "source": "不能开启，应当关闭。",
+    "reading": "应当开启，不能关闭。",
+    "ok": false
+  },
+  {
+    "id": "FIX06-5",
+    "source": "第1页，等待6分钟。",
+    "reading": "第一页，等待6分钟。",
+    "ok": true
+  },
+  {
+    "id": "FIX06-6",
+    "source": "第1页，等待6分钟；等待6分钟。",
+    "reading": "第一页，等待六分钟；等待六分钟。",
+    "ok": true
+  },
+  {
+    "id": "FIX06-7",
+    "source": "第1页，等待6分钟；等待6分钟。",
+    "reading": "第一页，等待六分钟。",
+    "ok": false
+  },
+  {
+    "id": "FIX06-8",
+    "source": "温度为负六度。",
+    "reading": "温度为六度。",
+    "ok": false
+  },
+  {
+    "id": "FIX06-9",
+    "source": "测量六毫克。",
+    "reading": "测量六微克。",
+    "ok": false
+  },
+  {
+    "id": "FIX06-10",
+    "source": "“设备”正常。",
+    "reading": "设备正常。",
+    "ok": true
+  },
+  {
+    "id": "FIX06-11",
+    "source": "等待6分钟。\n第1页。",
+    "reading": "等待六分钟。\n第一页。",
+    "ok": true
+  },
+  {
+    "id": "FIX06-compound",
+    "source": "速度为6m/s。",
+    "reading": "速度为6m/h。",
+    "ok": false
+  },
+  {
+    "id": "FIX06-force",
+    "source": "输出为6马力。",
+    "reading": "输出为6海里。",
+    "ok": false
   }
 ]

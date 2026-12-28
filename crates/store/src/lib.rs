@@ -478,6 +478,41 @@ impl StudioStore {
         draft: &DraftCourse,
         context_changed: bool,
     ) -> Result<u32, StoreError> {
+        self.save_draft_edit(
+            project_id,
+            base_revision,
+            expected_seq,
+            draft,
+            context_changed,
+            None,
+        )
+        .await
+    }
+
+    /// Inspect a bounded, exact local generation for *editing recovery only*. The
+    /// caller still selects the active revision from SQLite and verifies draft/source.
+    pub fn edit_generation(
+        &self,
+        id: &str,
+        rev: u32,
+        seq: u32,
+    ) -> Option<(DraftCourse, Option<String>)> {
+        uuid::Uuid::parse_str(id).ok()?;
+        let s = snapshot::read_slot(&self.revision_dir(id, rev), id, rev, seq)?;
+        let d = serde_json::from_str(&s.draft_json).ok()?;
+        let edit = snapshot::read_edit(&self.revision_dir(id, rev), &s.receipt);
+        Some((d, edit))
+    }
+
+    pub async fn save_draft_edit(
+        &self,
+        project_id: &str,
+        base_revision: u32,
+        expected_seq: u32,
+        draft: &DraftCourse,
+        context_changed: bool,
+        edit: Option<String>,
+    ) -> Result<u32, StoreError> {
         self.ensure_writable()?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query(
@@ -552,7 +587,7 @@ impl StudioStore {
             .bind(&draft.title)
             .execute(&mut *tx)
             .await?;
-        if let Err(err) = next.stage(&dir) {
+        if let Err(err) = next.stage_edit(&dir, edit.as_deref()) {
             let _ = committed(Access::Recover); // restore a receipt if only its replacement succeeded
             return Err(err);
         }
@@ -591,7 +626,8 @@ impl StudioStore {
 
     /// Copy only a verified revision; project.json mirrors the SQLite pointer.
     pub async fn fork_revision(&self, project_id: &str, from_rev: u32) -> Result<u32, StoreError> {
-        self.fork_at(project_id, from_rev, None).await
+        self.fork_at(project_id, from_rev, None, None, |_, _, _| Ok(()))
+            .await
     }
     /// User-visible copy requires this exact, saved, currently active revision.
     pub async fn fork_current_revision(
@@ -600,13 +636,29 @@ impl StudioStore {
         from_rev: u32,
         seq: u32,
     ) -> Result<u32, StoreError> {
-        self.fork_at(project_id, from_rev, Some(seq)).await
+        self.fork_current_with(project_id, from_rev, seq, None, |_, _, _| Ok(()))
+            .await
+    }
+    /// Stage and verify caller-owned version assets while SQLite still points at the old revision.
+    /// Uncommitted directories are never addressable as revisions; retries allocate a fresh name.
+    pub async fn fork_current_with(
+        &self,
+        project_id: &str,
+        from_rev: u32,
+        seq: u32,
+        cursor: Option<(&str, Option<&str>)>,
+        prepare: impl FnOnce(u32, &Path, &str) -> Result<(), StoreError> + Send,
+    ) -> Result<u32, StoreError> {
+        self.fork_at(project_id, from_rev, Some(seq), cursor, prepare)
+            .await
     }
     async fn fork_at(
         &self,
         project_id: &str,
         from_rev: u32,
         expected_seq: Option<u32>,
+        cursor: Option<(&str, Option<&str>)>,
+        prepare: impl FnOnce(u32, &Path, &str) -> Result<(), StoreError> + Send,
     ) -> Result<u32, StoreError> {
         self.ensure_writable()?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -659,6 +711,7 @@ impl StudioStore {
         let now = Utc::now().to_rfc3339();
         let fork = Snapshot::new(project_id, new_rev, 1, source.draft_json, &now);
         fork.stage(&dst_dir)?;
+        prepare(new_rev, &dst_dir, &now)?;
         sqlx::query(
             "INSERT INTO revisions (project_id, rev, parent_rev, draft_seq, source_sha, plan_sha, speaker_rev, engine_sha, state, created_at)
              VALUES (?1, ?2, ?3, 1, ?4, ?5, NULL, NULL, 'draft', ?6)",
@@ -678,6 +731,14 @@ impl StudioStore {
             .bind(project_id)
             .execute(&mut *tx)
             .await?;
+        if let Some((step, unit)) = cursor {
+            sqlx::query("UPDATE projects SET last_step=?,last_unit=? WHERE id=?")
+                .bind(step)
+                .bind(unit)
+                .bind(project_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         meta.active_revision = new_rev;
         meta.last_good_revision = row.try_get("last_good_rev")?;
         meta.updated_at = now;

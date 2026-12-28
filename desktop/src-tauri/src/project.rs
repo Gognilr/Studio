@@ -11,6 +11,8 @@ use studio_store::{atomic_write, ProjectSummary, StoreError, StudioStore};
 pub mod images;
 pub mod migration;
 pub mod page_pack;
+#[cfg(all(test, windows))]
+mod snapshot_inspection_test;
 
 const MIB: u64 = 1024 * 1024;
 const MAX_WORKSPACE: u64 = 2 * MIB;
@@ -76,6 +78,7 @@ pub struct Opened {
     pub draft: DraftCourse,
     pub read_only: bool,
     pub workspace: Option<Workspace>,
+    pub workspace_recovery: bool,
     pub deck: Option<ParsedDeckResult>,
 }
 
@@ -225,6 +228,46 @@ impl Workspace {
         draft: &DraftCourse,
         u: &studio_domain::DraftUnit,
     ) -> String {
+        let mut fields = self.reading_identity(id, rev, seq, draft, u);
+        if let Some(hash) = self.slide_images.get(&u.page) {
+            fields
+                .as_array_mut()
+                .expect("identity tuple")
+                .push(serde_json::json!(hash));
+        }
+        if let Some(pair) = u.question_id.as_ref() {
+            let members: Vec<_> = draft
+                .units
+                .iter()
+                .filter(|v| v.question_id.as_ref() == Some(pair))
+                .map(|v| {
+                    serde_json::json!([
+                        v.id,
+                        v.kind,
+                        v.chapter,
+                        v.thinking_ms,
+                        v.card
+                            .as_ref()
+                            .map(|c| (&c.question, &c.options, &c.answer, &c.takeaway))
+                    ])
+                })
+                .collect();
+            fields
+                .as_array_mut()
+                .expect("identity tuple")
+                .push(serde_json::json!(members));
+        }
+        fields.to_string()
+    }
+
+    fn reading_identity(
+        &self,
+        id: &str,
+        rev: u32,
+        seq: u32,
+        draft: &DraftCourse,
+        u: &studio_domain::DraftUnit,
+    ) -> serde_json::Value {
         serde_json::json!([
             id,
             rev,
@@ -236,7 +279,6 @@ impl Workspace {
             u.narration,
             u.tts_input
         ])
-        .to_string()
     }
 
     fn bound_ids(&self, id: &str, rev: u32, seq: u32, draft: &DraftCourse) -> BTreeSet<String> {
@@ -333,19 +375,188 @@ fn load_workspace(
     let dir = revision_dir(store, id, rev)?;
     let bytes = bounded_read(&dir, &format!("editor.seq{seq}.json"), MAX_WORKSPACE)?;
     let mut file: WorkspaceFile = serde_json::from_slice(&bytes).ok()?;
-    let bound = file.workspace.bound_ids(id, rev, seq, draft);
+    if file.project_id != id
+        || file.revision != rev
+        || file.seq != seq
+        || file.draft_sha != sha256_hex(&serde_json::to_vec(draft).ok()?)
+        || !file.workspace.matches(draft)
+    {
+        return None;
+    }
+    let mut bound = file.workspace.bound_ids(id, rev, seq, draft);
+    // Older immutable sidecars bound reading and logical page but not the selected digest.
+    // Accept those only on read, at their original sequence and after verifying selected bytes.
+    for u in draft
+        .units
+        .iter()
+        .filter(|u| u.question_id.is_none() && file.workspace.slide_images.contains_key(&u.page))
+    {
+        if file.workspace.review_bindings.get(&u.id)
+            == Some(
+                &file
+                    .workspace
+                    .reading_identity(id, rev, seq, draft, u)
+                    .to_string(),
+            )
+        {
+            bound.insert(u.id.clone());
+        }
+    }
+    if !bound.is_empty() && !file.workspace.slide_images.is_empty() {
+        let image_dir = file
+            .workspace
+            .source_slug
+            .as_deref()
+            .and_then(|s| deck_dir(store.data_root(), s))
+            .and_then(|d| child(&d, "slides"));
+        for (page, hash) in &file.workspace.slide_images {
+            if image_dir
+                .as_deref()
+                .and_then(|d| images::read_image(d, *page, Some(hash), images::PAGE_LIMIT))
+                .is_none()
+            {
+                for u in draft.units.iter().filter(|u| u.page == *page) {
+                    bound.remove(&u.id);
+                }
+            }
+        }
+    }
+    for q in draft
+        .units
+        .iter()
+        .filter(|u| studio_domain::quiz::leaking_question(draft, u))
+    {
+        bound.remove(&q.id);
+    }
     file.workspace
         .reviewed_ids
         .retain(|unit| bound.contains(unit));
     file.workspace
         .review_bindings
         .retain(|unit, _| bound.contains(unit));
-    (file.project_id == id
-        && file.revision == rev
-        && file.seq == seq
-        && file.draft_sha == sha256_hex(&serde_json::to_vec(draft).ok()?)
-        && file.workspace.matches(draft))
-    .then_some(file.workspace)
+    Some(file.workspace)
+}
+
+/// Editing projection only: never carry sign-offs or speaker authority across a gap.
+fn unsigned(mut w: Workspace) -> Workspace {
+    w.reviewed_ids.clear();
+    w.review_bindings.clear();
+    w.speaker_id = None;
+    w.speaker_rev = None;
+    w
+}
+
+fn generation_edit(
+    store: &StudioStore,
+    id: &str,
+    rev: u32,
+    seq: u32,
+    source: &str,
+) -> Option<Workspace> {
+    let (d, edit) = store.edit_generation(id, rev, seq)?;
+    if d.source_sha256 != source {
+        return None;
+    }
+    load_workspace(store, id, rev, seq, &d).or_else(|| {
+        let w = unsigned(serde_json::from_str(&edit?).ok()?);
+        w.matches(&d).then_some(w)
+    })
+}
+
+/// Old clients could advance the draft without supplying edit metadata. Only an
+/// exact preceding slot in this revision may contribute; intersect with current
+/// units/pages, never substitute the prior draft or its sign-offs.
+fn edit_fallback(
+    store: &StudioStore,
+    id: &str,
+    rev: u32,
+    seq: u32,
+    draft: &DraftCourse,
+) -> Option<Workspace> {
+    let dir = revision_dir(store, id, rev)?;
+    if !matches!(std::fs::symlink_metadata(dir.join(format!("editor.seq{seq}.json"))),Err(ref e) if e.kind()==std::io::ErrorKind::NotFound)
+    {
+        return None; // corrupt/foreign canonical is not a split publication
+    }
+    let (current, edit) = store.edit_generation(id, rev, seq)?;
+    if current != *draft {
+        return None;
+    }
+    if let Some(edit) = edit {
+        let w = unsigned(serde_json::from_str(&edit).ok()?);
+        return w.matches(draft).then_some(w);
+    }
+    let old_seq = seq.checked_sub(1)?;
+    let (old, _) = store.edit_generation(id, rev, old_seq)?;
+    let mut w = unsigned(generation_edit(
+        store,
+        id,
+        rev,
+        old_seq,
+        &draft.source_sha256,
+    )?);
+    let units: BTreeMap<_, _> = draft
+        .units
+        .iter()
+        .map(|u| (u.id.as_str(), u.page))
+        .collect();
+    w.annotations
+        .retain(|a| units.get(a.unit_id.as_str()) == Some(&a.page));
+    // Legacy model provenance and annotations refer to the previous wording.
+    w.model_sources.clear();
+    w.annotations.retain(|a| {
+        let Some(u) = draft.units.iter().find(|u| u.id == a.unit_id) else {
+            return false;
+        };
+        // Annotations must not attach to changed narration via a recycled ID.
+        old.units
+            .iter()
+            .find(|v| v.id == a.unit_id)
+            .is_some_and(|v| v.page == u.page && v.narration == u.narration)
+    });
+    w.slide_images.retain(|page, _| *page <= draft.page_count);
+    if w.last_unit
+        .as_deref()
+        .is_some_and(|id| !units.contains_key(id))
+    {
+        w.last_unit = None;
+    }
+    w.matches(draft).then_some(w)
+}
+
+pub(super) fn prepare_edit(
+    store: &StudioStore,
+    id: &str,
+    rev: u32,
+    seq: u32,
+    draft: &DraftCourse,
+    w: Workspace,
+) -> Result<String, String> {
+    let w = unsigned(w);
+    if !w.matches(draft) {
+        return Err("编排内容与当前讲稿不一致，未写入".into());
+    }
+    // Retain a previously issued selection even while offline, but never let a
+    // caller manufacture an issued digest via an unconfirmed edit snapshot.
+    let prior = store
+        .edit_generation(id, rev, seq)
+        .filter(|(d, _)| d.source_sha256 == draft.source_sha256)
+        .and_then(|(d, _)| {
+            generation_edit(store, id, rev, seq, &d.source_sha256)
+                .or_else(|| edit_fallback(store, id, rev, seq, &d))
+        });
+    let mut novel = w.clone();
+    novel.slide_images.retain(|page, digest| {
+        !prior.as_ref().is_some_and(|p| {
+            p.source_slug == w.source_slug && p.slide_images.get(page) == Some(digest)
+        })
+    });
+    images::verify_workspace(store.data_root(), &novel, draft, None)?;
+    let json = serde_json::to_string(&w).map_err(|e| e.to_string())?;
+    if json.len() as u64 > MAX_WORKSPACE {
+        return Err("编排状态超出大小限制".into());
+    }
+    Ok(json)
 }
 
 /// Native worker input only; do not use restored display data or a renderer path.
@@ -366,12 +577,22 @@ pub(crate) async fn render_snapshot(
         .load_verified_draft(id, rev)
         .await
         .map_err(|e| e.to_string())?;
-    if current != seq
-        || draft.source_sha256 != project.source_sha
-        || validate_draft(&draft).is_err()
-    {
+    if current != seq || draft.source_sha256 != project.source_sha {
         return Err("已保存课程版本或来源无效".into());
     }
+    validate_draft(&draft).map_err(|v| {
+        v.issues()
+            .first()
+            .map(|i| {
+                format!(
+                    "第 {} 页语段 {}：{}",
+                    i.page.unwrap_or(0),
+                    i.unit_id.as_deref().unwrap_or(""),
+                    i.message
+                )
+            })
+            .unwrap_or_else(|| "课程无效".to_owned())
+    })?;
     let workspace = load_workspace(store, id, rev, seq, &draft)
         .ok_or("当前保存版本缺少有效编排回执，请重新保存")?;
     let actual: BTreeSet<_> = workspace.reviewed_ids.iter().map(String::as_str).collect();
@@ -433,7 +654,9 @@ pub async fn open(store: &StudioStore, req: IpcRequest<OpenBody>) -> IpcResponse
         Ok(pair) => pair,
         Err(e) => return error(e),
     };
-    if draft.source_sha256 != project.source_sha || validate_draft(&draft).is_err() {
+    if draft.source_sha256 != project.source_sha
+        || !studio_domain::validate::repairable_draft(&draft)
+    {
         return IpcResponse::failure("INVALID_DRAFT", "草稿结构或来源不一致，未载入", false, None);
     }
     let read_only = match store.is_editable_revision(id, rev).await {
@@ -441,6 +664,10 @@ pub async fn open(store: &StudioStore, req: IpcRequest<OpenBody>) -> IpcResponse
         Err(e) => return error(e),
     };
     let mut workspace = load_workspace(store, id, rev, seq, &draft);
+    let workspace_recovery = workspace.is_none() && {
+        workspace = edit_fallback(store, id, rev, seq, &draft);
+        workspace.is_some()
+    };
     // The saved cursor is view state only: never merge it into render_snapshot.
     if let (Some(w), Some(dir)) = (workspace.as_mut(), revision_dir(store, id, rev)) {
         if let Some((step, unit)) = saved_cursor(&dir, seq, &draft) {
@@ -460,6 +687,7 @@ pub async fn open(store: &StudioStore, req: IpcRequest<OpenBody>) -> IpcResponse
             project,
             draft,
             read_only,
+            workspace_recovery,
             workspace,
             deck,
         },
@@ -633,6 +861,13 @@ pub async fn save_workspace(store: &StudioStore, req: IpcRequest<Workspace>) -> 
     let cursor = (req.body.last_step.clone(), req.body.last_unit.clone());
     let write = || -> Result<(), String> {
         let reviewed: BTreeSet<_> = req.body.reviewed_ids.iter().cloned().collect();
+        if draft
+            .units
+            .iter()
+            .any(|q| reviewed.contains(&q.id) && studio_domain::quiz::leaking_question(&draft, q))
+        {
+            return Err("题干提前揭示答案，不可登记已核对。".into());
+        }
         if reviewed.len() != req.body.reviewed_ids.len()
             || req.body.review_bindings.len() != reviewed.len()
             || req.body.bound_ids(id, rev, seq, &draft) != reviewed
@@ -642,8 +877,12 @@ pub async fn save_workspace(store: &StudioStore, req: IpcRequest<Workspace>) -> 
         if !req.body.matches(&draft) {
             return Err("编排状态与当前草稿不匹配".into());
         }
-        images::verify_workspace(store.data_root(), &req.body, &draft)?;
         let dir = revision_dir(store, id, rev).ok_or("项目版本目录无效")?;
+        let prior = edit_fallback(store, id, rev, seq, &draft).or_else(|| {
+            seq.checked_sub(1)
+                .and_then(|n| generation_edit(store, id, rev, n, &draft.source_sha256))
+        });
+        images::verify_workspace(store.data_root(), &req.body, &draft, prior.as_ref())?;
         let file = WorkspaceFile {
             project_id: id.into(),
             revision: rev,
@@ -760,6 +999,114 @@ mod tests {
         drop(store);
     }
 
+    #[tokio::test]
+    async fn fix07_saved_snapshot_rejects_leak_but_old_bad_draft_can_be_reopened_and_repaired() {
+        check_early_answer_recovery("正确答案是乙项。").await;
+    }
+    #[tokio::test]
+    async fn r204_direct_snapshot_pause() {
+        check_early_answer_recovery("正确答案是，乙项。").await;
+    }
+    #[tokio::test]
+    async fn r204_direct_snapshot_selection() {
+        check_early_answer_recovery("本题选乙项。").await;
+    }
+    #[tokio::test]
+    async fn r204_direct_snapshot_reverse() {
+        check_early_answer_recovery("乙项就是正确答案。").await;
+    }
+    async fn check_early_answer_recovery(leak: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let store = StudioStore::open(temp.path()).await.unwrap().store;
+        let q = "本节选哪项？";
+        let opts = ["甲项", "乙项"];
+        let answer = "正确答案是乙项。";
+        let mut d:DraftCourse=serde_json::from_value(json!({"schema_version":1,"title":"练习","audience":"内部","source_sha256":"a".repeat(64),"page_count":1,
+          "chapters":[{"id":1,"title":"练习"}],"core_items":[{"id":"k","page":1,"text":"讲稿"}],"units":[
+            {"id":"intro","kind":"lecture","chapter":1,"page":1,"core_ids":["k"],"narration":"开场。"},
+            {"id":"q","kind":"question","chapter":1,"page":1,"core_ids":["k"],"question_id":"pair","thinking_ms":6000,"narration":"请作答。","card":{"question":q,"options":opts}},
+            {"id":"a","kind":"answer","chapter":1,"page":1,"core_ids":["k"],"question_id":"pair","narration":answer,"card":{"question":q,"options":opts,"answer":"乙项"}}]})).unwrap();
+        let id = ok(
+            create_in_store(
+                &store,
+                request(
+                    "",
+                    0,
+                    ProjectCreateBody {
+                        title: d.title.clone(),
+                        source_sha256: d.source_sha256.clone(),
+                        draft: d.clone(),
+                    },
+                ),
+            )
+            .await
+            .unwrap(),
+            1,
+        )
+        .id;
+        d.units[1].narration = leak.to_owned();
+        let make_ws = |draft: &DraftCourse, seq| {
+            let mut w = workspace();
+            w.annotations.clear();
+            w.source_slug = None;
+            w.reviewed_ids = draft.units.iter().map(|u| u.id.clone()).collect();
+            w.bind_test_reviews(&id, 1, seq, draft)
+        };
+        let saved = save_in_store(&store, request(&id, 1, DraftSaveBody { draft: d.clone() }))
+            .await
+            .unwrap();
+        if let IpcResponse::Ok { .. } = saved {
+            ok(
+                save_workspace(&store, request(&id, 2, make_ws(&d, 2))).await,
+                2,
+            );
+            let (snap, w, _) = render_snapshot(&store, &id, 1, 2).await.unwrap();
+            println!("UNSAFE baseline: saved seq=2, reviews {}/{}, production snapshot positions q={} / think={}ms / a={}",w.reviewed_ids.len(),snap.units.len(),snap.units[1].narration,snap.units[1].thinking_ms,snap.units[2].narration);
+            panic!("leaking question accepted");
+        }
+        failure(saved, "VALIDATION_FAILED");
+        // Seed historical bytes via lower storage layer, never via new product validation.
+        assert_eq!(store.save_draft(&id, 1, 1, &d).await.unwrap(), 2);
+        failure(
+            save_workspace(&store, request(&id, 2, make_ws(&d, 2))).await,
+            "WORKSPACE_SAVE_FAILED",
+        );
+        let old = ok(open(&store, request(&id, 2, OpenBody {})).await, 2);
+        assert!(!old.read_only);
+        assert_eq!(old.draft.units[1].narration, leak);
+        assert!(render_snapshot(&store, &id, 1, 2)
+            .await
+            .err()
+            .unwrap()
+            .contains("提前揭示"));
+        d.units[1].narration = "请比较甲项、乙项。".to_owned();
+        ok(
+            save_in_store(&store, request(&id, 2, DraftSaveBody { draft: d.clone() }))
+                .await
+                .unwrap(),
+            3,
+        );
+        ok(
+            save_workspace(&store, request(&id, 3, make_ws(&d, 3))).await,
+            3,
+        );
+        let (snap, w, _) = render_snapshot(&store, &id, 1, 3).await.unwrap();
+        assert_eq!(w.reviewed_ids.len(), 3);
+        assert_eq!(snap.units[1].thinking_ms, 6000);
+        assert_eq!(snap.units[2].narration, answer);
+        let old_bind = make_ws(&d, 3).review_bindings;
+        d.units[2].card.as_mut().unwrap().answer = Some("甲项".into());
+        let changed = make_ws(&d, 3);
+        assert_ne!(old_bind["q"], changed.review_bindings["q"]);
+        d.units[1].card.as_mut().unwrap().options.reverse();
+        d.units[2].card.as_mut().unwrap().options.reverse();
+        assert_ne!(
+            changed.review_bindings["q"],
+            make_ws(&d, 3).review_bindings["q"]
+        );
+        println!("safe: rejected bad direct save, reviewed sidecar and snapshot; old seq2 reopened verbatim; repaired seq3 3/3 reviewed: q -> 6000ms -> a; paired review proof changed on answer/reorder");
+        close_fixture_store(store).await;
+    }
     #[tokio::test]
     async fn reopen_exact_draft_and_workspace_and_fail_closed_on_stale_or_missing_evidence() {
         let parent = std::env::temp_dir().canonicalize().unwrap();
@@ -1039,6 +1386,33 @@ mod tests {
 
     #[tokio::test]
     async fn reordered_deck_manual_png_is_verified_saved_and_reopened_by_logical_page() {
+        reordered_manual(None).await;
+    }
+    #[tokio::test]
+    async fn reordered_deck_manual_png_fork_rejects_damage_without_switching() {
+        reordered_manual(Some(Scenario::Fork)).await;
+    }
+    #[tokio::test]
+    async fn r2_01_reopens_after_rejected_review() {
+        reordered_manual(Some(Scenario::LegacyGap)).await;
+    }
+    #[tokio::test]
+    async fn r2_01_reopens_with_slides_directory_unavailable() {
+        reordered_manual(Some(Scenario::MissingDir)).await;
+    }
+    #[tokio::test]
+    async fn r2_01_exact_two_phase_input() {
+        reordered_manual(Some(Scenario::Modern)).await;
+    }
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    enum Scenario {
+        Fork,
+        LegacyGap,
+        MissingDir,
+        Modern,
+    }
+    async fn reordered_manual(scenario: Option<Scenario>) {
+        let test_fork = scenario == Some(Scenario::Fork);
         use crate::{decode_base64_std, encode_base64_std, import_deck, DeckImportBytesBody};
         const WIDE: &str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAJCAIAAAC0SDtlAAAADklEQVR4nGNgGAVDEgAAAbkAAftY4pIAAAAASUVORK5CYII=";
         const STANDARD: &str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAADElEQVR4nGNgIAoAAAAnAAHKRxGqAAAAAElFTkSuQmCC";
@@ -1046,7 +1420,7 @@ mod tests {
         let name = format!(
             "studio-images-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_micros()
+            uuid::Uuid::new_v4()
         );
         let root = parent.join(&name);
         std::fs::create_dir(&root).unwrap();
@@ -1273,7 +1647,7 @@ mod tests {
         assert!(render_selected_images(&root, &selected, &restored.draft, Some(&first)).is_err());
         std::fs::write(&ordinary, decode_base64_std(WIDE).unwrap()).unwrap();
         let asset = dir.join(format!("slides/manual_002_{}.png", png.sha256));
-        std::fs::write(asset, decode_base64_std(WIDE).unwrap()).unwrap();
+        std::fs::write(&asset, decode_base64_std(WIDE).unwrap()).unwrap();
         assert!(render_images(&root, &selected, &restored.draft)
             .unwrap_err()
             .contains("第 2 页"));
@@ -1283,6 +1657,330 @@ mod tests {
             !pages[0].missing_image && pages[1].missing_image && pages[1].image_data_url.is_none()
         );
         assert_eq!(damaged.draft.units[1].narration, "正文");
+        // FIX-01: page 1 has a valid native render AND a different selected manual PNG.
+        std::fs::write(&asset, decode_base64_std(STANDARD).unwrap()).unwrap();
+        let manual = images::stage(&root, image(822, 1, STANDARD, &sha)).unwrap();
+        let mut base = draft.clone();
+        let mut seq = 1;
+        while seq < 9 {
+            base.audience = format!("synthetic {seq}");
+            seq = store.save_draft(id, 1, seq, &base).await.unwrap();
+        }
+        selected.slide_images.insert(1, manual.sha256.clone());
+        selected = selected.bind_test_reviews(id, 1, seq, &base);
+        ok(
+            save_workspace(&store, request(id, seq, selected.clone())).await,
+            seq,
+        );
+        if test_fork {
+            // An earlier release's issued review remains valid for identical verified bytes,
+            // but its reading-only proof cannot certify a newly written manual selection.
+            let old_proof = selected
+                .reading_identity(id, 1, seq, &base, &base.units[0])
+                .to_string();
+            assert_ne!(selected.review_bindings["intro"], old_proof);
+            let mut legacy = selected.clone();
+            legacy.review_bindings.insert("intro".into(), old_proof);
+            failure(
+                save_workspace(&store, request(id, seq, legacy.clone())).await,
+                "WORKSPACE_SAVE_FAILED",
+            );
+            let path = revision_dir(&store, id, 1)
+                .unwrap()
+                .join("editor.seq9.json");
+            let mut old: WorkspaceFile =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            old.workspace = legacy;
+            atomic_write(&path, &serde_json::to_vec(&old).unwrap()).unwrap();
+            let intact = ok(open(&store, request(id, 0, OpenBody {})).await, 9);
+            assert_eq!(intact.workspace.unwrap().reviewed_ids, ["intro"]);
+        }
+        std::fs::write(
+            dir.join(format!("slides/manual_001_{}.png", manual.sha256)),
+            b"broken fixture",
+        )
+        .unwrap();
+        let damaged = ok(open(&store, request(id, 0, OpenBody {})).await, seq);
+        assert!(damaged.deck.unwrap().slides[0].missing_image);
+        if test_fork {
+            let result = migration::fork(&store, request(id, 9, migration::ForkBody {})).await;
+            assert!(matches!(result, IpcResponse::Err { .. }));
+            close_fixture_store(store).await;
+            let reopened = StudioStore::open(&root).await.unwrap().store;
+            let old = ok(open(&reopened, request(id, 0, OpenBody {})).await, 9);
+            assert!(
+                old.workspace.unwrap().reviewed_ids.is_empty()
+                    && old.deck.unwrap().slides[0].missing_image
+            );
+            std::fs::write(
+                dir.join(format!("slides/manual_001_{}.png", manual.sha256)),
+                decode_base64_std(STANDARD).unwrap(),
+            )
+            .unwrap();
+            let copy = migration::fork(&reopened, request(id, 9, migration::ForkBody {})).await;
+            let IpcResponse::Ok {
+                data,
+                revision: Some(2),
+                draft_seq: Some(1),
+                ..
+            } = copy
+            else {
+                panic!("repaired source must fork to v2")
+            };
+            let w = data.workspace.unwrap();
+            assert!(
+                w.reviewed_ids.is_empty() && w.review_bindings.is_empty() && w.speaker_id.is_none()
+            );
+            assert_eq!(w.slide_images[&1], manual.sha256);
+            assert!(!data.workspace_recovery && !data.deck.unwrap().slides[0].missing_image);
+            println!("R02 same v1/seq9: broken=refused stayed v1; repaired=v2/seq1 selected={} reviews=0 deck=present",manual.sha256);
+            close_fixture_store(reopened).await;
+            std::fs::remove_dir_all(child(&parent, &name).unwrap()).unwrap();
+            return;
+        }
+        if scenario == Some(Scenario::Modern) {
+            let mut w = damaged.workspace.unwrap();
+            w.reviewed_ids = vec!["intro".into()];
+            assert_eq!(
+                ok(
+                    crate::save_checked_in_store(
+                        &store,
+                        request(
+                            id,
+                            9,
+                            DraftSaveBody {
+                                draft: base.clone()
+                            }
+                        ),
+                        true,
+                        Some(w.clone())
+                    )
+                    .await
+                    .unwrap(),
+                    10
+                ),
+                10
+            );
+            let rejected = w.clone().bind_test_reviews(id, 1, 10, &base);
+            failure(
+                save_workspace(&store, request(id, 10, rejected.clone())).await,
+                "WORKSPACE_SAVE_FAILED",
+            );
+            let gap = ok(open(&store, request(id, 0, OpenBody {})).await, 10);
+            assert!(
+                gap.workspace_recovery
+                    && gap.workspace.unwrap().reviewed_ids.is_empty()
+                    && gap.deck.unwrap().slides[0].missing_image
+            );
+            base.audience = "新班次".into();
+            w.reviewed_ids.clear();
+            w.review_bindings.clear();
+            assert_eq!(
+                ok(
+                    crate::save_checked_in_store(
+                        &store,
+                        request(
+                            id,
+                            10,
+                            DraftSaveBody {
+                                draft: base.clone()
+                            }
+                        ),
+                        false,
+                        Some(w.clone())
+                    )
+                    .await
+                    .unwrap(),
+                    11
+                ),
+                11
+            );
+            ok(save_workspace(&store, request(id, 11, w.clone())).await, 11);
+            failure(
+                save_workspace(&store, request(id, 10, rejected)).await,
+                "REVISION_CONFLICT",
+            );
+            close_fixture_store(store).await;
+            let db = StudioStore::open(&root).await.unwrap().store;
+            let actual = ok(open(&db, request(id, 0, OpenBody {})).await, 11);
+            let got = actual.workspace.unwrap();
+            assert_eq!(actual.draft.audience, "新班次");
+            assert!(
+                !actual.workspace_recovery
+                    && actual.deck.unwrap().slides[0].missing_image
+                    && got.reviewed_ids.is_empty()
+            );
+            assert_eq!(got.slide_images[&1], manual.sha256);
+            assert!(
+                render_snapshot(&db, id, 1, 11).await.is_err()
+                    && render_images(&root, &got, &base).is_err()
+            );
+            println!("current full IPC payload readback: v1 [seq10 reviewed intro: rejected] [seq11 audience=新班次 selected={} reviewed=0 missing=true] late seq10 refused",manual.sha256);
+            close_fixture_store(db).await;
+            std::fs::remove_dir_all(child(&parent, &name).unwrap()).unwrap();
+            return;
+        }
+        if matches!(scenario, Some(Scenario::LegacyGap | Scenario::MissingDir)) {
+            let missing_dir = scenario == Some(Scenario::MissingDir);
+            let mut w = damaged.workspace.unwrap();
+            if missing_dir {
+                std::fs::rename(dir.join("slides"), dir.join("offline-slides")).unwrap();
+            } else {
+                w.reviewed_ids = vec!["intro".into()];
+            }
+            base.audience = "新班次".into();
+            // Replay a legacy split publication: no current canonical sidecar.
+            let next = store.save_draft(id, 1, seq, &base).await.unwrap();
+            w = w.bind_test_reviews(id, 1, next, &base);
+            for _ in 0..2 {
+                failure(
+                    save_workspace(&store, request(id, next, w.clone())).await,
+                    "WORKSPACE_SAVE_FAILED",
+                );
+            }
+            close_fixture_store(store).await;
+            let db = StudioStore::open(&root).await.unwrap().store;
+            let opened = ok(open(&db, request(id, 0, OpenBody {})).await, next);
+            println!(
+                "after reopen: v{} seq={next} audience={} workspace={} deck={}",
+                opened.project.active_rev,
+                opened.draft.audience,
+                opened.workspace.is_some(),
+                opened.deck.is_some()
+            );
+            assert_eq!(opened.draft.audience, "新班次");
+            assert!(opened.workspace_recovery);
+            let recovered = opened
+                .workspace
+                .expect("editable workspace must remain recoverable");
+            assert_eq!(recovered.slide_images.get(&1), Some(&manual.sha256));
+            assert!(recovered.reviewed_ids.is_empty() && recovered.review_bindings.is_empty());
+            assert!(opened.deck.unwrap().slides[0].missing_image);
+            assert!(render_snapshot(&db, id, 1, next).await.is_err());
+            if missing_dir {
+                std::fs::rename(dir.join("offline-slides"), dir.join("slides")).unwrap();
+            }
+            ok(
+                save_workspace(&db, request(id, next, recovered.clone())).await,
+                next,
+            );
+            assert!(render_images(&root, &recovered, &base).is_err());
+            println!(
+                "legacy recovery: v1 seq={next} selected={} reviews={:?} missing=true",
+                manual.sha256, recovered.reviewed_ids
+            );
+
+            // The real two-call client sends new edits with its draft, then the
+            // process is interrupted before sending the canonical workspace.
+            let mut edit = recovered;
+            edit.teaching_style = "concise".into();
+            edit.annotations[0].label = "本轮新标注".into();
+            edit.reviewed_ids = vec!["intro".into()]; // untrusted pre-confirmation claim
+            edit.speaker_id = Some("unconfirmed-speaker".into());
+            edit.speaker_rev = Some(1);
+            let newseq = next + 1;
+            assert_eq!(
+                ok(
+                    crate::save_checked_in_store(
+                        &db,
+                        request(
+                            id,
+                            next,
+                            DraftSaveBody {
+                                draft: base.clone()
+                            }
+                        ),
+                        true,
+                        Some(edit.clone())
+                    )
+                    .await
+                    .unwrap(),
+                    newseq
+                ),
+                newseq
+            );
+            close_fixture_store(db).await;
+            let db = StudioStore::open(&root).await.unwrap().store;
+            let resumed = ok(open(&db, request(id, 0, OpenBody {})).await, newseq);
+            assert!(resumed.workspace_recovery && resumed.deck.unwrap().slides[0].missing_image);
+            let mut latest = resumed.workspace.unwrap();
+            assert_eq!(latest.annotations[0].label, "本轮新标注");
+            assert_eq!(latest.teaching_style, "concise");
+            assert_eq!(latest.slide_images[&1], manual.sha256);
+            assert!(latest.reviewed_ids.is_empty() && latest.speaker_id.is_none());
+            failure(
+                save_workspace(&db, request(id, next, latest.clone())).await,
+                "REVISION_CONFLICT",
+            );
+            let false_review = edit.bind_test_reviews(id, 1, newseq, &base);
+            failure(
+                save_workspace(&db, request(id, newseq, false_review)).await,
+                "WORKSPACE_SAVE_FAILED",
+            );
+            let mut forgery = latest.clone();
+            forgery.slide_images.insert(1, "b".repeat(64));
+            failure(
+                crate::save_checked_in_store(
+                    &db,
+                    request(
+                        id,
+                        newseq,
+                        DraftSaveBody {
+                            draft: base.clone(),
+                        },
+                    ),
+                    true,
+                    Some(forgery),
+                )
+                .await
+                .unwrap(),
+                "WORKSPACE_SAVE_FAILED",
+            );
+            latest.last_step = "script".into();
+            for _ in 0..2 {
+                ok(
+                    save_workspace(&db, request(id, newseq, latest.clone())).await,
+                    newseq,
+                );
+            }
+            let confirmed = ok(open(&db, request(id, 0, OpenBody {})).await, newseq);
+            assert!(
+                !confirmed.workspace_recovery && confirmed.deck.unwrap().slides[0].missing_image
+            );
+            assert!(render_snapshot(&db, id, 1, newseq).await.is_err());
+            println!("journal and repeated ack: v1 seq={newseq} selected={} latestAnnotation={} reviewed=0 speaker=none late=refused source=present missing=true",manual.sha256,latest.annotations[0].label);
+            close_fixture_store(db).await;
+            std::fs::remove_dir_all(child(&parent, &name).unwrap()).unwrap();
+            return;
+        }
+        let mut w = damaged.workspace.unwrap();
+        let reviewed = w.reviewed_ids.clone();
+        base.audience = "新学员".into();
+        let next = store.save_draft(id, 1, seq, &base).await.unwrap();
+        assert_eq!(next, 10);
+        w.reviewed_ids.clear();
+        w.review_bindings.clear();
+        let save = save_workspace(&store, request(id, next, w.clone())).await;
+        // Even a rejected copy must leave the original, complete revision active.
+        let f = migration::fork(&store, request(id, next, migration::ForkBody {})).await;
+        let reopened = open(&store, request(id, 0, OpenBody {})).await;
+        eprintln!(
+            "FIX01 reviewed={reviewed:?}, save={:?}, fork={:?}, reopened={:?}",
+            matches!(save, IpcResponse::Ok { .. }),
+            matches!(f, IpcResponse::Ok { .. }),
+            match &reopened {
+                IpcResponse::Ok { revision, data, .. } => (revision, data.workspace.is_some()),
+                _ => (&None, false),
+            }
+        );
+        assert!(reviewed.is_empty());
+        ok(save, next);
+        assert!(matches!(f, IpcResponse::Err { .. }));
+        let restored = ok(reopened, next);
+        assert_eq!(restored.draft.audience, "新学员");
+        assert_eq!(restored.workspace.unwrap().slide_images[&1], manual.sha256);
+        assert!(restored.deck.unwrap().slides[0].missing_image);
+        assert!(render_images(&root, &w, &base).is_err());
         close_fixture_store(store).await;
         let verified = child(&parent, &name).unwrap();
         assert_eq!(verified, root);

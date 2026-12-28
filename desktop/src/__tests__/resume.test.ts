@@ -99,6 +99,33 @@ describe('Project entry points and receipt-driven persistence', () => {
     vi.restoreAllMocks();
   });
 
+  it('saves the current selection and audience after refusing a review of a damaged replacement', async () => {
+    opened.project.active_rev = 1;
+    opened.workspace!.slide_images = {1: pageHash};
+    opened.deck!.slides[0]!.missing_image = true;
+    await openRecent();
+    const editor = useEditorStore(), session = useImportSessionStore();
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd,args) => {
+      if (cmd === 'project_save_workspace' && args.req.body.reviewed_ids.includes('a1')) {
+        return fail('WORKSPACE_SAVE_FAILED');
+      }
+      return original(cmd,args);
+    });
+    expect(editor.unreviewedCount).toBe(1);
+    await wrapper.get('button.review-btn').trigger('click');
+    expect(await editor.saveCurrentDraft()).toBe(false);
+    expect(editor.saveState).toBe('error');
+    await wrapper.get('button.review-btn').trigger('click');
+    session.audience = '新班次';
+    expect(await editor.saveCurrentDraft()).toBe(true);
+    const attempts = requests('project_save_workspace');
+    expect(attempts.map(r => r.body.reviewed_ids)).toEqual([['a1'], []]);
+    expect(attempts.at(-1)?.body.slide_images[1]).toBe(pageHash);
+    expect(requests('draft_save').at(-1)?.body.draft.audience).toBe('新班次');
+    expect(editor.saveState).toBe('saved');
+  });
+
   it('archives, finds and restores the same course from Library, and removes archived rows from Home', async () => {
     const listCalls = invokeMock.mock.calls.filter(([cmd]) => cmd === 'project_list');
     expect(listCalls[0]?.[1]).toEqual({ includeArchived: true });
@@ -309,6 +336,30 @@ describe('Project entry points and receipt-driven persistence', () => {
     expect(editor.draftSeq).toBe(10);
   });
 
+  it('keeps a reopened project on the production console during an outage and releases library navigation only after terminal confirmation',async()=>{
+    const original=invokeMock.getMockImplementation()!;
+    let connected=false;
+    invokeMock.mockImplementation((cmd,args)=>{
+      if(cmd==='project_resume_media')return ok({sample:null,production:{job_id:'j-1',project_id:'course-A',revision:4,kind:'full_render',state:'running',last_seq:1,attempt:1,error_code:null}},4,9);
+      if(cmd==='job_events'){
+        if(!connected)throw Error('虚构断联');
+        return ok(['running','cancelled'].map((status,i)=>({v:1,job_id:'j-1',project_id:'course-A',revision:4,seq:i+1,stage:'render',status,done:0,total:null,event:'fixture'})),4,9);
+      }
+      return original(cmd,args);
+    });
+    await openRecent();const prod=useProductionStore();
+    expect(prod.activeJobId).toBe('j-1');expect(useStudioStore().activeStep).toBe('produce');
+    await wrapper.get('.brand-home-btn').trigger('click');await flushPromises();
+    expect(wrapper.text()).toContain('尚未确认原任务结束，不能离开');
+    await wrapper.get('footer .btn-secondary').trigger('click');await flushPromises();
+    expect(useStudioStore().activeStep).toBe('produce');
+    expect(requests('project_open')).toHaveLength(1);
+    connected=true;await wrapper.findAll('button').find(b=>b.text()==='重新核取任务事件')!.trigger('click');await flushPromises();
+    expect(prod.isActiveJob).toBe(false);
+    await wrapper.get('.brand-home-btn').trigger('click');await flushPromises();
+    await wrapper.get('.footer-left button').trigger('click');await flushPromises();
+    expect(wrapper.find('.library-view').exists()).toBe(true);expect(requests('job_start')).toHaveLength(0);
+  });
   it('switches via the project library with no stale production/review state and no writes in read-only mode', async () => {
     await openRecent();
     const prod = useProductionStore();
@@ -426,6 +477,20 @@ describe('Project entry points and receipt-driven persistence', () => {
     expect(wrapper.get('.slide-thumb-img').attributes('src')).toBe('data:image/png;base64,' + pagePng);
   });
 
+  it('keeps a damaged manual selection when saving only audience at seq 9 to 10', async () => {
+    opened.workspace!.slide_images = {1: pageHash};
+    opened.deck!.slides[0]!.missing_image = true;
+    await openRecent();
+    const editor = useEditorStore(), session = useImportSessionStore();
+    session.audience = '新学员';
+    expect(await editor.saveCurrentDraft()).toBe(true);
+    const saved = requests('project_save_workspace').at(-1);
+    expect(saved.draft_seq).toBe(10);
+    expect(saved.body.slide_images).toEqual({1:pageHash});
+    expect(saved.body.reviewed_ids).toEqual([]);
+    expect(session.missingImagePages).toHaveLength(1);
+  });
+
   it('preserves an existing image on cancelled replacement and restores the verified original only after confirmation',async()=>{
     opened.workspace!.last_step='intake';opened.workspace!.slide_images={1:pageHash};
     opened.deck!.slides[0]!.image_data_url='data:image/png;base64,'+pagePng;
@@ -442,6 +507,21 @@ describe('Project entry points and receipt-driven persistence', () => {
     await vi.waitFor(()=>expect(requests('project_save_workspace')).toHaveLength(1));
     expect(requests('deck_original_image')[0].body).toEqual({page:1,source_slug:'deck-a',source_sha256:sha,slide_id:825});
     expect(session.missingImagePages).toHaveLength(1);expect(session.slideImages[1]).toBeUndefined();
+  });
+
+  it.each([true, false])('does not create a draft change for identical PNG bytes (repair=%s)', async (repair) => {
+    opened.workspace!.slide_images = repair ? {1:pageHash} : {};
+    opened.deck!.slides[0]!.missing_image = repair;
+    opened.deck!.slides[0]!.image_data_url = repair ? undefined : 'data:image/png;base64,'+pagePng;
+    await openRecent();
+    const session = useImportSessionStore(), editor = useEditorStore();
+    const pending = editor.unreviewedCount;
+    invokeMock.mockResolvedValueOnce(ok(pageReceipt));
+    expect(await session.addSlideImage(1,pageFile())).toBe(false);
+    expect(session.slides[0]!.missingImage).toBe(false);
+    expect(session.slideImages).toEqual(repair?{1:pageHash}:{});
+    expect(editor.unreviewedCount).toBe(pending);
+    expect(requests('draft_save')).toHaveLength(0);
   });
 
   it('keeps missing pages on rejected PNGs, mismatched receipts or late replies after switching projects', async () => {
@@ -493,6 +573,27 @@ describe('Project entry points and receipt-driven persistence', () => {
     expect((await createProject({ title: '示例', source_sha256: sha, draft: opened.draft })).ok).toBe(false);
     expect((await saveDraft('wrong-id', 1, 1, opened.draft)).ok).toBe(false);
   });
+  it('reopens obsolete reviewed readings as pending without changing source or saving', async () => {
+    const orig='甲柜出现绛纹，备用柜必须关闭。';
+    const spoken='乙柜出现绛纹，备用柜必须关闭。';
+    const u=opened.draft.units[0]!;
+    opened.draft.units=[
+      {...u,narration:orig,tts_input:spoken},
+      {...u,id:'a2',narration:'等待6分钟。',tts_input:'等待六分钟。'},
+      {...u,id:'a3',narration:'MCP 第二段。',tts_input:'M-C-P 第二段。'},
+    ];
+    opened.workspace!.reviewed_ids=['a1','a2','a3'];
+    await openRecent();
+    const editor=useEditorStore();
+    expect(editor.units.map(row=>[row.id,row.reviewed])).toEqual([['a1',false],['a2',true],['a3',true]]);
+    expect([editor.units[0]!.narration,editor.units[0]!.tts_input]).toEqual([orig,spoken]);
+    expect(editor.selectedUnitId).toBe('a1');
+    expect(requests('draft_save')).toHaveLength(0);
+    expect(requests('project_save_workspace')).toHaveLength(0);
+    editor.markUnitReviewed('a1',true);
+    expect(editor.units[0]!.reviewed).toBe(false);
+  });
+
   it('persists recovered model provenance after undo and restores it on reopening', async () => {
     const source = '11111111-2222-4333-8444-555555555555:P1';
     opened.workspace!.model_sources = { a1: source };

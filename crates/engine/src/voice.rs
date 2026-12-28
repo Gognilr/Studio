@@ -43,9 +43,9 @@ const IO: &str = "离线配音工作目录不可用，请检查本机磁盘、�
 const PINNED: &[(&str, &str)] = &[
     (PYTHON,"10d845f50a2af64e3500bb2fcb348b5bc98a75d8ddada63e45ba1da6a1fc79d1"),
     ("runtime/python/python312.dll","c19758a4dfccc35b5f4da513945dfab85e70bed8cdbf4bc25587662fa7f457d2"),
-    (CLI,"b34ba1936ba17b81c8f1d27b99cd25d5375114e213adae42cf315264d9113107"),
-    ("app/speech_engine.py","e5b49717bab5f7dde903ce1d7404ee6ca06101b891389153b643173abdeca5f6"),
-    (GUARD,"a34d4e44a8c88495481c21e7da2978511c4af052bc09c4b16fce3eeb58cb6bf7"),
+    (CLI,"8bed96e961098989af237c6187076ad35360570ce44b09aebb8391cc0b0b738a"),
+    ("app/speech_engine.py","2e715f48e1885c9e808007a1721fc9ecdb428b1c83e1b3745bd453f5bd27e1c0"),
+    (GUARD,"4537211b3016d2c6dee8567a09feb9b3181a065129bdae2ba704356a9897d981"),
     ("runtime/ffmpeg/bin/ffmpeg.exe","09948d4cdd0650da6ff5a87577469f2a218dc2615ae379f8f734d24c49de0f73"),
     ("runtime/ffmpeg/bin/ffprobe.exe","a6618e99bb58869ded3c6f37b53aa1a8d701c3591dbb7b5b317d47369c112be2"),
     ("runtime/GPT-SoVITS/GPT_SoVITS/TTS_infer_pack/TTS.py","cdc51d91d13649274f1d75b81566239e82660053140627a2d5454b5945d07161"),
@@ -688,6 +688,15 @@ fn aligned_cues(
     Ok((result, times))
 }
 
+const ALIGN_POLICY: &str = "studio-align-v6/anchored-context";
+fn receipt_facts_current(u: &OfflineUnit, sub: &Value) -> bool {
+    sub["recognized"].as_str().is_some_and(|r| {
+        !r.trim().is_empty()
+            && studio_media::reading_policy::same_reading_facts(&u.tts_input, r)
+            && studio_media::reading_policy::same_reading_facts(&u.narration, &u.tts_input)
+    })
+}
+
 fn check_units(
     out: &Path,
     units: &[OfflineUnit],
@@ -731,6 +740,12 @@ fn check_units(
         let needs_review = subtitle["needs_speech_review"]
             .as_bool()
             .ok_or(BAD_RECEIPT)?;
+        if subtitle["alignment_policy"] != ALIGN_POLICY
+            || !studio_media::reading_policy::same_reading_facts(&u.narration, &u.tts_input)
+            || (!needs_review && !receipt_facts_current(u, &subtitle))
+        {
+            return Err(BAD_RECEIPT.into());
+        }
         if needs_review && (!preview || precise) {
             if precise && allow_review {
                 checked
@@ -844,7 +859,93 @@ pub async fn synthesize(
     registry: &Mutex<SpeakerRegistry>,
     request: VoiceRequest<'_>,
 ) -> Result<VoiceOutput, String> {
-    synthesize_controlled(resources, data, registry, request, None, None, None).await
+    synthesize_controlled(
+        resources,
+        data,
+        registry,
+        request,
+        None,
+        None,
+        StandaloneControls::default(),
+    )
+    .await
+}
+
+/// Wire keys are versioned before any matching. They include the exact source-line revision,
+/// its segmentation, and the original unit, not the pronunciation produced by the glossary.
+/// Ambiguous identical occurrences are addressable only inside this exact document revision.
+#[derive(serde::Serialize)]
+pub struct ReadingUnit {
+    pub source_key: String,
+    /// Index into this exact script split on either CR or LF, including empty entries.
+    /// For displaying/remembering the owning raw line, never a persisted reading key.
+    pub source_line_index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading_error: Option<String>,
+    #[serde(flatten)]
+    pub unit: OfflineUnit,
+}
+pub fn inspect_standalone_plan(
+    script: &str,
+    glossary: &str,
+    readings: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Vec<ReadingUnit>, String> {
+    use std::collections::BTreeMap;
+    if script.trim().is_empty() || script.contains('\0') || script.chars().count() > 30000 {
+        return Err("请提供 1 至 30000 字的有效原稿。".into());
+    }
+    let mut output = Vec::new();
+    let mut counts = BTreeMap::new();
+    let doc = sha256_hex(script.as_bytes());
+    for (source_line_index, line) in script.split(['\r', '\n']).enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let pieces = plan_offline_units(line, glossary, 1.)?;
+        let split: Vec<_> = pieces.iter().map(|p| p.narration.as_str()).collect();
+        let rev = sha256_hex(&serde_json::to_vec(&(line, split)).map_err(|_| "无法生成原句版本")?);
+        for mut unit in pieces {
+            if output.len() >= 500 {
+                return Err("超过 500 个语段，请分次制作。".into());
+            }
+            unit.id = format!("u{:04}", output.len() + 1);
+            unit.pause_after = 0.4;
+            let base = format!("r1:{rev}");
+            *counts
+                .entry((base.clone(), unit.narration.clone()))
+                .or_insert(0usize) += 1;
+            output.push(ReadingUnit {
+                source_key: base,
+                source_line_index,
+                reading_error: None,
+                unit,
+            });
+        }
+    }
+    let mut occurrence = BTreeMap::new();
+    for row in &mut output {
+        let u = &mut row.unit;
+        let scope = if counts[&(row.source_key.clone(), u.narration.clone())] == 1 {
+            "unique".into()
+        } else {
+            let n = occurrence
+                .entry((row.source_key.clone(), u.narration.clone()))
+                .or_insert(0usize);
+            *n += 1;
+            format!("{doc}:{n}")
+        };
+        row.source_key = format!("{}:{scope}|{}", row.source_key, u.narration);
+        if let Some(alt) = readings.and_then(|r| r.get(&row.source_key)) {
+            match plan_course_text(&u.narration, alt, glossary, 1.) {
+                Ok(pair) if pair.units.len() == 1 => u.tts_input = pair.units[0].tts_input.clone(),
+                _ => row.reading_error = Some("本句替读须能精确对应原句；修改前不会合成。".into()),
+            }
+        }
+    }
+    if let Some(last) = output.last_mut() {
+        last.unit.pause_after = 0.;
+    }
+    Ok(output)
 }
 
 pub fn standalone_plan(
@@ -852,37 +953,16 @@ pub fn standalone_plan(
     glossary: &str,
     readings: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<Vec<OfflineUnit>, String> {
-    if script.trim().is_empty() || script.contains('\0') || script.chars().count() > 30000 {
-        return Err("请提供 1 至 30000 字的有效原稿。".into());
+    let rows = inspect_standalone_plan(script, glossary, readings)?;
+    if let Some(err) = rows.iter().find_map(|u| u.reading_error.as_ref()) {
+        return Err(err.clone());
     }
-    let mut units = Vec::new();
-    for line in script.split(['\r', '\n']).filter(|s| !s.trim().is_empty()) {
-        for mut u in plan_offline_units(line, glossary, 1.)? {
-            if units.len() >= 500 {
-                return Err("超过 500 个语段，请分次制作。".into());
-            }
-            u.id = format!("u{:04}", units.len() + 1);
-            u.pause_after = 0.4;
-            if let Some(alt) = readings.and_then(|r| r.get(&u.id)) {
-                let pair = plan_course_text(&u.narration, alt, glossary, 1.)?;
-                if pair.units.len() != 1 {
-                    return Err("本句替读须能精确对应原句。".into());
-                }
-                u.tts_input = pair.units[0].tts_input.clone();
-            }
-            units.push(u);
-        }
+    if readings.is_some_and(|r| r.keys().any(|k| !rows.iter().any(|u| &u.source_key == k))) {
+        return Err("有待重新核对的人工替读，请查看实际分段，确认原句归属后再生成。".into());
     }
-    if let Some(map) = readings {
-        if map.keys().any(|k| !units.iter().any(|u| &u.id == k)) {
-            return Err("替读不属于当前讲稿。".into());
-        }
-    }
-    if let Some(last) = units.last_mut() {
-        last.pause_after = 0.;
-    }
-    Ok(units)
+    Ok(rows.into_iter().map(|r| r.unit).collect())
 }
+
 pub async fn synthesize_standalone(
     resources: &Path,
     data: &Path,
@@ -900,11 +980,88 @@ pub async fn synthesize_standalone(
         request,
         None,
         None,
-        Some(readings),
+        StandaloneControls {
+            readings: Some(readings),
+            diagnostic: None,
+        },
     )
     .await
 }
 
+fn standalone_diagnostic_guard(unit: &OfflineUnit, sub: &Value, wav: &[u8]) -> bool {
+    sub["alignment_policy"] == ALIGN_POLICY
+        && sub["needs_speech_review"] == true
+        && sub["signal_ok"] == true
+        && sub["narration"] == unit.narration
+        && sub["audio_sha256"] == sha256_hex(wav)
+        && decode_pcm16(wav).is_ok()
+        && wav.len() <= 32 * MIB
+        && sub["recognized"]
+            .as_str()
+            .is_some_and(|r| !r.trim().is_empty())
+}
+fn standalone_diagnostic(
+    unit: &OfflineUnit,
+    sub: &Value,
+    wav: Vec<u8>,
+    voice: &ActiveVoice,
+) -> Option<StandaloneDiagnostic> {
+    if !standalone_diagnostic_guard(unit, sub, &wav) {
+        return None;
+    }
+    let hash = sha256_hex(&wav);
+    Some(StandaloneDiagnostic {
+        unit_id: unit.id.clone(),
+        original: unit.narration.clone(),
+        reading: unit.tts_input.clone(),
+        recognized: sub["recognized"].as_str()?.into(),
+        wav_sha: hash,
+        wav,
+        expires_ms: crate::speaker::unix_now()
+            .saturating_add(600)
+            .min(voice.profile.grant.expires_unix.unwrap_or(u64::MAX))
+            .saturating_mul(1000),
+        cancellation: voice.cancellation.clone(),
+    })
+}
+/// Failure diagnostics are not a VoiceOutput. The optional out parameter belongs
+/// to this exact native invocation, never reusable staging or the retry cache.
+pub struct StandaloneDiagnostic {
+    pub unit_id: String,
+    pub original: String,
+    pub reading: String,
+    pub recognized: String,
+    pub wav_sha: String,
+    pub wav: Vec<u8>,
+    pub expires_ms: u64,
+    pub cancellation: tokio::sync::watch::Receiver<bool>,
+}
+pub async fn synthesize_standalone_diagnosed(
+    resources: &Path,
+    data: &Path,
+    registry: &Mutex<SpeakerRegistry>,
+    request: VoiceRequest<'_>,
+    readings: &std::collections::BTreeMap<String, String>,
+    diagnostic: &mut Option<StandaloneDiagnostic>,
+) -> Result<VoiceOutput, String> {
+    if !matches!(request.mode, VoiceMode::Standalone) {
+        return Err(BAD_RECEIPT.into());
+    }
+    *diagnostic = None;
+    synthesize_controlled(
+        resources,
+        data,
+        registry,
+        request,
+        None,
+        None,
+        StandaloneControls {
+            readings: Some(readings),
+            diagnostic: Some(diagnostic),
+        },
+    )
+    .await
+}
 /// The course audition uses the same text plan, but never grants a production receipt.
 pub async fn synthesize_course_audition(
     resources: &Path,
@@ -923,7 +1080,7 @@ pub async fn synthesize_course_audition(
         request,
         None,
         Some(original),
-        None,
+        StandaloneControls::default(),
     )
     .await
 }
@@ -961,7 +1118,7 @@ pub async fn synthesize_course_unit(
         request,
         Some(controls),
         None,
-        None,
+        StandaloneControls::default(),
     )
     .await
 }
@@ -990,7 +1147,7 @@ fn course_cache_key(
     Ok(sha256_hex(
         &serde_json::to_vec(&(
             (
-                "studio-course-voice-v4/bounded-asr-counts",
+                "studio-course-voice-v8/anchored-context",
                 crate::runtime_inventory::version_key(),
             ),
             PINNED,
@@ -1253,6 +1410,12 @@ fn save_course_voice(
     }
 }
 
+#[derive(Default)]
+struct StandaloneControls<'a> {
+    readings: Option<&'a std::collections::BTreeMap<String, String>>,
+    diagnostic: Option<&'a mut Option<StandaloneDiagnostic>>,
+}
+
 async fn synthesize_controlled(
     resources: &Path,
     data: &Path,
@@ -1260,7 +1423,10 @@ async fn synthesize_controlled(
     request: VoiceRequest<'_>,
     controls: Option<CourseVoiceControls<'_>>,
     audition_source: Option<&str>,
-    standalone_readings: Option<&std::collections::BTreeMap<String, String>>,
+    StandaloneControls {
+        readings: standalone_readings,
+        mut diagnostic,
+    }: StandaloneControls<'_>,
 ) -> Result<VoiceOutput, String> {
     let _guard = VOICE_BUSY.lock().await; // FIFO; a dropped waiting future never takes the lane.
     let precise = controls.is_some();
@@ -1277,6 +1443,20 @@ async fn synthesize_controlled(
         }
         None => plan_offline_units(request.script, request.glossary, request.speed)?,
     };
+    if units.iter().any(|u| {
+        !studio_media::reading_policy::same_reading_facts(&u.narration, &u.tts_input)
+            || controls.as_ref().is_some_and(|c| {
+                [c.protected_terms, c.critical_phrases].iter().any(|terms| {
+                    !studio_media::reading_policy::literal_terms_match(
+                        &u.narration,
+                        &u.tts_input,
+                        terms,
+                    )
+                })
+            })
+    }) {
+        return Err("实际读法与原稿的数字、单位、术语、动作或条件无法确认一致；请核对，若需改变含义请修改原稿后重新核对".into());
+    }
     let preview = matches!(request.mode, VoiceMode::Preview);
     if preview && request.script.chars().count() > 1800 {
         return Err("本段试听超过 1800 字，请先拆分。".into());
@@ -1471,6 +1651,28 @@ async fn synthesize_controlled(
             precise,
             review_binding.is_some(),
         );
+        if let (Some(binding), Err(message)) = (review_binding, &verdict) {
+            if let Some(unit) = units.iter().find(|u| {
+                *message
+                    == format!(
+                        "第 {} 段转写与读音不一致，需核对讲稿或词表后重新生成，未导出。",
+                        u.id
+                    )
+            }) {
+                pins.check_paths(&root)?;
+                let live = registry.lock().map_err(|_| REVOKED)?;
+                live.verify_use(request.speaker_id, request.speaker_rev, purpose)
+                    .map_err(|_| REVOKED)?;
+                let sub = read_json(&out, &format!("subtitle/{}.json", unit.id))?;
+                let wav = read_output(&out, &format!("voice/{}.wav", unit.id), 32 * MIB)?;
+                voice_review::capture_diagnostic(binding, &voice.profile, &out, unit, &sub, &wav)?;
+                voice_review::monitor_diagnostic(
+                    voice.cancellation.clone(),
+                    voice.profile.grant.expires_unix,
+                )?;
+                return Err(message.clone());
+            }
+        }
         if let (Some(key), Err(message)) = (delivery_key.as_ref(), &verdict) {
             if units.iter().any(|u| {
                 *message
@@ -1485,6 +1687,21 @@ async fn synthesize_controlled(
                     .map_err(|_| REVOKED)?
                     .verify_use(request.speaker_id, request.speaker_rev, purpose)
                     .map_err(|_| REVOKED)?;
+                if let Some(slot) = diagnostic.as_mut() {
+                    if let Some(unit) = units.iter().find(|u| {
+                        *message
+                            == format!(
+                                "第 {} 段转写与读音不一致，需核对讲稿或词表后重新生成，未导出。",
+                                u.id
+                            )
+                    }) {
+                        let sub = read_json(&out, &format!("subtitle/{}.json", unit.id))?;
+                        let wav = read_output(&out, &format!("voice/{}.wav", unit.id), 32 * MIB)?;
+                        if let Some(d) = standalone_diagnostic(unit, &sub, wav, &voice) {
+                            **slot = Some(d);
+                        }
+                    }
+                }
                 if let Some(saved) =
                     delivery_retry::capture_qualified(work, key, &units, request.speaker_id)?
                 {
@@ -1886,6 +2103,141 @@ mod tests {
     }
 
     #[test]
+    fn standalone_failure_diagnostic_requires_current_guarded_pcm_never_success() {
+        let u = plan_offline_units("丙段保存结果。", "", 1.)
+            .unwrap()
+            .remove(0);
+        let wav = synthetic_wav(32000, 1);
+        let mut sub = json!({"alignment_policy":ALIGN_POLICY,"needs_speech_review":true,"signal_ok":true,
+            "narration":u.narration,"audio_sha256":sha256_hex(&wav),"recognized":"頂斷保存結果"});
+        assert!(standalone_diagnostic_guard(&u, &sub, &wav));
+        for (k, v) in [
+            ("needs_speech_review", json!(false)),
+            ("signal_ok", json!(false)),
+            ("audio_sha256", json!("foreign")),
+            ("narration", json!("乙段保存结果。")),
+            ("alignment_policy", json!("old")),
+        ] {
+            let prior = sub[k].clone();
+            sub[k] = v;
+            assert!(!standalone_diagnostic_guard(&u, &sub, &wav));
+            sub[k] = prior;
+        }
+        assert!(!standalone_diagnostic_guard(&u, &sub, b"not a wave"));
+    }
+    #[test]
+    fn current_receipts_and_retry_cannot_promote_changed_facts() {
+        let mut u = plan_offline_units("等待6分钟。", "", 1.0)
+            .unwrap()
+            .remove(0);
+        assert!(receipt_facts_current(
+            &u,
+            &json!({"recognized":"等待六分鐘。"})
+        ));
+        assert!(!receipt_facts_current(
+            &u,
+            &json!({"recognized":"等待八分钟。"})
+        ));
+        u.tts_input = "等待八分钟。".into();
+        assert!(!receipt_facts_current(
+            &u,
+            &json!({"recognized":"等待八分钟。"})
+        ));
+    }
+    #[test]
+    fn r2_scoped_receipts_cannot_approve_or_seed_a_retry() {
+        let root = tempdir().unwrap();
+        let out = root.path().join("session");
+        fs::create_dir_all(out.join("voice")).unwrap();
+        fs::create_dir_all(out.join("subtitle")).unwrap();
+        let wav = synthetic_wav(32000, 1);
+        let hash = sha256_hex(&wav);
+        fs::write(out.join("voice/u0001.wav"), &wav).unwrap();
+        let prefix =
+            "请认真核对本次记录并根据现场情况检查设备运行状态确认每项操作均符合本次演练的要求。";
+        for (source, changed) in [
+            ("流量为6升/秒。", "流量为6升/分。"),
+            ("上限为6毫克/升。", "上限为6毫克/毫升。"),
+            (
+                "甲泵不得启动，乙泵可以启动。",
+                "乙泵不得启动，甲泵可以启动。",
+            ),
+            (
+                "甲泵故障时，备用泵可以启动。",
+                "乙泵故障时，备用泵可以启动。",
+            ),
+            (
+                "甲泵检修后，备用泵不得启动。",
+                "乙泵检修后，备用泵不得启动。",
+            ),
+            (
+                "甲泵检修中，备用泵不得启动。",
+                "乙泵检修中，备用泵不得启动。",
+            ),
+            (
+                "甲泵发生泄漏，备用泵不得启动。",
+                "乙泵发生泄漏，备用泵不得启动。",
+            ),
+            ("甲箱呈绛纹，等待6分钟。", "乙箱呈绛纹，等待6分钟。"),
+        ] {
+            for (role, lead) in [("ASR", ""), ("ASR", prefix), ("reading", "")] {
+                let original = format!("{lead}{source}");
+                let recognized = format!("{lead}{changed}");
+                let mut u = plan_offline_units("虚构原稿。", "", 1.0).unwrap().remove(0);
+                u.narration.clone_from(&original);
+                u.tts_input = if role == "reading" {
+                    recognized.clone()
+                } else {
+                    original.clone()
+                };
+                let units = std::slice::from_ref(&u);
+                write_json(&out.join("voice/u0001.json"), &json!({"speaker_id":"test","sha256":hash,"rate":32000,"reference":"neutral","model_hash":[T2S,VITS],"request":{"text":u.tts_input,"speed_factor":u.speed}})).unwrap();
+                let mut sub = json!({"alignment_policy":ALIGN_POLICY,"recognized":recognized,"audio_sha256":hash,"narration":original,
+                    "signal_ok":true,"needs_speech_review":false,"phoneme_ratio":1.0,"critical_flags":[],"human_listening_performed":false});
+                let path = out.join("subtitle/u0001.json");
+                write_json(&path, &sub).unwrap();
+                assert!(!receipt_facts_current(&u, &sub));
+                assert!(check_units(&out, units, "test", false, false, false).is_err());
+                assert!(
+                    delivery_retry::capture_qualified(root.path(), "test", units, "test").is_err()
+                );
+                if role == "reading" {
+                    // Even the path that ordinarily permits a pending human
+                    // pronunciation review must not accept changed source facts.
+                    sub["needs_speech_review"] = json!(true);
+                    write_json(&path, &sub).unwrap();
+                    assert!(check_units(&out, units, "test", true, true, true).is_err());
+                }
+                if role == "ASR" {
+                    sub["needs_speech_review"] = json!(true);
+                    write_json(&path, &sub).unwrap();
+                    assert!(
+                        delivery_retry::capture_qualified(root.path(), "test", units, "test")
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                for version in [
+                    "studio-align-v3/source-reading-transcript",
+                    "studio-align-v4/scoped-facts",
+                    "studio-align-v5/condition-scopes",
+                ] {
+                    sub["alignment_policy"] = json!(version);
+                    sub["needs_speech_review"] = json!(false);
+                    sub["recognized"] = json!(u.tts_input);
+                    write_json(&path, &sub).unwrap();
+                    assert!(check_units(&out, units, "test", false, false, false).is_err());
+                    assert!(
+                        delivery_retry::capture_qualified(root.path(), "test", units, "test")
+                            .is_err()
+                    );
+                }
+                println!("{role} {original:?} -> {recognized:?}: forged pass refused; no qualified reuse; v3/v4/v5 refused");
+            }
+        }
+    }
+
+    #[test]
     fn synthetic_units_are_limited_to_the_requested_voice_text_and_review_status() {
         let base = tempdir().unwrap();
         let dir = base.path();
@@ -1899,7 +2251,7 @@ mod tests {
         let meta = json!({"speaker_id":"test","sha256":sha,"rate":32000,"reference":"neutral","model_hash":[T2S,VITS],
             "request":{"text":u.tts_input,"speed_factor":1.0}});
         write_json(&dir.join("voice/u0001.json"), &meta).unwrap();
-        let mut subtitle = json!({"audio_sha256":sha,"narration":u.narration,"signal_ok":true,"needs_speech_review":true});
+        let mut subtitle = json!({"alignment_policy":ALIGN_POLICY,"recognized":u.tts_input,"audio_sha256":sha,"narration":u.narration,"signal_ok":true,"needs_speech_review":true});
         let sub_path = dir.join("subtitle/u0001.json");
         write_json(&sub_path, &subtitle).unwrap();
         assert!(check_units(dir, &units, "test", false, false, false).is_err());
@@ -1988,7 +2340,13 @@ mod s08_plan_tests {
         let t = "甲段整理文件。\r\n乙段核对日期。\r\n丙段保存结果。";
         let base = standalone_plan(t, "", None).unwrap();
         assert_eq!(base.len(), 3);
-        let r = [("u0002".into(), "乙段核对完成日期。".into())].into();
+        let r = [(
+            inspect_standalone_plan(t, "", None).unwrap()[1]
+                .source_key
+                .clone(),
+            "乙段核对完成日期。".into(),
+        )]
+        .into();
         let changed = standalone_plan(t, "", Some(&r)).unwrap();
         for i in 0..3 {
             assert_eq!(changed[i].narration, base[i].narration);

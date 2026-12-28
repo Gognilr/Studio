@@ -244,6 +244,7 @@ pub fn verify_workspace(
     root: &Path,
     workspace: &Workspace,
     draft: &DraftCourse,
+    previous: Option<&Workspace>,
 ) -> Result<(), String> {
     if workspace.slide_images.is_empty() {
         return Ok(());
@@ -285,7 +286,22 @@ pub fn verify_workspace(
             Some(bytes) => {
                 budget = remaining(budget, bytes.len() as u64).ok_or("页面图总量超过64 MiB")?;
             }
-            None if manual.is_some() => return Err(format!("第 {} 页补图校验失败", slide.page)),
+            None if manual.is_some() => {
+                // Preserve a previously issued selection, never introduce a new unverified hash
+                // or certify a page whose selected bytes cannot currently be read.
+                let retained = previous.is_some_and(|w| {
+                    w.source_slug == workspace.source_slug
+                        && w.slide_images.get(&slide.page) == manual
+                });
+                if !retained
+                    || draft
+                        .units
+                        .iter()
+                        .any(|u| u.page == slide.page && workspace.reviewed_ids.contains(&u.id))
+                {
+                    return Err(format!("第 {} 页补图校验失败", slide.page));
+                }
+            }
             None => {}
         }
     }

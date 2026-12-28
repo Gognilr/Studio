@@ -84,7 +84,8 @@ describe('Local range confirmation, never a dispatch', () => {
     authorize = async (req) => ok(await grant(req));
     await button().trigger('click');
     await vi.waitFor(() => expect(wrapper!.find('#scope-preview-title').exists()).toBe(false));
-    expect(wrapper.get('.cloud-gate').text()).toContain('已在本机确认范围 · 未发送');
+    expect(wrapper.get('.cloud-gate').text()).toContain('已在本机确认范围');
+    expect(wrapper.get('.cloud-gate').text()).not.toContain('已发送');
     expect(session.sendRecords).toHaveLength(0);
     await wrapper.get('.cloud-actions .btn-ghost').trigger('click');
     expect(wrapper.get('.settings-stack').text()).toContain('外发记录（0）');

@@ -60,8 +60,9 @@ function handleSaveKey() {
   newKeyInput.value = '';
 }
 
+watch(()=>editor.projectId,p=>{void session.loadReceipts(p);},{immediate:true,flush:'sync'});
 onMounted(() => {
-  void session.loadReceipts(editor.projectId);
+
   window.addEventListener('keydown', handleKeydown, true);
   dialogRef.value?.focus();
 });
@@ -178,6 +179,7 @@ onBeforeUnmount(() => {
           <div class="field-group">
             <span class="field-label">外发记录（{{ session.sendRecords.length }}）</span>
             <p v-if="session.receiptError" class="muted" role="alert">{{session.receiptError}}</p>
+            <p v-if="session.historyReady" class="muted">已结算（按用量估算） USD {{(session.receiptTotals.settled/100).toFixed(2)}} · 待核预留 USD {{(session.receiptTotals.held/100).toFixed(2)}}</p>
             <ul v-if="session.sendRecords.length" class="audit-list"><li v-for="r in session.sendRecords" :key="r.request_id">
               {{r.created_at}} UTC · {{r.provider}} / {{r.model}} · {{r.state==='completed'?'已送达 · 已返回':r.state==='usage_unknown'?'已送达 · 未报告用量':r.state==='response_invalid'?'已送达 · 结果无效':r.state==='service_rejected'?'已送达 · 服务拒绝':r.state==='cancelled_unknown'?'已请求中止 · 送达未知':'传输和费用待核'}} ·
               {{r.actual===null?'用量未知，预留 USD '+(r.held/100).toFixed(2):'估算 USD '+(r.actual/100).toFixed(2)}} · 范围 {{r.scope_sha.slice(0,8)}}

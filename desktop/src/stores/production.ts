@@ -9,13 +9,15 @@ import {
   type DemoReviewScene,
 } from '../fixtures/demoCourse';
 import {
-  priorProductionTimings, retryProductionCheckpoint, fetchJobEvents, controlJob, runMachineQc, fetchMediaReview, openMediaCandidate, submitMediaReview, retryExportHistory, pickExportDir, deliverExportBundle,
+  fetchOwnedJobStatus, priorProductionTimings, retryProductionCheckpoint, fetchJobEvents, controlJob, runMachineQc, fetchMediaReview, openMediaCandidate, submitMediaReview, retryExportHistory, pickExportDir, deliverExportBundle,
   type MediaReviewInfo, type ExportDeliverResult,
-  startJob,
+  startJob, reconcileStart,
   type ProductionLock, type JobSnapshotResult,
 } from '../ipc/client';
 import type { JobEvent } from '../ipc/types';
 import { usePreviewAudioStore } from './previewAudio';
+import {matchesPublication,registered,signedInventory} from '../deliveryReceipt';
+import {fetchProjectDeliveryHistory} from '../ipc/client';
 import {contiguous} from '../productionMetrics';
 
 export type ProductionRunState =
@@ -85,6 +87,7 @@ export const useProductionStore = defineStore('production', () => {
   // Export state (ZK-08)
   const duplicateFileDetected = ref(false);
   const collisionStrategy = ref<'new_version' | 'rename' | 'overwrite'>('new_version');
+  const exportUnconfirmed = ref(false);
   const exportCompleted = ref(false);
   const exportedFileName = ref('');
   const lastExportTargetDir = ref<string | null>(null);
@@ -102,7 +105,23 @@ export const useProductionStore = defineStore('production', () => {
   const nativeExport = ref<ExportDeliverResult | null>(null);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pollingEpoch: number | null = null;
-  const currentLock = computed(() => !!nativeLock.value && !session.demoMode &&
+  const startPending = ref(false);
+  const materialChanged = ref(false);
+  const speakerAtStart = ref('');
+  const voiceKey = () => JSON.stringify([session.selectedSpeaker?.id ?? null, session.selectedSpeaker?.speakerRev ?? null]);
+  type StartIntent = {id:string;lock:ProductionLock;voice:string;stale:boolean};
+  const intent=ref<StartIntent|null>(null);
+  const otherOwner=ref<{lock:ProductionLock;job:string}|null>(null);
+  const startKey=(i:StartIntent)=>'studio:production-start:v1:'+i.lock.project_id+':'+i.id;
+  function persistIntent(i:StartIntent){localStorage.setItem(startKey(i),JSON.stringify(i));}
+  function retireIntent(){
+    const i=intent.value;if(i){try{localStorage.removeItem(startKey(i));}catch{/* Reopen rechecks the durable receipt. */}}
+    intent.value=null;otherOwner.value=null;
+  }
+  watch(nativeTerminal,terminal=>{if(terminal)retireIntent();},{flush:'sync'});
+  const unresolvedJob = computed(() => !!nativeLock.value && (!!activeJobId.value || !!intent.value) && !nativeTerminal.value);
+  let initialSnapshot: JobSnapshotResult | undefined;
+  const currentLock = computed(() => !materialChanged.value && voiceKey() === speakerAtStart.value && !!nativeLock.value && !session.demoMode &&
     !demoProject.value && !editor.hasUnsavedChanges && !editor.readOnly && !session.sourceMissing &&
     nativeLock.value.project_id === editor.projectId &&
     nativeLock.value.base_revision === editor.activeRevision && nativeLock.value.draft_seq === editor.draftSeq);
@@ -113,6 +132,7 @@ export const useProductionStore = defineStore('production', () => {
     return reply.revision === lock.base_revision && reply.draft_seq === lock.draft_seq;
   }
   function invalidateNativeReview() {
+    exportUnconfirmed.value=false;
     nativeReceipt.value = null;
     nativeSceneChecks.value = [];exportPlan.value=null;
     candidateOpened.value = false;
@@ -125,19 +145,18 @@ export const useProductionStore = defineStore('production', () => {
   function stopPolling() { if (timer !== undefined) clearTimeout(timer); timer = undefined; }
   watch(currentLock, (valid) => {
     if (!valid && nativeLock.value) {
-      projectEpoch++;
+      materialChanged.value = true;
+      if(intent.value){intent.value.stale=true;try{persistIntent(intent.value);}catch{/* In-memory owner stays fenced. */}}
       stopPolling();
       invalidateNativeReview();
-      nativeSucceeded.value = nativeBusy.value = nativeControlPending.value = false;
-      nativeLock.value = null;
-      activeJobId.value = null;
+      nativeSucceeded.value = false;
       state.value = 'blocked';
-      lastBackendError.value = '当前讲稿版本已改变，请重新制作。';
+      lastBackendError.value = '制作材料或讲师已改变，原任务不能用于签收。请核取原任务状态，或取消并等待终态。';
     }
   }, { flush: 'sync' });
 
   const isActiveJob = computed(
-    () => state.value === 'running' || state.value === 'pausing' || (!isDemo.value && (['checking','paused','interrupted','low_disk'].includes(state.value) || nativeBusy.value || nativeControlPending.value))
+    () => state.value === 'running' || state.value === 'pausing' || (!isDemo.value && (startPending.value || unresolvedJob.value || ['checking','paused','interrupted','low_disk'].includes(state.value) || nativeBusy.value || nativeControlPending.value))
   );
 
   const sortedIssues = computed(() => {
@@ -156,7 +175,7 @@ export const useProductionStore = defineStore('production', () => {
   // Simulation unlocks only a preview. The native renderer must issue an actual
   // scene manifest before any real project can enter review or claim a delivery.
   const canReview = computed(() => state.value === 'completed' && (isDemo.value || (currentLock.value && nativeSucceeded.value && !!nativeReceipt.value)));
-  const canExportNative = computed(() => session.canDeliverVoice && !isDemo.value && canReview.value && nativeReceipt.value?.reviewed === true);
+  const canExportNative = computed(() => session.canDeliverVoice && !isDemo.value && canReview.value && signedInventory(nativeReceipt.value));
   const canSubmitNative = computed(() => session.canDeliverVoice && !isDemo.value && canReview.value && candidateOpened.value &&
     !!nativeReceipt.value && nativeSceneChecks.value.length === nativeReceipt.value.scene_ids.length &&
     nativeReceipt.value.scene_ids.every((id,i) => nativeSceneChecks.value[i] === id));
@@ -177,6 +196,7 @@ export const useProductionStore = defineStore('production', () => {
     pollingEpoch = epoch;
     const lock = nativeLock.value!;
     try {
+      const expected = snapshot ?? initialSnapshot;
       const events = await fetchJobEvents(lock, jobId, lastSeq.value);
       if (!current(epoch, jobId)) return false;
       if (!events.ok) throw new Error(events.error.message);
@@ -195,9 +215,10 @@ export const useProductionStore = defineStore('production', () => {
             ev.project_id !== lock.project_id || ev.revision !== lock.base_revision || ev.seq !== lastSeq.value + i + 1 ||
             !Number.isSafeInteger(ev.done) || ev.done < 0 ||
             (ev.total !== null && (!Number.isSafeInteger(ev.total) || ev.total < ev.done))) ||
-          (snapshot && (batch.length < snapshot.last_seq || batch[snapshot.last_seq - 1]?.status !== snapshot.state))) {
+          (expected && (batch.length < expected.last_seq || batch[expected.last_seq - 1]?.status !== expected.state))) {
         throw new Error('制作事件缺失或不属于当前项目。');
       }
+      initialSnapshot = undefined;
       const last = batch.at(-1);
       if (last) {
         eventLog.value.push(...batch);
@@ -223,7 +244,7 @@ export const useProductionStore = defineStore('production', () => {
             break;
           case 'paused': case 'pausing': case 'interrupted': case 'low_disk':
             state.value = last.status; break;
-          case 'cancelled': nativeTerminal.value = true; state.value = 'cancelled'; break;
+          case 'cancelled': nativeTerminal.value = true; state.value = 'cancelled'; lastPreservedNote.value='原任务已确认取消。'; break;
           case 'failed': case 'blocked':
             nativeTerminal.value = true;
             state.value = 'blocked';
@@ -265,7 +286,7 @@ export const useProductionStore = defineStore('production', () => {
     } catch (e) {
       if (current(epoch, jobId)) {
         state.value = 'blocked';
-        lastBackendError.value = e instanceof Error ? e.message : '本机制作服务未响应，未确认任何成片。';
+        lastBackendError.value = '暂时无法确认原任务状态，未启动新任务。' + (e instanceof Error ? e.message : '请重新核取任务事件。');
       }
       return false;
     } finally { if (pollingEpoch === epoch) pollingEpoch = null; }
@@ -276,6 +297,7 @@ export const useProductionStore = defineStore('production', () => {
     const epoch = ++projectEpoch;
     stopPolling();
     nativeLock.value = null;
+    materialChanged.value = false; initialSnapshot = undefined;
     invalidateNativeReview();
     nativeTerminal.value = nativeSucceeded.value = false;
     lastNativeStatus = 'queued';
@@ -311,20 +333,40 @@ export const useProductionStore = defineStore('production', () => {
       if (!lock.project_id || !lock.base_revision || !lock.draft_seq || editor.hasUnsavedChanges) {
         return block('尚无已保存的项目版本，未启动制作。');
       }
+      if (!session.canProduceVoice) return block(session.productionPermissionHint);
+      speakerAtStart.value = voiceKey();
       nativeLock.value = lock;
-      const started = await startJob(lock, 'full_render');
-      if (!current(epoch)) return false;
-      if (!started.ok) return block(started.error.message);
+      // Write before dispatch: no storage means no side effect; no speech or media
+      // is kept here. An OS restart can recover even an acknowledgement lost before its ID.
+      const ticket:StartIntent={id:crypto.randomUUID(),lock:{...lock},voice:voiceKey(),stale:false};
+      try{persistIntent(ticket);}catch{return block('无法保存启动凭据，未发送制作请求。请检查本机存储。');}
+      intent.value=ticket;
+      startPending.value = true;
+      let deadline:ReturnType<typeof setTimeout>|undefined;
+      const started = await Promise.race([startJob(lock,'full_render',ticket.id),new Promise<never>((_,reject)=>{
+        deadline=setTimeout(()=>reject(Error('启动回执超时')),10000);
+      })]).finally(()=>{if(deadline!==undefined)clearTimeout(deadline);});
+      if(intent.value?.id!==ticket.id || activeJobId.value)return false;
+      if (epoch !== projectEpoch) return false;
+      if (!started.ok) {
+        // These codes are explicitly returned before durable registration. Generic
+        // storage/transport errors can occur *after* commit: keep their owner.
+        if(['REVISION_CONFLICT','UNSUPPORTED_JOB','FULL_RENDER_UNAVAILABLE','START_STORE_READ_ONLY'].includes(started.error.code)){
+          retireIntent();return block(started.error.message);
+        }
+        return block(started.error.message+' 请重新核取启动结果。');
+      }
       const job = started.data;
-      if (!validAck(started, lock) || job.project_id !== lock.project_id || job.revision !== lock.base_revision ||
+      if (!validAck(started, lock) || job?.start_request_id !== ticket.id || job.project_id !== lock.project_id || job.revision !== lock.base_revision ||
           job.kind !== 'full_render' || !job.job_id || !Number.isSafeInteger(job.last_seq) || job.last_seq < 1) {
         return block('未收到当前项目的任务回执。');
       }
-      activeJobId.value = job.job_id;
+      activeJobId.value = job.job_id; initialSnapshot = job;
+      if (!currentLock.value) return false;
       return await pollJob(epoch, job.job_id, job);
     } catch {
-      return block('本机制作服务未响应，未确认任何成片。');
-    }
+      return block('本机制作服务未响应；请重新核取原请求，勿重复开工。');
+    } finally { if (epoch===projectEpoch) startPending.value=false; }
   }
 
   async function restoreBackendJob(lock: ProductionLock, job: JobSnapshotResult): Promise<boolean> {
@@ -337,6 +379,7 @@ export const useProductionStore = defineStore('production', () => {
     // Never start a new production or trust stale list-stage labels while reopening.
     resetForProject(false);
     const epoch = projectEpoch;
+    speakerAtStart.value = voiceKey(); initialSnapshot = job;
     nativeLock.value = { ...lock };
     activeJobId.value = job.job_id;
     state.value = 'checking';
@@ -357,7 +400,7 @@ export const useProductionStore = defineStore('production', () => {
       if(!r.ok || !validAck(r,lock) || r.data!==true)throw new Error();
       lastPreservedNote.value='当前候选已补存，重开仍需复核。';return true;
     }catch{if(current(epoch,job))lastPreservedNote.value='本机检查点未保存，请检查磁盘或写权限后重试。';return false;}
-    finally{if(current(epoch,job))nativeBusy.value=false;}
+    finally{if(epoch===projectEpoch)nativeBusy.value=false;}
   }
   async function verifyNativeCandidate(epoch = projectEpoch, jobId = activeJobId.value ?? ''): Promise<boolean> {
     if (!jobId || !current(epoch, jobId) || !nativeSucceeded.value || nativeBusy.value) return false;
@@ -393,23 +436,98 @@ export const useProductionStore = defineStore('production', () => {
       return false;
     } finally { if (epoch === projectEpoch) nativeBusy.value = false; }
   }
+  function restoreStartIntent(project:string):boolean {
+    if(unresolvedJob.value || !project)return false;
+    const prefix='studio:production-start:v1:'+project+':';
+    let record:StartIntent|undefined;
+    try {
+      for(let k=0;k<localStorage.length;k++){
+        const key=localStorage.key(k);if(!key?.startsWith(prefix))continue;
+        const i=JSON.parse(localStorage.getItem(key)||'null') as StartIntent|null;
+        if(i && i.lock.project_id===project && key===startKey(i) && /^[a-zA-Z0-9_-]{1,96}$/.test(i.id) &&
+          Number.isSafeInteger(i.lock.base_revision)&&i.lock.base_revision>0&&Number.isSafeInteger(i.lock.draft_seq)&&i.lock.draft_seq>0
+          &&typeof i.voice==='string'&&typeof i.stale==='boolean'){record=i;break;}
+      }
+    }catch{/* Platform still enforces the SQLite single-project claim. */}
+    if(!record)return false;
+    resetForProject(false); speakerAtStart.value=record.voice; nativeLock.value={...record.lock}; intent.value=record;
+    materialChanged.value=record.stale||!currentLock.value;
+    state.value='blocked';lastBackendError.value='恢复了原启动凭据，正在核取本机任务。';
+    return true;
+  }
+
+  async function reconcileIntent(epoch:number,i:StartIntent) {
+    if(startPending.value||nativeControlPending.value)return;
+    nativeControlPending.value=true;
+    try{
+      const r=await reconcileStart(i.lock,i.id);
+      if(epoch!==projectEpoch||intent.value?.id!==i.id||activeJobId.value)return;
+      if(!r.ok || !validAck(r,i.lock)||r.data?.start_request_id!==i.id)throw Error();
+      const {disposition,job,owner_draft_seq:seq}=r.data;
+      if(disposition==='absent'&&job===null&&seq===null){
+        retireIntent();state.value='blocked';lastBackendError.value='本机已确认没有原任务，迟到的请求已封存；可重新制作。';return;
+      }
+      if(!job||!job.job_id||job.project_id!==i.lock.project_id||job.kind!=='full_render'||
+         !Number.isSafeInteger(job.revision)||job.revision<=0||!Number.isSafeInteger(seq)||!seq||seq<1||
+         !Number.isSafeInteger(job.last_seq)||job.last_seq<1)throw Error();
+      if(disposition==='other'){
+        otherOwner.value={lock:{project_id:i.lock.project_id,base_revision:job.revision,draft_seq:seq},job:job.job_id};
+        state.value='blocked';lastBackendError.value=`本课原任务（版本 ${job.revision}、稿件 ${seq}）仍在制作；不继承其成片。可请求取消原任务，或稍后重新核取。`;return;
+      }
+      if(disposition!=='owned'||seq!==i.lock.draft_seq||job.revision!==i.lock.base_revision)throw Error();
+      otherOwner.value=null;
+      activeJobId.value=job.job_id;initialSnapshot=job;
+      if(currentLock.value)await pollJob(epoch,job.job_id,job);
+      else if(['succeeded','cancelled','failed','blocked'].includes(job.state)){
+        nativeTerminal.value=true;state.value='blocked';lastBackendError.value='旧材料任务已结束，未继承签收。';
+      }else {state.value='blocked';lastBackendError.value='找到旧材料的原任务，仅可查询或取消。';}
+    }catch{if(epoch===projectEpoch && intent.value?.id===i.id)lastBackendError.value='未核实原启动结果。请重新核取；不会启动第二个任务。';}
+    finally{if(epoch===projectEpoch)nativeControlPending.value=false;}
+  }
+
   async function refreshNativeJob() {
-    if (!activeJobId.value || !currentLock.value || nativeBusy.value || nativeControlPending.value) return;
+    const lock=nativeLock.value, job=activeJobId.value, epoch=projectEpoch;
+    if (!job && intent.value && !nativeBusy.value){await reconcileIntent(epoch,intent.value);return;}
+    if (!job || !lock || nativeBusy.value || nativeControlPending.value) return;
     stopPolling();
-    await pollJob(projectEpoch, activeJobId.value);
+    if (materialChanged.value) {
+      if (!unresolvedJob.value) return;
+      nativeControlPending.value=true;
+      try {
+        const res=await fetchOwnedJobStatus(lock,job);
+        if(epoch!==projectEpoch || job!==activeJobId.value) return;
+        if(!res.ok || !validAck(res,lock) || res.data.job_id!==job || res.data.project_id!==lock.project_id ||
+           res.data.revision!==lock.base_revision || res.data.kind!=='full_render' || !Number.isSafeInteger(res.data.last_seq) ||
+           res.data.last_seq<Math.max(lastSeq.value,1)) throw Error();
+        if(['succeeded','cancelled','failed','blocked'].includes(res.data.state)){
+          nativeTerminal.value=true; lastPreservedNote.value=null;
+          state.value='blocked';
+          lastBackendError.value='已确认原任务结束。材料已改变，请按当前版本重新制作；不继承原签收。';
+        } else lastBackendError.value='原任务尚未结束；可取消并重新核取状态。';
+      } catch {if(epoch===projectEpoch)lastBackendError.value='无法确认原任务是否结束，请检查资料库空间和写权限后重试；不会启动新任务。';}
+      finally {if(epoch===projectEpoch)nativeControlPending.value=false;}
+      return;
+    }
+    if (!currentLock.value) return;
+    await pollJob(epoch, job);
   }
   async function requestNativeControl(action: 'pause' | 'resume' | 'cancel') {
-    if (!activeJobId.value || !currentLock.value || nativeControlPending.value) return;
-    const epoch = projectEpoch, jobId = activeJobId.value, lock = nativeLock.value!;
+    const other=otherOwner.value;
+    if (!unresolvedJob.value || (!activeJobId.value && !other) || ((!currentLock.value||other) && action!=='cancel') || nativeControlPending.value) return;
+    const epoch = projectEpoch, jobId = other?.job ?? activeJobId.value!, lock = other?.lock ?? nativeLock.value!;
     nativeControlPending.value = true;
     try {
       const res = await controlJob(lock, jobId, action);
-      if (!current(epoch, jobId)) return;
+      if (epoch!==projectEpoch || (otherOwner.value?.job??activeJobId.value)!==jobId) return;
       if (!res.ok) throw new Error(res.error.message);
       if (!validAck(res, lock) || res.data !== true) throw new Error('操作未获本机任务确认。');
-      schedulePoll(epoch, jobId);
+      if (action==='cancel') lastPreservedNote.value='已请求取消，等待原任务终态。';
+      if(currentLock.value&&!other)schedulePoll(epoch, jobId);
     } catch (e) {
-      if (current(epoch, jobId)) lastBackendError.value = e instanceof Error ? e.message : '任务操作失败。';
+      if (epoch===projectEpoch && (otherOwner.value?.job??activeJobId.value)===jobId && unresolvedJob.value) {
+        stopPolling(); state.value='blocked';
+        lastBackendError.value='操作结果未确认，请重新核取原任务状态。'+(e instanceof Error ? e.message : '');
+      }
     } finally { if (epoch === projectEpoch) nativeControlPending.value = false; }
   }
   async function playNativeCandidate() {
@@ -448,6 +566,9 @@ export const useProductionStore = defineStore('production', () => {
       if (!info.ok) throw new Error(info.error.message);
       if (!validAck(info, lock) || info.data.job_id !== jobId || info.data.qc_receipt_id !== receipt.qc_receipt_id ||
           info.data.reviewed !== true || JSON.stringify(info.data.scene_ids) !== JSON.stringify(receipt.scene_ids)) throw new Error('未取得当前候选的主审回执。');
+      const cleanReviewer=/[/:\\]/.test(reviewer.trim())?'[REDACTED]':reviewer.trim();
+      if(!signedInventory(info.data)||info.data.reviewer!==cleanReviewer||info.data.media_bundle_sha256!==receipt.media_bundle_sha256||
+          JSON.stringify(info.data.source_files)!==JSON.stringify(receipt.source_files))throw Error('签收人或签收文件与本次核对不一致。');
       nativeReceipt.value = info.data;
       lastBackendError.value = null;
       return true;
@@ -464,7 +585,7 @@ export const useProductionStore = defineStore('production', () => {
     }
   }
   async function exportNative(bundleName: string) {
-    if (!canExportNative.value || nativeBusy.value || !activeJobId.value || !bundleName.trim()) return false;
+    if (exportUnconfirmed.value || nativeExport.value || !canExportNative.value || nativeBusy.value || !activeJobId.value || !bundleName.trim()) return false;
     const epoch = projectEpoch, jobId = activeJobId.value, lock = nativeLock.value!, receipt = nativeReceipt.value!;
     nativeBusy.value = true;
     nativeExport.value = null;
@@ -483,18 +604,22 @@ export const useProductionStore = defineStore('production', () => {
         lastBackendError.value=null;return false; // explicit second action required before writing.
       }
       exportPlan.value=null;
+      exportUnconfirmed.value=true; // After a lost reply do not offer another write.
       const res = await deliverExportBundle(lock, { job_id: jobId, bundle_name: name, output_dir_token: plan.token,
         collision_policy: 'new_version', confirmed_index_sha256: null, qc_receipt_id: receipt.qc_receipt_id });
       if (!current(epoch, jobId)) return false;
-      if (!res.ok) { invalidateFailedReceipt(res.error.code); throw new Error(res.error.message); }
-      const index = res.data.index;
-      if (!validAck(res, lock) || !res.data.target_dir || !index?.bundle_name || !index.reviewer ||
-          !/^[a-f0-9]{64}$/i.test(index.media_bundle_sha256) || !index.files?.length ||
-          index.files.some(f => !f.relative_path || !/^[a-f0-9]{64}$/i.test(f.sha256) || !Number.isSafeInteger(f.bytes) || f.bytes <= 0))
-        throw new Error('未取得有效的交付清单。');
-      nativeExport.value = res.data;
-      exportCompleted.value = true;
+      if (!res.ok) { if(["EXPORT_PLAN_EXPIRED","HISTORY_UNAVAILABLE","CANCELLED"].includes(res.error.code))exportUnconfirmed.value=false; invalidateFailedReceipt(res.error.code); throw new Error(res.error.message); }
+      if (!validAck(res, lock) || !matchesPublication(res.data,receipt,plan.target,name))
+        throw new Error('写出回执与所选目录、签收或文件清单不一致，请先核对实际目录，不要重复导出。');
+      exportUnconfirmed.value=false;
+      nativeExport.value = {...res.data,history_recorded:false};
       lastExportTargetDir.value = res.data.target_dir;
+      if(!res.data.history_recorded)throw Error('文件已写出，历史待补记。不要重新导出。');
+      const h=await fetchProjectDeliveryHistory(lock);
+      if(!current(epoch,jobId))return false;
+      if(!h.ok||!validAck(h,lock)||!registered(res.data,lock,h.data))throw Error('文件已写出，历史记录尚未核实。');
+      nativeExport.value=res.data;
+      exportCompleted.value = true;
       lastBackendError.value = null;
       return true;
     } catch (e) {
@@ -508,9 +633,18 @@ export const useProductionStore = defineStore('production', () => {
     if(nativeBusy.value||!job||!lock||!nativeExport.value||nativeExport.value.history_recorded!==false)return false;
     nativeBusy.value=true;
     try{
+      const existing=await fetchProjectDeliveryHistory(lock);
+      if(!current(epoch,job))return false;
+      if(!existing.ok||!validAck(existing,lock))throw Error('历史读取失败，文件未改动。');
+      if(!registered(nativeExport.value!,lock,existing.data)){
       const r=await retryExportHistory(lock,job);
       if(!current(epoch,job))return false;
       if(!r.ok||!validAck(r,lock)||r.data!==true)throw Error('文件不受影响；历史补记仍未成功。');
+      const h=await fetchProjectDeliveryHistory(lock);
+      if(!current(epoch,job))return false;
+      if(!h.ok||!validAck(h,lock)||!registered(nativeExport.value!,lock,h.data))throw Error('未核实历史登记。');
+      }
+      exportCompleted.value=true;
       nativeExport.value={...nativeExport.value!,history_recorded:true};lastBackendError.value=null;return true;
     }catch(e){if(current(epoch,job))lastBackendError.value=e instanceof Error?e.message:'未能补记';return false;}
     finally{if(epoch===projectEpoch)nativeBusy.value=false;}
@@ -679,11 +813,13 @@ export const useProductionStore = defineStore('production', () => {
   }
 
   function resetForProject(demo: boolean) {
+    if (unresolvedJob.value || startPending.value) return;
     projectEpoch++;
     stopPolling();
     nativeLock.value = null;
     nativeBusy.value = nativeControlPending.value = nativeSucceeded.value = nativeTerminal.value = false;
     invalidateNativeReview();
+    materialChanged.value = false; initialSnapshot=undefined;
     demoProject.value = demo;
     activeJobId.value = null;
     state.value = 'idle';
@@ -734,7 +870,7 @@ export const useProductionStore = defineStore('production', () => {
     lastPreservedNote,
     lastSeq,
     lastBackendError,
-    eventLog, priorTimings,
+    eventLog, priorTimings, materialChanged, unresolvedJob,
     currentStageKey,
     startedAtMs,
     issues,
@@ -755,11 +891,11 @@ export const useProductionStore = defineStore('production', () => {
     canPreviewDemo,
     duplicateFileDetected,
     collisionStrategy,
-    exportCompleted,
+    exportUnconfirmed,exportCompleted,
     exportedFileName,
     lastExportTargetDir,
     isActiveJob,
-    startBackendJob, restoreBackendJob,
+    startBackendJob, restoreBackendJob, restoreStartIntent, otherOwner,
     startSimulation,
     advanceSimulatedStep,
     requestSafePause,

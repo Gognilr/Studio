@@ -28,6 +28,24 @@ class Runtime(unittest.TestCase):
             self.assertIn(('unlisted','unexpected.dll'),inspect_tree(root,rows))
             with self.assertRaises(ValueError): inspect_tree(root,rows+[dict(rows[0],file=rows[0]['file'].upper())])
 
+    def test_checked_in_speech_policy_rejects_unexpected_script_substitution(self):
+        from verify_runtime import load_records, BASE
+        paths={'app/speech_engine.py','skill/training-voice-producer/scripts/receipt_guard.py'}
+        rows=[r for r in load_records(BASE/'resources/runtime-manifest') if r['file'] in paths]
+        self.assertEqual({r['file'] for r in rows},paths)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for r in rows:
+                path=root/r['file'];path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_bytes((BASE/'engines/TrainingVoiceOffline'/r['file']).read_bytes())
+            self.assertEqual(inspect_tree(root,rows),[])
+            for r in rows:
+                path=root/r['file'];original=path.read_bytes()
+                path.write_bytes(original[:-1]+bytes([original[-1]^1]))
+                self.assertEqual(inspect_tree(root,rows),[('sha256',r['file'])])
+                path.write_bytes(original)
+            self.assertEqual(inspect_tree(root,rows),[])
+
     def test_release_manifest_must_match_code_pin(self):
         from verify_runtime import load_records
         with tempfile.TemporaryDirectory() as d:

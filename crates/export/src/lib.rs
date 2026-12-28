@@ -367,6 +367,9 @@ fn read_index(path: &Path) -> Result<(String, DeliveryIndex), ExportError> {
 /// Verify this is still exactly the previous Studio export, with no unrelated
 /// files. Only this digest can be used for an explicit overwrite confirmation.
 pub fn existing_index_sha256(path: &Path) -> Result<String, ExportError> {
+    Ok(verified_publication(path)?.0)
+}
+pub fn verified_publication(path: &Path) -> Result<(String, DeliveryIndex), ExportError> {
     let (hash, index) = read_index(path)?;
     if path.file_name().and_then(|s| s.to_str()) != Some(&index.bundle_name)
         || index.files.is_empty()
@@ -375,7 +378,7 @@ pub fn existing_index_sha256(path: &Path) -> Result<String, ExportError> {
         return Err(ExportError::OverwriteConfirmationRequired);
     }
     let mut names = BTreeSet::new();
-    for f in index.files {
+    for f in &index.files {
         let name = &f.relative_path;
         if !matches!(name.as_str(), "course.mp4" | "course.srt" | "review.json")
             && !name.strip_prefix("chapter-").is_some_and(|rest| {
@@ -391,7 +394,7 @@ pub fn existing_index_sha256(path: &Path) -> Result<String, ExportError> {
         }
         let file = path.join(name);
         safe_path(&file)?;
-        if !file.is_file() || transfer(name, &file, io::sink())? != f {
+        if !file.is_file() || transfer(name, &file, io::sink())? != *f {
             return Err(ExportError::OverwriteConfirmationRequired);
         }
     }
@@ -401,7 +404,7 @@ pub fn existing_index_sha256(path: &Path) -> Result<String, ExportError> {
     {
         return Err(ExportError::InvalidInventory);
     }
-    Ok(hash)
+    Ok((hash, index))
 }
 
 fn publish(

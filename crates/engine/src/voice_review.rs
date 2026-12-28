@@ -10,6 +10,7 @@ use std::{
 use studio_media::protected_cache::{open, read_bounded, seal};
 const DOMAIN: &[u8] = b"studio/v1/formal-speech-review";
 const DECISION_DOMAIN: &[u8] = b"studio/v1/formal-speech-review-decision";
+const COVERED_DECISION_DOMAIN: &[u8] = b"studio/v2/formal-speech-review-covered-decision";
 const AUDIO_DOMAIN: &[u8] = b"studio/v1/formal-speech-review-audio";
 const CHUNK: usize = 3 * MIB;
 const PENDING: &str = "正式疑音待复听：请听原始正式语段后明确接受或拒绝，未导出。";
@@ -88,6 +89,7 @@ pub struct ReviewItem {
     pub reviewer: Option<String>,
     pub srt_sha: String,
     pub machine_receipt_sha: String,
+    pub diagnostic_expires_ms: Option<u64>,
 }
 #[derive(serde::Serialize)]
 pub struct ReviewPlayback {
@@ -106,7 +108,14 @@ fn mutex() -> &'static Mutex<()> {
     static L: OnceLock<Mutex<()>> = OnceLock::new();
     L.get_or_init(|| Mutex::new(()))
 }
-type PlaybackTicket = (String, String, std::time::Instant, u64);
+struct PlaybackTicket {
+    project: String,
+    binding_key: String,
+    segment: String,
+    issued: std::time::Instant,
+    duration_ms: u64,
+    wav_sha: String,
+}
 type PendingTickets = Mutex<BTreeMap<String, PlaybackTicket>>;
 fn tickets() -> &'static PendingTickets {
     static T: OnceLock<PendingTickets> = OnceLock::new();
@@ -119,7 +128,7 @@ fn tickets() -> &'static PendingTickets {
 // display spellings only); numbers, durations, negation and protected terms
 // must not differ. No general phonetic similarity or wildcard is used.
 fn reviewable(unit: &OfflineUnit, sub: &Value) -> bool {
-    if sub["alignment_policy"] != "studio-align-v2/bounded-counts"
+    if sub["alignment_policy"] != super::ALIGN_POLICY
         || sub["needs_speech_review"] != true
         || sub["signal_ok"] != true
         || sub["raw_phoneme_ratio"].as_f64() != Some(1.0)
@@ -223,6 +232,14 @@ pub(super) fn capture(
             unit.id
         ));
     }
+    capture_raw(out, unit, sub, wav)
+}
+fn capture_raw(
+    out: &Path,
+    unit: &OfflineUnit,
+    sub: &Value,
+    wav: &[u8],
+) -> Result<Captured, String> {
     let voice = read_output(out, &format!("voice/{}.json", unit.id), MIB)?;
     let alignment = read_output(out, &format!("subtitle/{}.json", unit.id), MIB)?;
     let parsed: Value = serde_json::from_slice(&alignment).map_err(|_| INVALID)?;
@@ -262,6 +279,114 @@ pub(super) fn capture(
         },
         wav: wav.to_vec(),
     })
+}
+// A diagnostic is deliberately volatile, single-slot and not a Record or VoiceReceipt.
+struct Diagnostic {
+    key: String,
+    issued: std::time::Instant,
+    segment: Captured,
+    item: ReviewItem,
+}
+fn diagnostics() -> &'static Mutex<Option<Diagnostic>> {
+    static SLOT: OnceLock<Mutex<Option<Diagnostic>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+fn diagnostic_slot() -> Result<std::sync::MutexGuard<'static, Option<Diagnostic>>, String> {
+    let mut slot = diagnostics().lock().map_err(|_| IO)?;
+    if slot
+        .as_ref()
+        .is_some_and(|x| x.issued.elapsed() >= std::time::Duration::from_secs(600))
+    {
+        *slot = None;
+    }
+    Ok(slot)
+}
+pub(super) fn capture_diagnostic(
+    b: &ReviewBinding,
+    v: &crate::VerifiedSpeakerProfile,
+    out: &Path,
+    unit: &OfflineUnit,
+    sub: &Value,
+    wav: &[u8],
+) -> Result<(), String> {
+    if reviewable(unit, sub)
+        || sub["alignment_policy"] != ALIGN_POLICY
+        || sub["needs_speech_review"] != true
+        || sub["signal_ok"] != true
+        || wav.len() > 32 * MIB
+        || !v.grant.permits(
+            crate::speaker::LocalUse::Production,
+            crate::speaker::unix_now(),
+        )
+    {
+        return Err(INVALID.into());
+    }
+    let seg = capture_raw(out, unit, sub, wav)?;
+    let k = key(b, v)?;
+    let pcm = decode_pcm16(wav).map_err(|_| INVALID)?;
+    let item = ReviewItem {
+        review_id: k.clone(),
+        unit_id: b.unit_id.clone(),
+        page: b.page,
+        segment_id: unit.id.clone(),
+        source: unit.narration.clone(),
+        spoken: unit.tts_input.clone(),
+        recognized: seg.seg.recognized.clone(),
+        wav_sha: seg.seg.wav_sha.clone(),
+        seconds: pcm.frames as f64 / f64::from(pcm.rate),
+        machine_reason: "正式机检拒绝；仅诊断复听，不能签收或续做。请更正读法并重新保存制作。"
+            .into(),
+        decision: "diagnostic".into(),
+        reviewer: None,
+        srt_sha: seg.seg.srt_sha.clone(),
+        machine_receipt_sha: seg.seg.alignment_sha.clone(),
+        diagnostic_expires_ms: Some(
+            timestamp().saturating_add(600_000).min(
+                v.grant
+                    .expires_unix
+                    .map(|t| t.saturating_mul(1000))
+                    .unwrap_or(u64::MAX),
+            ),
+        ),
+    };
+    let issued = std::time::Instant::now();
+    *diagnostic_slot()? = Some(Diagnostic {
+        key: k,
+        issued,
+        segment: seg,
+        item,
+    });
+    Ok(())
+}
+// Production task owns the cancellation receiver; no durable file and no replay grant.
+pub(super) fn monitor_diagnostic(
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+    expires: Option<u64>,
+) -> Result<(), String> {
+    let issued = diagnostic_slot()?.as_ref().ok_or(INVALID)?.issued;
+    let remaining = expires
+        .map(|t| t.saturating_sub(crate::speaker::unix_now()).min(600))
+        .unwrap_or(600);
+    tokio::spawn(async move {
+        if !*cancel.borrow() {
+            tokio::select! { _=cancel.changed()=>{}, _=tokio::time::sleep(std::time::Duration::from_secs(remaining))=>{} }
+        }
+        if let Ok(mut slot) = diagnostics().lock() {
+            if slot.as_ref().is_some_and(|d| d.issued == issued) {
+                *slot = None;
+            }
+        }
+    });
+    Ok(())
+}
+fn diagnostic_key(b: &ReviewBinding, v: &crate::VerifiedSpeakerProfile) -> Result<String, String> {
+    if !v.grant.permits(
+        crate::speaker::LocalUse::Production,
+        crate::speaker::unix_now(),
+    ) {
+        return Err(INVALID.into());
+    }
+    key(b, v)
 }
 fn root(data: &Path, make: bool) -> Option<PathBuf> {
     let data = data.canonicalize().ok()?;
@@ -342,13 +467,25 @@ fn saved(root: &Path, key: &str) -> Result<Option<(PathBuf, Record)>, String> {
         {
             return Err(INVALID.into());
         }
-        let p = d.join(format!("decision-{}.dpapi", s.id));
-        if p.exists() {
+        for (covered, name) in [(false, "decision"), (true, "decision-covered")] {
+            let p = d.join(format!("{name}-{}.dpapi", s.id));
+            if !p.exists() {
+                continue;
+            }
             if p.canonicalize().ok().as_ref() != Some(&p) {
                 return Err(INVALID.into());
             }
             let b = read_bounded(&p, 64 * 1024)
-                .and_then(|b| open(DECISION_DOMAIN, &b))
+                .and_then(|b| {
+                    open(
+                        if covered {
+                            COVERED_DECISION_DOMAIN
+                        } else {
+                            DECISION_DOMAIN
+                        },
+                        &b,
+                    )
+                })
                 .ok_or(INVALID)?;
             let x: Decision = serde_json::from_slice(&b).map_err(|_| INVALID)?;
             if x.key != key
@@ -359,7 +496,12 @@ fn saved(root: &Path, key: &str) -> Result<Option<(PathBuf, Record)>, String> {
             {
                 return Err(INVALID.into());
             }
-            s.decision = Some(x);
+            if covered || !x.accepted {
+                if s.decision.is_some() {
+                    return Err(INVALID.into());
+                }
+                s.decision = Some(x);
+            }
         }
     }
     Ok(Some((d, r)))
@@ -543,6 +685,7 @@ fn item(r: &Record, s: &Segment) -> Result<ReviewItem, String> {
         reviewer: s.decision.as_ref().map(|x| x.reviewer.clone()),
         srt_sha: s.srt_sha.clone(),
         machine_receipt_sha: s.alignment_sha.clone(),
+        diagnostic_expires_ms: None,
     })
 }
 pub fn list(
@@ -551,6 +694,10 @@ pub fn list(
     v: &crate::VerifiedSpeakerProfile,
 ) -> Result<Vec<ReviewItem>, String> {
     let _l = mutex().lock().map_err(|_| IO)?;
+    let dk = diagnostic_key(b, v)?;
+    if let Some(d) = diagnostic_slot()?.as_ref().filter(|d| d.key == dk) {
+        return Ok(vec![d.item.clone()]);
+    }
     let Some(parent) = root(data, false) else {
         if data.join("protected-speech-reviews").exists() {
             return Err(INVALID.into());
@@ -576,6 +723,20 @@ pub fn playback(
     segment: &str,
 ) -> Result<ReviewPlayback, String> {
     let _l = mutex().lock().map_err(|_| IO)?;
+    let dk = diagnostic_key(b, v)?;
+    if let Some(d) = diagnostic_slot()?
+        .as_ref()
+        .filter(|d| d.key == dk && d.item.segment_id == segment)
+    {
+        if sha256_hex(&d.segment.wav) != d.item.wav_sha {
+            return Err(INVALID.into());
+        }
+        return Ok(ReviewPlayback {
+            item: d.item.clone(),
+            ticket: String::new(),
+            wav: d.segment.wav.clone(),
+        });
+    }
     let parent = root(data, false).ok_or(INVALID)?;
     let k = key(b, v)?;
     let (d, r) = saved(&parent, &k)?.ok_or(INVALID)?;
@@ -586,8 +747,8 @@ pub fn playback(
         .ok_or(INVALID)?;
     let wav = check_seg(&d, s)?;
     let mut t = tickets().lock().map_err(|_| IO)?;
-    t.retain(|_, x| x.2.elapsed().as_millis() < 10 * 60 * 1000);
-    t.retain(|_, x| x.0 != k || x.1 != segment);
+    t.retain(|_, x| x.issued.elapsed().as_millis() < 10 * 60 * 1000);
+    t.retain(|_, x| x.project != b.project_id);
     static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ticket = sha256_hex(
         &serde_json::to_vec(&(
@@ -600,17 +761,54 @@ pub fn playback(
         ))
         .map_err(|_| IO)?,
     );
-    let duration_ms = (item(&r, s)?.seconds * 1000.0).ceil() as u64;
+    let pcm = decode_pcm16(&wav).map_err(|_| INVALID)?;
+    let mut item = item(&r, s)?;
+    item.seconds = pcm.frames as f64 / f64::from(pcm.rate);
+    let duration_ms = (item.seconds * 1000.0).round() as u64;
     t.insert(
         ticket.clone(),
-        (k, segment.into(), std::time::Instant::now(), duration_ms),
+        PlaybackTicket {
+            project: b.project_id.clone(),
+            binding_key: k,
+            segment: segment.into(),
+            issued: std::time::Instant::now(),
+            duration_ms,
+            wav_sha: s.wav_sha.clone(),
+        },
     );
-    Ok(ReviewPlayback {
-        item: item(&r, s)?,
-        ticket,
-        wav,
-    })
+    Ok(ReviewPlayback { item, ticket, wav })
 }
+pub fn discard_diagnostic(
+    b: &ReviewBinding,
+    v: &crate::VerifiedSpeakerProfile,
+    segment: &str,
+    review_id: &str,
+    sha: &str,
+) -> Result<(), String> {
+    let k = diagnostic_key(b, v)?;
+    let mut slot = diagnostic_slot()?;
+    if !slot.as_ref().is_some_and(|d| {
+        d.key == k && review_id == k && d.item.segment_id == segment && d.item.wav_sha == sha
+    }) {
+        return Err(INVALID.into());
+    }
+    *slot = None;
+    Ok(())
+}
+fn covers(spans: &[[u64; 2]], duration: u64) -> bool {
+    if duration == 0 || spans.is_empty() || spans.len() > 128 {
+        return false;
+    }
+    let mut through = 0;
+    for &[start, end] in spans {
+        if start > through || end <= start || end > duration {
+            return false;
+        }
+        through = through.max(end);
+    }
+    through == duration
+}
+#[allow(clippy::too_many_arguments)]
 pub fn decide(
     data: &Path,
     b: &ReviewBinding,
@@ -618,9 +816,13 @@ pub fn decide(
     segment: &str,
     ticket: &str,
     accepted: bool,
-    heard: bool,
+    confirmed: bool,
+    wav_sha: &str,
+    spans: &[[u64; 2]],
 ) -> Result<(), String> {
-    decide_inner(data, b, v, segment, ticket, accepted, heard, false)
+    decide_inner(
+        data, b, v, segment, ticket, accepted, confirmed, wav_sha, spans, false,
+    )
 }
 #[cfg(feature = "s02-review-test")]
 pub fn decide_test(
@@ -632,7 +834,24 @@ pub fn decide_test(
     accepted: bool,
     heard: bool,
 ) -> Result<(), String> {
-    decide_inner(data, b, v, segment, ticket, accepted, heard, true)
+    let (duration, sha) = tickets()
+        .lock()
+        .map_err(|_| IO)?
+        .get(ticket)
+        .map(|t| (t.duration_ms, t.wav_sha.clone()))
+        .ok_or(INVALID)?;
+    decide_inner(
+        data,
+        b,
+        v,
+        segment,
+        ticket,
+        accepted,
+        heard,
+        &sha,
+        &[[0, duration]],
+        true,
+    )
 }
 // Explicit review identity, consent, and test mode remain separate trust inputs.
 #[allow(clippy::too_many_arguments)]
@@ -643,11 +862,13 @@ fn decide_inner(
     segment: &str,
     ticket: &str,
     accepted: bool,
-    heard: bool,
+    confirmed: bool,
+    wav_sha: &str,
+    spans: &[[u64; 2]],
     test_only: bool,
 ) -> Result<(), String> {
     let _l = mutex().lock().map_err(|_| IO)?;
-    if !heard {
+    if !confirmed {
         return Err("请先复听完整正式句。".into());
     }
     let parent = root(data, false).ok_or(INVALID)?;
@@ -658,11 +879,13 @@ fn decide_inner(
         .map_err(|_| IO)?
         .remove(ticket)
         .ok_or(INVALID)?;
-    let elapsed = token.2.elapsed().as_millis();
-    if token.0 != k
-        || token.1 != segment
+    let elapsed = token.issued.elapsed().as_millis();
+    if token.binding_key != k
+        || token.wav_sha != wav_sha
+        || !covers(spans, token.duration_ms)
+        || token.segment != segment
         || elapsed > 10 * 60 * 1000
-        || elapsed < u128::from(token.3.saturating_sub(100))
+        || elapsed < u128::from(token.duration_ms.saturating_sub(100))
     {
         return Err(INVALID.into());
     }
@@ -671,6 +894,9 @@ fn decide_inner(
         .iter_mut()
         .find(|s| s.id == segment && s.decision.is_none())
         .ok_or(INVALID)?;
+    if token.wav_sha != s.wav_sha {
+        return Err(INVALID.into());
+    }
     check_seg(&d, s)?;
     let decision = Decision {
         accepted,
@@ -693,24 +919,38 @@ fn decide_inner(
         segment: s.id.clone(),
     };
     let sealed = seal(
-        DECISION_DOMAIN,
+        COVERED_DECISION_DOMAIN,
         &serde_json::to_vec(&decision).map_err(|_| IO)?,
     )
     .ok_or(IO)?;
     // Each decision is independent and immutable; the original machine record
     // stays byte-for-byte unchanged. An incomplete write fails closed.
-    write_new(&d.join(format!("decision-{}.dpapi", s.id)), &sealed)
+    write_new(&d.join(format!("decision-covered-{}.dpapi", s.id)), &sealed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn effective_coverage() {
+        for r in [
+            vec![],
+            vec![[2700, 2900]],
+            vec![[0, 1300], [1500, 2900]],
+            vec![[0, 2890]],
+            vec![[0, 0]],
+        ] {
+            assert!(!covers(&r, 2900));
+        }
+        assert!(covers(&[[0, 2900]], 2900));
+        assert!(covers(&[[0, 1500], [1450, 2900]], 2900));
+    }
     fn eligible(expected: &str, recognized: &str, flags: Value) -> bool {
         let mut u = plan_offline_units(expected, "", 1.0).unwrap().remove(0);
         u.tts_input = expected.into();
         reviewable(
             &u,
-            &json!({"alignment_policy":"studio-align-v2/bounded-counts","needs_speech_review":true,"signal_ok":true,"raw_phoneme_ratio":1.0,"phoneme_ratio":1.0,"critical_flags":flags,"recognized":recognized}),
+            &json!({"alignment_policy":super::ALIGN_POLICY,"needs_speech_review":true,"signal_ok":true,"raw_phoneme_ratio":1.0,"phoneme_ratio":1.0,"critical_flags":flags,"recognized":recognized}),
         )
     }
     #[test]
@@ -747,7 +987,7 @@ mod tests {
             .unwrap()
             .remove(0);
         u.tts_input = "第一页第二句：等待六分钟。".into();
-        let sub = json!({"alignment_policy":"studio-align-v2/bounded-counts","needs_speech_review":true,"signal_ok":true,"raw_phoneme_ratio":1.0,"phoneme_ratio":1.0,"critical_flags":["numeric_or_unit_mismatch"],"recognized":"第一夜第二句 等待六分鐘"});
+        let sub = json!({"alignment_policy":super::ALIGN_POLICY,"needs_speech_review":true,"signal_ok":true,"raw_phoneme_ratio":1.0,"phoneme_ratio":1.0,"critical_flags":["numeric_or_unit_mismatch"],"recognized":"第一夜第二句 等待六分鐘"});
         assert!(reviewable(&u, &sub));
         u.narration = "第1页第二句：等待8分钟。".into();
         assert!(!reviewable(&u, &sub));
@@ -802,7 +1042,7 @@ mod tests {
         fs::create_dir(d.path().join("voice")).unwrap();
         fs::create_dir(d.path().join("subtitle")).unwrap();
         write_json(&d.path().join(format!("voice/{}.json",u.id)),&json!({"sha256":sha256_hex(&wav),"request":{"text":u.tts_input},"model_hash":[T2S,VITS]})).unwrap();
-        let sub = json!({"alignment_policy":"studio-align-v2/bounded-counts","narration":u.narration,"recognized":"第一夜第二句 等待六分鐘","audio_sha256":sha256_hex(&wav),"signal_ok":true,"needs_speech_review":true,"raw_phoneme_ratio":1.0,"phoneme_ratio":1.0,"critical_flags":["numeric_or_unit_mismatch"],"seconds":1.0,"char_times":ts,"cues":[{"start":0.0,"end":1.0,"text":u.narration}]});
+        let sub = json!({"alignment_policy":super::ALIGN_POLICY,"narration":u.narration,"recognized":"第一夜第二句 等待六分鐘","audio_sha256":sha256_hex(&wav),"signal_ok":true,"needs_speech_review":true,"raw_phoneme_ratio":1.0,"phoneme_ratio":1.0,"critical_flags":["numeric_or_unit_mismatch"],"seconds":1.0,"char_times":ts,"cues":[{"start":0.0,"end":1.0,"text":u.narration}]});
         write_json(&d.path().join(format!("subtitle/{}.json", u.id)), &sub).unwrap();
         let (cues, times) =
             aligned_cues(&sub, &u.narration, &decode_pcm16(&wav).unwrap(), 0).unwrap();
@@ -815,20 +1055,104 @@ mod tests {
             review_id: None,
         };
         let sub = read_json(d.path(), &format!("subtitle/{}.json", u.id)).unwrap();
+        let mut bad = sub.clone();
+        bad["recognized"] = json!("哪像陰仙河队");
+        bad["raw_phoneme_ratio"] = json!(0.833333);
+        bad["phoneme_ratio"] = json!(0.833333);
+        bad["critical_flags"] = json!([]);
+        write_json(&d.path().join(format!("subtitle/{}.json", u.id)), &bad).unwrap();
+        assert!(capture(d.path(), &u, &bad, &wav).is_err());
+        capture_diagnostic(&b, &v, d.path(), &u, &bad, &wav).unwrap();
+        assert_eq!(list(d.path(), &b, &v).unwrap()[0].decision, "diagnostic");
+        let diagnostic = playback(d.path(), &b, &v, &u.id).unwrap();
+        assert_eq!(diagnostic.wav, wav);
+        assert!(diagnostic.ticket.is_empty());
+        assert!(decide_inner(
+            d.path(),
+            &b,
+            &v,
+            &u.id,
+            &diagnostic.ticket,
+            true,
+            true,
+            &diagnostic.item.wav_sha,
+            &[[0, 1000]],
+            true
+        )
+        .is_err());
+        assert!(resume(d.path(), &b, &v, "cache", &u.narration)
+            .unwrap()
+            .is_none());
+        let mut revoked = v.clone();
+        revoked.revoked = true;
+        assert!(playback(d.path(), &b, &revoked, &u.id).is_err());
+        let mut stale = b.clone();
+        stale.draft_seq += 1;
+        assert!(playback(d.path(), &stale, &v, &u.id).is_err());
+        discard_diagnostic(
+            &b,
+            &v,
+            &u.id,
+            &diagnostic.item.review_id,
+            &diagnostic.item.wav_sha,
+        )
+        .unwrap();
+        assert!(list(d.path(), &b, &v).unwrap().is_empty());
+        capture_diagnostic(&b, &v, d.path(), &u, &bad, &wav).unwrap();
+        diagnostics().lock().unwrap().as_mut().unwrap().issued =
+            std::time::Instant::now() - std::time::Duration::from_secs(601);
+        assert!(list(d.path(), &b, &v).unwrap().is_empty());
+        write_json(&d.path().join(format!("subtitle/{}.json", u.id)), &sub).unwrap();
         let captured = || capture(d.path(), &u, &sub, &wav).unwrap();
         persist(d.path(), &b, &v, "cache", &product, vec![captured()]).unwrap();
         assert!(resume(d.path(), &b, &v, "cache", &u.narration).is_err());
         let x = playback(d.path(), &b, &v, &u.id).unwrap();
         assert_eq!(x.wav, wav);
-        assert!(decide_inner(d.path(), &b, &v, &u.id, &x.ticket, true, false, true).is_err());
+        assert!(decide_inner(
+            d.path(),
+            &b,
+            &v,
+            &u.id,
+            &x.ticket,
+            true,
+            false,
+            &x.item.wav_sha,
+            &[],
+            true
+        )
+        .is_err());
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        decide_inner(d.path(), &b, &v, &u.id, &x.ticket, true, true, true).unwrap();
+        decide_inner(
+            d.path(),
+            &b,
+            &v,
+            &u.id,
+            &x.ticket,
+            true,
+            true,
+            &x.item.wav_sha,
+            &[[0, 1000]],
+            true,
+        )
+        .unwrap();
         if !cfg!(feature = "s02-review-test") {
             assert!(resume(d.path(), &b, &v, "cache", &u.narration).is_err());
             assert!(list(d.path(), &b, &v).is_err());
             return;
         }
-        assert!(decide_inner(d.path(), &b, &v, &u.id, &x.ticket, false, true, true).is_err());
+        assert!(decide_inner(
+            d.path(),
+            &b,
+            &v,
+            &u.id,
+            &x.ticket,
+            false,
+            true,
+            &x.item.wav_sha,
+            &[[0, 1000]],
+            true
+        )
+        .is_err());
         let Some(VoiceOutput::Course {
             wav: actual,
             review_id: Some(_),
@@ -846,10 +1170,60 @@ mod tests {
             .unwrap()
             .is_none());
         persist(d.path(), &b, &v, "cache", &product, vec![captured()]).unwrap();
+        // A legitimate pre-coverage decision is immutable history. An old approval
+        // needs fresh listening; an old refusal remains binding.
+        let parent = root(d.path(), false).unwrap();
+        let k = key(&b, &v).unwrap();
+        let dir = parent.join(&k);
+        let original = saved(&parent, &k).unwrap().unwrap().1.segments.remove(0);
+        let legacy = Decision {
+            accepted: true,
+            at_ms: timestamp(),
+            reviewer: "TEST_ONLY legacy".into(),
+            basis: "old fixture".into(),
+            wav_sha: original.wav_sha.clone(),
+            alignment_sha: original.alignment_sha.clone(),
+            key: k.clone(),
+            segment: original.id.clone(),
+        };
+        let old_path = dir.join(format!("decision-{}.dpapi", original.id));
+        let bytes = seal(DECISION_DOMAIN, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        write_new(&old_path, &bytes).unwrap();
+        assert_eq!(list(d.path(), &b, &v).unwrap()[0].decision, "pending");
         let y = playback(d.path(), &b, &v, &u.id).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        decide_inner(d.path(), &b, &v, &u.id, &y.ticket, false, true, true).unwrap();
+        decide_inner(
+            d.path(),
+            &b,
+            &v,
+            &u.id,
+            &y.ticket,
+            false,
+            true,
+            &y.item.wav_sha,
+            &[[0, 1000]],
+            true,
+        )
+        .unwrap();
         assert!(playback(d.path(), &b, &v, &u.id).is_err());
+        assert_eq!(fs::read(&old_path).unwrap(), bytes);
+        assert_eq!(list(d.path(), &b, &v).unwrap()[0].decision, "rejected");
+        b.consent_epoch = "d".repeat(64);
+        persist(d.path(), &b, &v, "cache", &product, vec![captured()]).unwrap();
+        let k = key(&b, &v).unwrap();
+        let refusal = Decision {
+            accepted: false,
+            key: k.clone(),
+            ..legacy
+        };
+        write_new(
+            &parent
+                .join(k)
+                .join(format!("decision-{}.dpapi", original.id)),
+            &seal(DECISION_DOMAIN, &serde_json::to_vec(&refusal).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list(d.path(), &b, &v).unwrap()[0].decision, "rejected");
         assert!(resume(d.path(), &b, &v, "cache", &u.narration).is_err());
     }
 }

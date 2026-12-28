@@ -8,8 +8,8 @@
   },
   {
    "file": "launch.cmd",
-   "bytes": 206,
-   "sha256": "cfdec9ae37365e6a05462cd050ba03be37cc64852e809518363449936c78d8e1"
+   "bytes": 209,
+   "sha256": "df63b3ede0bbb7318edd22a9bd83f3edc2f2b52fe803d577c2e19b8ce432cb07"
   },
   {
    "file": "开始使用.txt",
@@ -28,13 +28,13 @@
   },
   {
    "file": "app/cli.py",
-   "bytes": 14754,
-   "sha256": "b34ba1936ba17b81c8f1d27b99cd25d5375114e213adae42cf315264d9113107"
+   "bytes": 16238,
+   "sha256": "8bed96e961098989af237c6187076ad35360570ce44b09aebb8391cc0b0b738a"
   },
   {
    "file": "app/speech_engine.py",
-   "bytes": 17334,
-   "sha256": "e5b49717bab5f7dde903ce1d7404ee6ca06101b891389153b643173abdeca5f6"
+   "bytes": 23572,
+   "sha256": "2e715f48e1885c9e808007a1721fc9ecdb428b1c83e1b3745bd453f5bd27e1c0"
   },
   {
    "file": "licenses/Chinese_BERT_LICENSE.txt",

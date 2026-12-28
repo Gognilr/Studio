@@ -35,6 +35,16 @@ describe('saved course revision controls',()=>{
   expect(view.emitted('restore')?.[0]?.[1]).toBe(1);
   view.unmount();
  });
+ it('reopens history and recovers through the native picker only; does not sign, write media, or restore editing',async()=>{
+  const {view}=fixture();
+  const click=async(label:string)=>{await view.findAll('button').find(b=>b.text()===label)!.trigger('click');await flushPromises();};
+  const ack=(data:unknown)=>({ok:true,revision:3,draft_seq:9,data});
+  invoke.mockResolvedValueOnce(ack([]));await click('查看导出历史');
+  invoke.mockResolvedValueOnce(ack(true)).mockResolvedValueOnce(ack([{delivered_at:'2026-12-27T11:00:00Z',version:3,seq:9,files:['course.mp4','course.srt'],delivery_name:'虚构交付_v2'}]));
+  await click('核对已写出的交付包并补记（不重写文件）');
+  expect(invoke.mock.calls.map(c=>c[0])).toEqual(['project_delivery_history','export_recover_history','project_delivery_history']);
+  expect(view.text()).toContain('虚构交付_v2');expect(view.emitted('restore')).toBeUndefined();view.unmount();
+ });
  it('rebinds only matching original source on the same version without replacing narration',async()=>{
   const {view,receipt}=fixture();
   const nativeDeck={snapshot:{sha256:sha},page_count:1};

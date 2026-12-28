@@ -2,6 +2,7 @@
 import {computed,ref,watch} from 'vue';
 import {useEditorStore} from '../stores/editor';
 import {useImportSessionStore} from '../stores/session';
+defineProps<{expanded?:boolean}>();
 const e=useEditorStore(),s=useImportSessionStore();
 const course=computed(()=>{void e.contentVersion;return e.buildDraftCoursePayload(s.deckTitle,s.audience,s.deckSha256);});
 const selected=computed(()=>e.selectedUnit),chapter=computed(()=>course.value.chapters.find(c=>c.id===selected.value?.chapter));
@@ -22,7 +23,7 @@ function quiz(){const id=selected.value?.id;if(id)run(()=>e.saveManualQuiz(id,{q
 function boardSave(){const id=selected.value?.id;if(id)run(()=>e.saveManualBoard(id,board.value,lines.value.split(/\r?\n/).filter(Boolean).map(l=>{const [text='',anchor='',extra]=l.split('｜');if(extra!==undefined)throw Error('每行只用一次分隔符「｜」。');return {text:text.trim(),anchor:anchor.trim()};})),'本页原句板书已更新。');}
 function chapterEdit(op:'split'|'merge'|'rename'){run(()=>e.editChapter(e.selectedPage,op,title.value),'章节已更新。');}
 </script>
-<template><details v-if="selected" class="inspector"><summary>教学编排 · 第 {{selected.page}} 页</summary>
+<template><details v-if="selected" class="inspector" :open="expanded"><summary>教学编排 · 第 {{selected.page}} 页</summary>
  <p v-if="selected.question_id" class="source"><template v-for="c in course.core_items.filter(x=>selected?.core_ids.includes(x.id)&&x.source_id&&x.quote)" :key="c.id">依据 · 第 {{c.page}} 页 · {{c.source_id}}：{{c.quote}} </template></p>
  <nav aria-label="教学工具"><button v-for="tool in (['quiz','board','chapter'] as const)" :key="tool" type="button" class="btn-secondary" :aria-pressed="tab===tool" @click="tab=tool">{{{quiz:'问答',board:'板书',chapter:'分章'}[tool]}}</button></nav>
  <fieldset :disabled="readOnly">

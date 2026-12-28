@@ -6,6 +6,7 @@ import { useImportSessionStore } from '../stores/session';
 
 const props = defineProps<{
   triggerEl: HTMLElement | null;
+  purpose?: 'production' | 'delivery';
 }>();
 
 const emit = defineEmits<{
@@ -23,7 +24,7 @@ const desktop = isTauriRuntime();
 const recording = ref<File | null>(null);
 const previewUrl = ref('');
 const operatorName = ref('');
-const scope = ref<LocalVoiceGrant['scope']>('production');
+const scope = ref<LocalVoiceGrant['scope']>(props.purpose ?? 'production');
 const keepPlayback=ref(false);
 const expires=ref('');
 const expiry= computed(()=>expires.value ? Math.floor(new Date(expires.value).getTime()/1000):null);
@@ -82,13 +83,13 @@ async function saveNewSpeaker() {
   if (saved) closeAndRestoreFocus();
 }
 
-async function revoke(id: string) {
+async function revoke(id: string, revision?: number) {
   withdrawing.value=id;
   if (saving.value) return;
   saving.value = true;
   errorMessage.value = '';
   try {
-    if (!(await session.revokeSpeakerInBackend(id))) {
+    if (!(await session.revokeSpeakerInBackend(id, revision))) {
       errorMessage.value = session.lastBackendError ?? '撤销失败，请重试。';
     }
   } finally {
@@ -96,10 +97,14 @@ async function revoke(id: string) {
   }
 }
 
+function fitsPurpose(grant?: LocalVoiceGrant) {
+  if (!props.purpose) return true;
+  return !!grant && (grant.scope === 'delivery' || (props.purpose === 'production' && grant.scope === 'production'));
+}
 function chooseExisting(id: string) {
-  if (saving.value || !session.speakers.some(s => s.id === id && s.authorized)) return;
+  if (saving.value || !session.speakers.some(s => s.id === id && s.authorized && fitsPurpose(s.grant))) return;
   session.selectSpeaker(id);
-  closeAndRestoreFocus();
+  if (session.selectedSpeakerId === id && session.canSynthesizeVoice) closeAndRestoreFocus();
 }
 
 function handleVoiceOnly() {
@@ -144,6 +149,7 @@ onBeforeUnmount(() => {
 
       <div class="modal-body" :inert="saving">
         <p v-if="!desktop" class="warn-box" role="status">浏览器仅供预览。录音授权和离线合成请使用桌面端。</p>
+        <p v-if="purpose" role="status">{{ purpose==='delivery' ? '独立配音需允许本机导出' : '全课制作需允许制作用途' }}。可改选有效声音，或在获得本人明确许可后重新登记录音。</p>
         <p v-if="errorMessage" class="warn-box" role="alert">{{ errorMessage }}</p>
         <p v-if="withdrawing" role="status">正在撤回授权，停止该声音正在运行的任务…</p>
         <div class="step-tabs" role="tablist">
@@ -164,7 +170,11 @@ onBeforeUnmount(() => {
         <div v-if="step === 'choose'" class="speaker-list">
           <section v-if="session.historicPlayback" class="speaker-row">
             <div><strong>本课程旧片 · 仅回放</strong><p class="muted">本账号可查看原版本。不能试听新内容、制作、签署或导出。</p></div>
-            <button type="button" class="btn-ghost" @click="revoke(session.historicPlayback.id)">撤回旧片回放许可</button>
+            <button type="button" class="btn-ghost" @click="revoke(session.historicPlayback.id, session.historicPlayback.rev)">撤回旧片回放许可</button>
+          </section>
+          <section v-if="session.failedHistoricWithdrawal" class="speaker-row">
+            <p>本次会话已停止旧片回放，永久撤回尚未确认。</p>
+            <button type="button" class="btn-ghost" :disabled="saving" @click="revoke(session.failedHistoricWithdrawal.id, session.failedHistoricWithdrawal.rev)">重试撤回旧片许可</button>
           </section>
           <p v-if="!session.speakers.length" class="muted">当前未选声音，可先编稿。需要配音时请选「录音导入」，准备一段 3 至 10 秒的完整参考句。</p>
           <div
@@ -186,14 +196,14 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 :class="session.selectedSpeakerId === spk.id ? 'btn-primary' : 'btn-secondary'"
-                :disabled="!spk.authorized" @click="chooseExisting(spk.id)"
+                :disabled="!spk.authorized || !fitsPurpose(spk.grant)" @click="chooseExisting(spk.id)"
               >
-                {{ session.selectedSpeakerId === spk.id ? '已选用' : '选用此声音' }}
+                {{ !fitsPurpose(spk.grant) ? '用途不符' : session.selectedSpeakerId === spk.id ? '已选用' : '选用此声音' }}
               </button>
             </div>
           </div>
 
-          <div class="voice-only-bar">
+          <div v-if="!session.voiceOnlyMode" class="voice-only-bar">
             <span>没有 PPT，只想快速把文字转为讲师配音？</span>
             <button type="button" class="btn-ghost" @click="handleVoiceOnly">
               进入纯配音模式

@@ -492,6 +492,24 @@ mod tests {
         drop(denial);
         assert!(retire_speaker(&state, &p.id, 6));
         state.store.pool().close().await;
+        drop(state);
+        // Fresh registries and a newly opened local store must not revive the old sample.
+        let store = StudioStore::open(&root).await.unwrap().store;
+        let reopened = AppState {
+            jobs: JobManager::new(store.clone()),
+            store,
+            tokens: FileRefRegistry::new(),
+            speakers: Mutex::new(SpeakerRegistry::default()),
+            credentials: Mutex::new(CredentialVault::default()),
+            data_dir: root.clone(),
+            app_root: root,
+        };
+        assert!(remembered_voice(&reopened, &p.id, 4).is_none());
+        assert!(
+            read::<PlaybackGrant>(&reopened.data_dir, Kind::PlaybackGrant, &p.id)
+                .is_some_and(|g| g.revoked && g.revision == 6)
+        );
+        reopened.store.pool().close().await;
     }
     #[cfg(windows)]
     #[test]

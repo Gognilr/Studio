@@ -1,3 +1,4 @@
+import { questionProblem } from '../ipc/quizDisclosure';
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import type { DemoUnitExtended } from '../fixtures/demoCourse';
@@ -116,6 +117,7 @@ export const usePreviewAudioStore = defineStore('previewAudio', () => {
     ) {
       return null;
     }
+    const leak=questionProblem(u,editor.units);if(leak){synthError.value=leak;return null;}
     const text = u.tts_input?.trim() ? u.tts_input : u.narration;
     if (!text.trim()) {
       synthError.value = '当前语段为空，请先补写讲稿。';

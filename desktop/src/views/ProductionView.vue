@@ -69,14 +69,36 @@ onBeforeUnmount(() => {
 const speechItems=ref<SpeechReviewItem[]>([]);
 const speechPlayback=ref<SpeechReviewPlayback|null>(null);
 const speechHeard=ref(false);
+const speechRanges=ref<[number,number][]>([]);
+function checkPlayed(event:Event){
+  const a=event.currentTarget as HTMLAudioElement,p=speechPlayback.value;
+  if(!p||a.dataset.ticket!==p.ticket)return;
+  speechRanges.value=[];speechHeard.value=false;
+  if(a.error||a.muted||a.volume===0||a.playbackRate!==1){
+    speechPlayback.value=null;speechConfirmed.value=false;speechMessage.value='请重新加载原句，并用正常音量和原速复听。';return;
+  }
+  if(!Number.isFinite(a.duration)||a.duration<=0||Math.abs(a.duration-p.item.seconds)>.001)return;
+  // The media decoder supplies played ranges; currentTime and wall time are not coverage.
+  const r=a.played, end=Math.round(a.duration*1000);
+  if(r.length<1||r.length>128||end<1)return;
+  let through=0;const spans:[number,number][]=[];
+  for(let i=0;i<r.length;i++){
+    const lo=Math.round(r.start(i)*1000),hi=Math.round(r.end(i)*1000);
+    if(!Number.isSafeInteger(lo)||!Number.isSafeInteger(hi)||lo<0||lo>through||hi<=lo||hi>end)return;
+    through=Math.max(through,hi);spans.push([lo,hi]);
+  }
+  speechHeard.value=through===end;
+  if(speechHeard.value)speechRanges.value=spans;
+}
 const speechConfirmed=ref(false);
 const speechBusy=ref(false);
 const speechMessage=ref('');
 let speechEpoch=0;
+let diagnosticTimeout:ReturnType<typeof setTimeout>|undefined;
 const speechLock=():ProductionLock=>({project_id:editor.projectId,base_revision:editor.activeRevision,draft_seq:editor.draftSeq});
 const mayReviewSpeech=computed(()=>!prod.isDemo&&!prod.isActiveJob&&!editor.hasUnsavedChanges&&!editor.readOnly&&!!editor.projectId&&session.canSynthesizeVoice);
 const sameSpeechContext=(e:number,l:ProductionLock)=>e===speechEpoch&&mayReviewSpeech.value&&l.project_id===editor.projectId&&l.base_revision===editor.activeRevision&&l.draft_seq===editor.draftSeq;
-function clearSpeech(){speechEpoch++;speechItems.value=[];speechPlayback.value=null;speechHeard.value=false;speechConfirmed.value=false;speechBusy.value=false;speechMessage.value='';}
+function clearSpeech(){if(diagnosticTimeout!==undefined){clearTimeout(diagnosticTimeout);diagnosticTimeout=undefined;}speechEpoch++;speechItems.value=[];speechPlayback.value=null;speechHeard.value=false;speechConfirmed.value=false;speechBusy.value=false;speechMessage.value='';}
 watch(()=>[editor.projectId,editor.activeRevision,editor.draftSeq,editor.hasUnsavedChanges,editor.readOnly,session.selectedSpeaker?.id,session.selectedSpeaker?.speakerRev,session.canSynthesizeVoice,prod.isActiveJob],clearSpeech);
 onBeforeUnmount(clearSpeech);
 async function refreshSpeech(){
@@ -97,13 +119,27 @@ async function loadSpeech(item:SpeechReviewItem){
     if(r.revision!==l.base_revision||r.draft_seq!==l.draft_seq)throw new Error("疑音回执版本已变化。");
     if(r.data.item.review_id!==item.review_id||r.data.item.segment_id!==item.segment_id||r.data.item.wav_sha!==item.wav_sha||!r.data.audio_data_url.startsWith('data:audio/wav;base64,UklGR'))throw new Error('疑音回放身份已变化。');
     speechPlayback.value=r.data;
+    if(r.data.item.decision==='diagnostic'){
+      const expiry=r.data.item.diagnostic_expires_ms;
+      if(typeof expiry!=='number'||!Number.isFinite(expiry)||expiry<=Date.now()){clearSpeech();speechMessage.value='诊断复听已过期，请重新制作。';return;}
+      if(diagnosticTimeout!==undefined)clearTimeout(diagnosticTimeout);
+      diagnosticTimeout=setTimeout(()=>{clearSpeech();speechMessage.value='诊断复听已过期，请重新制作。';},Math.min(600000,expiry-Date.now()));
+    }
   }catch(err){if(sameSpeechContext(e,l))speechMessage.value=err instanceof Error?err.message:'无法播放正式疑音。';}
   finally{if(e===speechEpoch)speechBusy.value=false;}
 }
+async function discardDiagnostic(){
+ const p=speechPlayback.value;if(!p||p.item.decision!=='diagnostic'||!mayReviewSpeech.value||speechBusy.value)return;
+ const e=++speechEpoch,l=speechLock();speechBusy.value=true;
+ try{const r=await decideSpeechReview(l,p.item,'',false,false,[]);if(!sameSpeechContext(e,l))return;
+ if(!r.ok)throw new Error(r.error.message);speechPlayback.value=null;speechItems.value=speechItems.value.filter(x=>x.review_id!==p.item.review_id);speechMessage.value='已删除本次诊断音频，机检失败仍保留。';
+ }catch(err){if(sameSpeechContext(e,l))speechMessage.value=String(err);}
+ finally{if(sameSpeechContext(e,l))speechBusy.value=false;}
+}
 async function markSpeech(accepted:boolean){
-  const p=speechPlayback.value;if(!p||!speechHeard.value||!speechConfirmed.value||speechBusy.value||!mayReviewSpeech.value)return;
+  const p=speechPlayback.value;if(!p||p.item.decision==='diagnostic'||!speechHeard.value||!speechConfirmed.value||speechBusy.value||!mayReviewSpeech.value)return;
   const e=speechEpoch,l=speechLock();speechBusy.value=true;
-  try{const r=await decideSpeechReview(l,p.item,p.ticket,accepted,true);if(!sameSpeechContext(e,l))return;
+  try{const r=await decideSpeechReview(l,p.item,p.ticket,accepted,speechConfirmed.value,speechRanges.value);if(!sameSpeechContext(e,l))return;
     if(!r.ok)throw new Error(r.error.message);
     if(r.revision!==l.base_revision||r.draft_seq!==l.draft_seq)throw new Error("疑音回执版本已变化。");
     await refreshSpeech();
@@ -113,9 +149,9 @@ async function markSpeech(accepted:boolean){
   finally{if(e===speechEpoch)speechBusy.value=false;}
 }
 const nativeStateLabel = computed(() => ({
-  idle: '待制作',
+  idle: session.canProduceVoice ? '待制作' : '待取得制作用途授权',
   checking: '准备中',
-  blocked: '待处理',
+  blocked: prod.unresolvedJob ? (prod.materialChanged ? '材料已改变' : '任务待重连') : '待处理',
   running: '制作中',
   pausing: '暂停中',
   paused: '已暂停',
@@ -146,7 +182,7 @@ const preflightChecks = computed(() => {
   const total = editor.units.length;
   const reviewed = total - editor.unreviewedCount;
   const scriptOk = total > 0 && editor.unreviewedCount === 0 && !editor.hasUnsavedChanges && !editor.readOnly;
-  const speakerOk = session.canSynthesizeVoice;
+  const speakerOk = session.canProduceVoice;
   const assetsOk = !session.sourceMissing && missingPages.value.length === 0 && triggerProblems.value.length === 0;
   const toneOk = toneConflicts.value.length === 0;
   return [
@@ -165,10 +201,10 @@ const preflightChecks = computed(() => {
     {
       id: 'speaker',
       ok: speakerOk,
-      title: '讲师声音授权',
+      title: '讲师制作用途授权',
       value: speakerOk
         ? `${session.selectedSpeaker?.name ?? '已授权'} · 原声`
-        : '尚未授权',
+        : session.productionPermissionHint,
     },
     {
       id: 'assets',
@@ -193,7 +229,7 @@ const preflightChecks = computed(() => {
   ];
 });
 
-const hasPreflightBlocker = computed(() => toneConflicts.value.length > 0);
+const hasPreflightBlocker = computed(() => toneConflicts.value.length > 0 || (prod.state === 'idle' && !session.canProduceVoice));
 
 const safeEventLog = computed(() => (Array.isArray(prod.eventLog) ? prod.eventLog : []));
 
@@ -352,7 +388,8 @@ async function copyDiagnostics() {
             <p class="prod-sub">真实制作 · 仅显示本机当前讲稿版本的任务事件与机检回执。</p>
             <div class="meta-stats tabular-nums">
               <span>耗时 <strong>{{ formatElapsed(elapsedSec) }}</strong></span>
-              <span v-if="prod.activeJobId">本阶段剩余：{{ stageEta ? formatElapsed(stageEta.remaining/1000) + (stageEta.mode === 'unit_reused' ? '（按最近缓存段估算）' : '（按最近新制段估算）') : '估算中' }}</span>
+              <span v-if="prod.unresolvedJob && prod.state==='blocked'">等待核取原任务状态，暂不估时</span>
+              <span v-else-if="prod.activeJobId">本阶段剩余：{{ stageEta ? formatElapsed(stageEta.remaining/1000) + (stageEta.mode === 'unit_reused' ? '（按最近缓存段估算）' : '（按最近新制段估算）') : '估算中' }}</span>
               <span>事件 <strong>#{{ prod.lastSeq }}</strong></span>
               <span v-if="prod.totalCount !== null">本阶段 <strong>{{ prod.doneCount }}/{{ prod.totalCount }}</strong></span><span v-else>本阶段总量待确定</span>
             </div>
@@ -404,10 +441,10 @@ async function copyDiagnostics() {
             </button>
             <button v-if="prod.state === 'running'" type="button" class="btn-secondary" :disabled="prod.nativeControlPending" @click="prod.requestNativeControl('pause')">暂停</button>
             <button v-if="['paused', 'interrupted', 'low_disk'].includes(prod.state)" type="button" class="btn-primary" :disabled="prod.nativeControlPending" @click="prod.requestNativeControl('resume')">恢复任务</button>
-            <button v-if="['running', 'pausing', 'paused', 'interrupted', 'low_disk'].includes(prod.state)" type="button" class="btn-ghost" :disabled="prod.nativeControlPending" @click="prod.requestNativeControl('cancel')">取消后续制作</button>
-            <button v-if="prod.activeJobId && prod.state === 'blocked' && !prod.nativeSucceeded" type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.refreshNativeJob()">重新核取任务事件</button>
+            <button v-if="prod.unresolvedJob && (prod.activeJobId || prod.otherOwner)" type="button" class="btn-ghost" :disabled="prod.nativeControlPending" @click="prod.requestNativeControl('cancel')">{{ prod.otherOwner ? '取消本课原任务' : '取消后续制作' }}</button>
+            <button v-if="prod.unresolvedJob && prod.state === 'blocked'" type="button" class="btn-secondary" :disabled="prod.nativeBusy || prod.nativeControlPending" @click="prod.refreshNativeJob()">重新核取任务事件</button>
             <button v-if="prod.nativeSucceeded && !prod.canReview" type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.verifyNativeCandidate()">重新机检</button>
-            <button v-if="!session.canSynthesizeVoice" type="button" class="btn-secondary" @click="emit('openSpeaker', $event.currentTarget as HTMLElement)">前往声音中心授权</button>
+            <button v-if="!session.canProduceVoice && !prod.isActiveJob" type="button" class="btn-secondary" @click="emit('openSpeaker', $event.currentTarget as HTMLElement)">改选或登记具备制作用途的讲师</button>
           </div>
           <details v-if="editor.projectId && !editor.readOnly" class="cache-maintenance">
             <summary>管理本课临时缓存</summary><p>只处理已核验、可重新生成的片段副本。历史成片、交付、未知文件和引用材料不动。</p>
@@ -423,18 +460,20 @@ async function copyDiagnostics() {
             <div v-for="item in speechItems" :key="item.review_id+item.segment_id" style="margin:12px 0">
               <strong>第 {{ item.page }} 页 · {{ item.unit_id }} / {{ item.segment_id }}</strong>
               <p>原稿：{{ item.source }}</p><p>实际送读：{{ item.spoken }}</p><p>机器原转写：{{ item.recognized }}</p>
-              <p>{{ item.machine_reason }}；{{ item.decision==='pending'?'待人工复听':item.decision==='accepted'?'人工接受（非机器通过）':'人工拒绝' }}<span v-if="item.reviewer"> · {{ item.reviewer }}</span></p>
+              <p>{{ item.machine_reason }}；{{ item.decision==='diagnostic'?'仅诊断，禁止签收':item.decision==='pending'?'待人工复听':item.decision==='accepted'?'人工接受（非机器通过）':'人工拒绝' }}<span v-if="item.reviewer"> · {{ item.reviewer }}</span></p>
               <details><summary>查看原始证据身份</summary><p>原始 WAV SHA-256：<code style="overflow-wrap:anywhere">{{ item.wav_sha }}</code></p><p>句级 SRT SHA-256：<code style="overflow-wrap:anywhere">{{ item.srt_sha }}</code></p><p>原机器回执 SHA-256：<code style="overflow-wrap:anywhere">{{ item.machine_receipt_sha }}</code></p></details>
-              <button v-if="item.decision==='pending'" type="button" class="btn-secondary" :disabled="speechBusy" @click="loadSpeech(item)">加载原始正式句音频</button>
+              <button v-if="item.decision==='pending'||item.decision==='diagnostic'" type="button" class="btn-secondary" :disabled="speechBusy" @click="loadSpeech(item)">加载原始正式句音频</button>
             </div>
             <div v-if="speechPlayback">
               <p>正式失败 WAV · {{ speechPlayback.item.seconds.toFixed(2) }} 秒</p>
-              <audio :key="speechPlayback.ticket" :src="speechPlayback.audio_data_url" controls preload="metadata" aria-label="原始正式疑音" @ended="speechHeard=true" @play="speechConfirmed=false" />
-              <label><input type="checkbox" v-model="speechConfirmed" :disabled="!speechHeard||speechBusy" /> 我已完整复听此原始正式句，并结合原稿与课程上下文确认实际读法。同音字不能只靠听觉区分；此判定不代表机器或全课通过。</label>
+              <audio :key="speechPlayback.ticket" :src="speechPlayback.audio_data_url" controls preload="metadata" aria-label="原始正式疑音"  :data-ticket="speechPlayback.ticket" @ended="checkPlayed" @timeupdate="checkPlayed" @pause="checkPlayed" @seeked="checkPlayed" @volumechange="checkPlayed" @ratechange="checkPlayed" @error="checkPlayed" @play="speechConfirmed=false" />
+              <p v-if="speechPlayback.item.decision==='diagnostic'">仅诊断，不得作为已核对或交付凭证。十分钟内可回放，请修订原稿或读法后重新保存制作。</p>
+              <button v-if="speechPlayback.item.decision==='diagnostic'" type="button" class="btn-secondary" @click="discardDiagnostic">删除本次诊断音频</button>
+              <template v-else><label><input type="checkbox" v-model="speechConfirmed" :disabled="!speechHeard||speechBusy" /> 我已完整复听此原始正式句，并结合原稿与课程上下文确认实际读法。同音字不能只靠听觉区分；此判定不代表机器或全课通过。</label>
               <div class="control-row">
                 <button type="button" class="btn-primary" :disabled="speechBusy||!speechHeard||!speechConfirmed" @click="markSpeech(true)">接受此句（人工）</button>
                 <button type="button" class="btn-secondary" :disabled="speechBusy||!speechHeard||!speechConfirmed" @click="markSpeech(false)">拒绝此句</button>
-              </div>
+              </div></template>
             </div>
             <button v-if="speechItems.length&&speechItems.every(x=>x.decision==='accepted')&&prod.canStartNative" type="button" class="btn-primary" :disabled="speechBusy" @click="prod.startBackendJob()">从已复核断点续做</button>
           </section>
@@ -447,10 +486,10 @@ async function copyDiagnostics() {
             <span>{{ prod.lastBackendError }}</span>
             <button v-if="errorUnitId" type="button" class="alert-jump-btn" @click="jumpToUnit(errorUnitId)">跳转修改 {{ errorUnitId }}</button>
           </div>
-          <p v-if="!session.canSynthesizeVoice" class="muted">当前没有新制配音授权。已核验的原有成片仍可复核；如需重新制作，请在声音中心另行导入并授权讲师录音。</p>
+          <p v-if="!session.canProduceVoice" class="muted">{{ session.productionPermissionHint }}。选声不会改变讲稿；旧片回放不代表允许重新制作。</p>
           <p v-if="prod.canReview" class="ok-note">机检通过仅表示候选符合机器检查条件，须进行完整人工复核才可导出。</p>
           <div v-if="prod.showCloseGuard" role="alert" class="backend-alert">
-            <span>当前本机任务仍在进行，请等待完成或使用取消操作后返回。</span>
+            <span>尚未确认原任务结束，不能离开。请核取任务状态，或取消后等待终态。</span>
             <button type="button" class="btn-secondary" @click="prod.showCloseGuard = false">知道了</button>
           </div>
         </div>

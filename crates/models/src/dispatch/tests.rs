@@ -203,6 +203,17 @@ async fn window_cache_case() {
     )
     .await
     .unwrap();
+    assert!(checkpoint::finish(
+        &pool,
+        "accepted-receipt",
+        None,
+        "error",
+        None,
+        (None, None),
+        1
+    )
+    .await
+    .is_err());
     pool.close().await;
     drop(pool);
     let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
@@ -238,7 +249,7 @@ async fn window_cache_case() {
         checkpoint::key(&p).unwrap(),
         checkpoint::key(&f.build().unwrap()).unwrap()
     );
-    // No silent retry of an ambiguous interruption; explicitly approved retries still share cap/max calls.
+    // Even an explicit retry cannot replace an ambiguous attempt.
     ledger::inspect(&pool, false, &changed, Some("cancelled-receipt"), false)
         .await
         .unwrap();
@@ -259,7 +270,52 @@ async fn window_cache_case() {
             .is_err()
     );
     assert!(
-        ledger::inspect(&pool, false, &changed, Some("above-project-cap"), true)
+        ledger::inspect(&pool, false, &changed, Some("unknown-retry"), true)
+            .await
+            .err()
+            .unwrap()
+            .contains("不会重发")
+    );
+    let mut known = fixture();
+    known.scope.max_calls = 8;
+    known.confirmed_scope_sha = known.scope.compute_scope_sha().unwrap();
+    known.local_context_sha = "d".repeat(64);
+    let known = known.build().unwrap();
+    ledger::inspect(&pool, false, &known, Some("invalid-1"), false)
+        .await
+        .unwrap();
+    checkpoint::finish(
+        &pool,
+        "invalid-1",
+        None,
+        "response_invalid",
+        Some(1),
+        (Some(100), Some(20)),
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(
+        ledger::inspect(&pool, false, &known, Some("not-confirmed"), false)
+            .await
+            .is_err()
+    );
+    ledger::inspect(&pool, false, &known, Some("invalid-2"), true)
+        .await
+        .unwrap();
+    checkpoint::finish(
+        &pool,
+        "invalid-2",
+        None,
+        "response_invalid",
+        Some(1),
+        (Some(100), Some(20)),
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(
+        ledger::inspect(&pool, false, &known, Some("over-retry-limit"), true)
             .await
             .is_err()
     );

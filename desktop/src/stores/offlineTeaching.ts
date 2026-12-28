@@ -1,5 +1,6 @@
 import type {DraftCourse} from '../ipc/types';
 import type {DemoUnitExtended as Unit} from '../fixtures/demoCourse';
+import {questionProblem} from '../ipc/quizDisclosure';
 import {quizProblem} from '../ipc/teachingPlan';
 
 export interface QuizInput {question:string;options:string[];answer:string;takeaway:string;questionVoice:string;answerVoice:string;seconds:number}
@@ -31,6 +32,7 @@ export function offlineTeaching(a:Access){
   };
   if(!editing && units.some(u=>u.kind==='question'&&u.page===p&&u.card?.question===args.question))throw Error('本页已有相同题干，未重复加入。');
   const next=[make(pair[0],'question',0),make(pair[1],'answer',1)];
+  const leak=questionProblem(next[0]!,next);if(leak)throw Error(leak);
   if(editing){for(let i=0;i<2;i++)units.splice(units.indexOf(pair[i]!),1,next[i]!);}
   else {a.template({...d,core_items:[...d.core_items,{id:coreId,page:p,text:'人工题组原句',source_id:anchor.id,quote:anchor.narration}]});units.splice(units.indexOf(anchor)+1,0,...next);}
   const verify=next.map(key);const pages=[...new Set(next.map(x=>x.page))];

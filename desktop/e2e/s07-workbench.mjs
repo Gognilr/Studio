@@ -49,12 +49,16 @@ try{
   await waitFor("document.querySelector('.cue-card.active .cue-textarea')");
   for (const [width,height] of [[1024,640],[1280,720],[1440,900]]){
     await page('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
-    await evaluate("document.querySelector('.cue-card.active .inspector').open=false");
+    const inspector=width<1200?'dialog .inspector':'.cue-card.active .inspector';
+    await waitFor("document.querySelector("+JSON.stringify(inspector)+")");
+    if(width>=1200) await evaluate("document.querySelector("+JSON.stringify(inspector)+").open=false");
     await screenshot('script-'+width);
-    await evaluate("document.querySelector('.cue-card.active .inspector').open=true");
-    await clickText('.cue-card.active .inspector nav button','分章');
-    await evaluate("document.querySelector('.cue-card.active .inspector').scrollIntoView({block:'center'})");
+    if(width<1200)await clickText('.compact-tools button','语段属性');
+    await evaluate("document.querySelector("+JSON.stringify(inspector)+").open=true");
+    await clickText(inspector+' nav button','分章');
+    await evaluate("document.querySelector("+JSON.stringify(inspector)+").scrollIntoView({block:'center'})");
     await screenshot('chapter-'+width);
+    if(width<1200)await clickText('dialog header button','关闭');
     assert(await evaluate("document.documentElement.scrollWidth<=window.innerWidth+1"),'horizontal overflow at '+width);
   }
   await clickText('.cue-card.active .inspector nav button','问答');

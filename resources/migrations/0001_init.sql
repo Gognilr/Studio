@@ -173,3 +173,11 @@ CREATE TABLE IF NOT EXISTS exports (
 );
 
 CREATE INDEX IF NOT EXISTS idx_exports_project_rev ON exports(project_id, rev);
+
+-- A confirmed missing request must not be accepted if its IPC is delivered late.
+-- Contains opaque identifiers only; schema v1 clients ignore this additive table.
+CREATE TABLE IF NOT EXISTS production_start_fences (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    PRIMARY KEY (project_id, request_id)
+);

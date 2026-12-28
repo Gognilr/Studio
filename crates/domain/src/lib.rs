@@ -2,6 +2,7 @@
 
 pub mod engine_map;
 pub mod models;
+pub mod quiz;
 pub mod validate;
 
 use sha2::{Digest, Sha256};

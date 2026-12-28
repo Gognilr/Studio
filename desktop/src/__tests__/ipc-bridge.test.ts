@@ -17,6 +17,7 @@ import {
   saveProjectWorkspace,
   probeRuntime,
   revokeSpeaker,
+  reconcileStart,
   runMachineQc,
   saveDraft,
   selectSampleManifest,
@@ -25,6 +26,7 @@ import {
   storeModelKey,
   synthesizePreviewAudio,
 } from '../ipc/client';
+import type { ProjectWorkspace } from '../ipc/types';
 import { useEditorStore } from '../stores/editor';
 import { useProductionStore } from '../stores/production';
 import { useImportSessionStore } from '../stores/session';
@@ -92,11 +94,18 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
     });
     await createProject({ title: '测试课', source_sha256: 'abc', draft: sampleCourse });
     await saveDraft('proj-1', 1, 2, sampleCourse);
+    // Legacy callers still send exactly the original versioned envelope.
+    expect(invokeMock).toHaveBeenCalledWith('draft_save', {
+      req: {
+        v: 1, request_id: expect.any(String), project_id: 'proj-1',
+        base_revision: 1, draft_seq: 2, body: { draft: sampleCourse },
+      },
+    });
     const lock = { project_id: 'proj-1', base_revision: 3, draft_seq: 7 };
     await startJob(lock, 'full_render');
     await fetchJobEvents(lock, 'job-1', 0);
     expect(invokeMock).toHaveBeenCalledWith('job_start', {
-      req: expect.objectContaining({ ...lock, body: { kind: 'full_render' } }),
+      req: expect.objectContaining({ ...lock, v: 1, request_id: expect.any(String), body: { kind: 'full_render' } }),
     });
     await snapshotDeck('E:\\slides\\demo.pptx', 'demo-slug');
     await importDeckBytes('真实课件.pptx', 'UEsDBAo=', 'real-slug');
@@ -191,6 +200,56 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
     }
   });
 
+  it('sends the editable companion and explicit context advance with the same draft lock', async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const workspace: ProjectWorkspace = {
+      source_slug: 'deck-synthetic', slide_images: { 1: 'a'.repeat(64) },
+      last_unit: 'u-01', last_step: 'script', teaching_style: 'interactive',
+      reviewed_ids: [], model_sources: { 'u-01': '11111111-2222-4333-8444-555555555555:P1' },
+      annotations: [{
+        id: 'annotation-1', page: 1, unitId: 'u-01', kind: 'circle',
+        coordinateSpace: 'image-v1', label: '合成标注', triggerWord: '读数',
+        x: .1, y: .2, w: .3, h: .4,
+      }],
+    };
+    const ack = { ok: true, revision: 3, draft_seq: 10, data: 10 };
+    invokeMock.mockResolvedValueOnce(ack);
+    expect(await saveDraft('proj-1', 3, 9, sampleCourse, true, workspace)).toEqual(ack);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith('draft_save', {
+      advanceContext: true, editableWorkspace: workspace,
+      req: {
+        v: 1, request_id: expect.any(String), project_id: 'proj-1', base_revision: 3,
+        draft_seq: 9, body: { draft: sampleCourse },
+      },
+    });
+  });
+
+  it('preserves the caller-owned production start ID, and keeps the lookup request separate', async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const lock = { project_id: 'proj-1', base_revision: 3, draft_seq: 7 };
+    const startId = '11111111-2222-4333-8444-555555555555';
+    const job = {
+      job_id: 'job-1', project_id: lock.project_id, revision: lock.base_revision,
+      kind: 'full_render', state: 'running', attempt: 1, last_seq: 1, error_code: null,
+    };
+    const started = { ok: true, revision: 3, draft_seq: 7, data: { ...job, start_request_id: startId } };
+    const lookup = { ok: true, revision: 3, draft_seq: 7, data: {
+      start_request_id: startId, disposition: 'owned', job, owner_draft_seq: 7,
+    } };
+    invokeMock.mockResolvedValueOnce(started).mockResolvedValueOnce(lookup);
+    expect(await startJob(lock, 'full_render', startId)).toEqual(started);
+    expect(await reconcileStart(lock, startId)).toEqual(lookup);
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'job_start', {
+      req: { ...lock, v: 1, request_id: startId, body: { kind: 'full_render' } },
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'job_reconcile_start', {
+      req: { ...lock, v: 1, request_id: expect.any(String), body: { start_request_id: startId } },
+    });
+    expect(invokeMock.mock.calls[1]![1].req.request_id).not.toBe(startId);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
   it('validates browser-preview safety guards for credentials, QC, and export', async () => {
     const httpRejected = await storeModelKey('deepseek', 'http://insecure.example.com', 'sk-1234');
     expect(httpRejected.ok).toBe(false);
@@ -248,9 +307,18 @@ describe('End-to-end Tauri IPC bridge (all 22 commands) & views', () => {
     expect(saved).toBe(false);
     expect(editor.saveState).toBe('conflict');
     expect(invokeMock).toHaveBeenCalledWith('draft_save', {
-      req: expect.objectContaining({ project_id: 'proj-1', base_revision: 3, draft_seq: 9 }),
+      req: {
+        v: 1, request_id: expect.any(String), project_id: 'proj-1', base_revision: 3,
+        draft_seq: 9, body: { draft: { ...sampleCourse, title: '测试课', audience: '巡检员', source_sha256: 'sha-1' } },
+      },
+      editableWorkspace: {
+        source_slug: null, last_step: 'intake', last_unit: 'u-01',
+        teaching_style: 'practical', model_sources: {}, reviewed_ids: [], annotations: [],
+      },
     });
     expect(editor.draftSeq).toBe(9);
+    // Rejecting the draft cannot advance the seq or publish a formal sidecar.
+    expect(invokeMock.mock.calls.map(([name]) => name)).not.toContain('project_save_workspace');
 
     // Simulate deck_snapshot via importDeckFromPath
     invokeMock.mockResolvedValueOnce({

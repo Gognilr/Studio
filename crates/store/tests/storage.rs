@@ -333,6 +333,101 @@ async fn fork_updates_project_json_and_rejects_a_stale_writer_even_if_old_rev_is
     );
 }
 
+#[tokio::test]
+async fn staged_fork_crash_boundaries_and_retry() {
+    // The child exits without unwinding, releasing neither the SQLite transaction nor the pool.
+    const MODE: &str = "STUDIO_TEST_FIX01_CRASH_PHASE";
+    if let Ok(phase) = std::env::var(MODE) {
+        let root = std::env::var_os("STUDIO_TEST_FIX01_ROOT").unwrap();
+        let store = StudioStore::open(&root).await.unwrap().store;
+        let id = studio_id(&store).await;
+        let result = store
+            .fork_current_with(&id, 1, 1, None, |_, dir, _| {
+                studio_store::atomic_write(
+                    &dir.join("editor.seq1.json"),
+                    b"synthetic complete sidecar",
+                )?;
+                if phase == "before" {
+                    std::process::exit(71);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(result > 1);
+        std::process::exit(72);
+    }
+    async fn studio_id(s: &StudioStore) -> String {
+        s.list_projects(false).await.unwrap()[0].id.clone()
+    }
+    for (phase, code) in [("before", 71), ("after", 72)] {
+        let (dir, store, id, draft) = setup_project().await;
+        let failed = store
+            .fork_current_with(&id, 1, 1, None, |_, d, _| {
+                let path = d.join("editor.seq1.json");
+                fs::create_dir(&path)?;
+                studio_store::atomic_write(&path, b"cannot overwrite directory")
+            })
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(read_meta(&store, &id).active_revision, 1);
+        store.pool().close().await;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "staged_fork_crash_boundaries_and_retry",
+                "--nocapture",
+            ])
+            .env(MODE, phase)
+            .env("STUDIO_TEST_FIX01_ROOT", dir.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code));
+        let reopened = StudioStore::open(dir.path()).await.unwrap().store;
+        let mut rev = read_meta(&reopened, &id).active_revision;
+        if phase == "before" {
+            assert_eq!(rev, 1);
+            assert!(reopened.load_verified_draft(&id, 2).await.is_err());
+            rev = reopened
+                .fork_current_with(&id, 1, 1, None, |_, d, _| {
+                    studio_store::atomic_write(
+                        &d.join("editor.seq1.json"),
+                        b"synthetic complete sidecar",
+                    )
+                })
+                .await
+                .unwrap();
+        } else {
+            assert!(rev > 1);
+        }
+        assert_eq!(
+            reopened.load_verified_draft(&id, rev).await.unwrap(),
+            (draft.clone(), 1)
+        );
+        assert_eq!(
+            fs::read(
+                reopened
+                    .project_dir(&id)
+                    .join(format!("versions/v{rev:04}/editor.seq1.json"))
+            )
+            .unwrap(),
+            b"synthetic complete sidecar"
+        );
+        assert_eq!(
+            reopened
+                .save_draft(&id, rev, 1, &sample_draft("copy only"))
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            reopened.load_verified_draft(&id, 1).await.unwrap(),
+            (draft, 1)
+        );
+        reopened.pool().close().await;
+    }
+}
+
 async fn install_commit_failure(store: &StudioStore, condition: &str) {
     // An immediately successful UPDATE but deferred foreign-key violation at COMMIT.
     let sql = format!(
@@ -342,6 +437,44 @@ async fn install_commit_failure(store: &StudioStore, condition: &str) {
         BEGIN INSERT INTO commit_failure VALUES ('does-not-exist'); END;"
     );
     sqlx::raw_sql(&sql).execute(store.pool()).await.unwrap();
+}
+
+#[tokio::test]
+async fn editing_checkpoint_obeys_original_db_pointer_and_old_journal_format() {
+    let (_tmp, store, id, old) = setup_project().await;
+    let dir = rev_dir(&store, &id);
+    let next = sample_draft("new");
+    let edit = "synthetic unsigned edit";
+    // Error before the editing checkpoint, then an error at SQLite publication.
+    fs::create_dir(dir.join("editor.recovery.slot0.json")).unwrap();
+    assert!(store
+        .save_draft_edit(&id, 1, 1, &next, true, Some(edit.into()))
+        .await
+        .is_err());
+    assert_eq!(
+        store.load_verified_draft(&id, 1).await.unwrap(),
+        (old.clone(), 1)
+    );
+    fs::remove_dir(dir.join("editor.recovery.slot0.json")).unwrap();
+    install_commit_failure(&store, "1").await;
+    assert!(store
+        .save_draft_edit(&id, 1, 1, &next, true, Some(edit.into()))
+        .await
+        .is_err());
+    assert_eq!(store.load_verified_draft(&id, 1).await.unwrap(), (old, 1));
+    assert_eq!(store.edit_generation(&id, 1, 1).unwrap().1, None);
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("draft.slot0.json")).unwrap()).unwrap();
+    let keys = journal.as_object().unwrap();
+    assert!(keys.len() == 2 && keys.contains_key("draft_json") && keys.contains_key("receipt"));
+    // The orphan is invisible to project_open because SQLite never points at 2.
+    assert_eq!(
+        store.edit_generation(&id, 1, 2).unwrap().1.as_deref(),
+        Some(edit)
+    );
+    let other = fs::read(dir.join("editor.recovery.slot0.json")).unwrap();
+    fs::write(dir.join("editor.recovery.slot1.json"), other).unwrap();
+    assert_eq!(store.edit_generation(&id, 1, 1).unwrap().1, None);
 }
 
 #[tokio::test]

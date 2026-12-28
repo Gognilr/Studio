@@ -82,14 +82,20 @@ export const useImportSessionStore = defineStore('importSession', () => {
   let speakerListEpoch = 0;
   let savedBinding: {id:string; rev:number} | null = null;
   const historicPlayback = ref<{id:string;rev:number}|null>(null);
+  const withdrawnPlayback = ref(new Set<string>());
+  const playbackKey=(id:string,rev:number)=>JSON.stringify(['sample_playback',id,rev]);
+  const blocksSamplePlayback=(id:string,rev:number)=>withdrawnPlayback.value.has(playbackKey(id,rev));
+  const pendingHistoricRetries = new Set<string>();
+  const failedHistoricWithdrawal=ref<{id:string;rev:number}|null>(null);
   let permissionEpoch=0;
   function invalidatePermission() {permissionEpoch++;historicPlayback.value=null;}
   async function inspectHistoricPlayback() {
     invalidatePermission();
     const binding=savedBinding, ticket=permissionEpoch, project=generation;
+    failedHistoricWithdrawal.value=binding && pendingHistoricRetries.has(playbackKey(binding.id,binding.rev)) ? binding : null;
     if(!binding || selectedSpeakerId.value || !isTauriRuntime()) return;
     const result=await playbackPermission(binding.id,binding.rev);
-    if(ticket===permissionEpoch && generation===project && savedBinding===binding && !selectedSpeakerId.value && result.ok && result.data===true) historicPlayback.value=binding;
+    if(ticket===permissionEpoch && generation===project && savedBinding===binding && !selectedSpeakerId.value && result.ok && result.data===true && !blocksSamplePlayback(binding.id,binding.rev)) historicPlayback.value=binding;
   }
   const clock = ref(Math.floor(Date.now()/1000));
   let expiryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -103,7 +109,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
       (g.expires_unix===null || (Number.isSafeInteger(g.expires_unix)&&g.expires_unix>clock.value));
   }
   function selectSpeaker(id:string) {
-    const profile=speakers.value.find(x=>x.id===id&&x.authorized&&validGrant(x.grant));
+    const profile=speakers.value.find(x=>x.id===id&&x.authorized&&validGrant(x.grant)&&!blocksSamplePlayback(x.id,x.speakerRev));
     if (!profile) return;
     invalidatePermission(); speakerListEpoch++; savedBinding=null; selectedSpeakerId.value=id; speakerDeferred.value=false;
   }
@@ -127,12 +133,28 @@ export const useImportSessionStore = defineStore('importSession', () => {
   const lastScopeSha = ref<string | null>(null);
   const sendRecords=ref<Array<{request_id:string;created_at:string;provider:string;model:string;held:number;actual:number|null;state:string;scope_sha:string}>>([]);
   const receiptError=ref('');
+  const historyProject=ref(''), historyReady=ref(false), dispatchNote=ref('');
+  const receiptTotals=computed(()=>sendRecords.value.reduce((t,r)=>{
+    if(r.actual===null)t.held+=r.held;else t.settled+=r.actual;
+    t.calls++;return t;
+  },{settled:0,held:0,calls:0}));
+  const ledgerStatus=computed(()=>{
+    if(!historyProject.value)return '尚未绑定项目账本';
+    if(receiptError.value)return '账本待核对';
+    if(!historyReady.value)return '正在核对本课账本';
+    const r=sendRecords.value[0];if(!r)return '本课无外发回执';
+    const text:Record<string,string>={completed:'已发送 · 已按用量结算',usage_unknown:'已发送 · 费用待核',response_invalid:'已发送 · 结果无效',service_rejected:'已发送 · 服务拒绝',cancelled_unknown:'已请求中止 · 送达未知',reserved:'已预留 · 送达待核'};
+    return text[r.state]??'送达和费用待核';
+  });
   let historyEpoch=0;
   async function loadReceipts(project:string) {
-    const n=++historyEpoch; sendRecords.value=[]; receiptError.value='';
+    const n=++historyEpoch;
+    if(historyProject.value!==project){historyProject.value=project;sendRecords.value=[];dispatchNote.value='';historyReady.value=false;}
+    receiptError.value='';
     if (!isTauriRuntime()||demoMode.value||!project)return;
-    try {const rows=await modelIpc<typeof sendRecords.value>('model_receipts',{project}); if(n===historyEpoch)sendRecords.value=rows;}
-    catch{if(n===historyEpoch)receiptError.value='无法读取本课外发回执。';}
+    try {const rows=await modelIpc<typeof sendRecords.value>('model_receipts',{project});
+      if(n===historyEpoch){sendRecords.value=[...new Map(rows.map(r=>[r.request_id,r])).values()];historyReady.value=true;}
+    }catch{if(n===historyEpoch){receiptError.value='无法读取本课外发回执。';historyReady.value=false;}}
   }
   const scopePending = ref(false);
   const scopeError = ref<string | null>(null);
@@ -153,6 +175,12 @@ export const useImportSessionStore = defineStore('importSession', () => {
 
   const canProduceVoice = computed(()=>canSynthesizeVoice.value && selectedSpeaker.value?.grant?.scope!=='audition');
   const canDeliverVoice = computed(()=>canSynthesizeVoice.value && selectedSpeaker.value?.grant?.scope==='delivery');
+  const productionPermissionHint = computed(() => {
+    if (canProduceVoice.value) return '已获全课制作用途授权';
+    if (canSynthesizeVoice.value) return '当前讲师仅限试听，不能制作全课';
+    if (historicPlayback.value) return '旧片仅可回放，不能制作新课';
+    return '尚无有效的全课制作授权';
+  });
   const missingImagePages = computed(() => slides.value.filter((s) => s.missingImage));
   const missingNotePages = computed(() => slides.value.filter((s) => !s.sourceNotes.trim()));
   const chartPages = computed(() => slides.value.filter((s) => s.hasChart));
@@ -203,14 +231,20 @@ export const useImportSessionStore = defineStore('importSession', () => {
   watch([scopeDraft, sourceSlug, deckSnapshotPath], revokeScope, { flush: 'sync' });
   watch([scriptSource, modelBaseUrl, offlineMode], clearKeyStatus, { flush: 'sync' });
 
+  // Selection is a session-local preference, never an authorization receipt.
+  let independentChoice: { id: string; rev: number } | null = null;
   function resetProject() {
+    if (voiceOnlyMode.value) {
+      const chosen = selectedSpeaker.value;
+      independentChoice = chosen && canSynthesizeVoice.value ? {id: chosen.id, rev: chosen.speakerRev} : null;
+    }
     generation++;
-    invalidatePermission(); savedBinding=null;
+    invalidatePermission(); savedBinding=null; failedHistoricWithdrawal.value=null;
     pendingImport = null;
     parsing.value = false;
     duplicateConflict.value = null;
     duplicateProject.value = null;
-    historyEpoch++;sendRecords.value=[];receiptError.value='';
+    historyEpoch++;historyProject.value='';historyReady.value=false;dispatchNote.value='';sendRecords.value=[];receiptError.value='';
     demoMode.value = voiceOnlyMode.value = deckLoaded.value = false;
     parsedPages.value = 0;
     deckFileName.value = deckTitle.value = deckSha256.value = deckSnapshotPath.value = '';
@@ -305,10 +339,6 @@ export const useImportSessionStore = defineStore('importSession', () => {
     const { draft, workspace, deck } = data;
     if (deck && workspace?.source_slug && deck.snapshot.sha256 === draft.source_sha256) {
       setParsedDeck(deck, workspace.source_slug);
-      for (const slide of slides.value) {
-        const hash = workspace.slide_images?.[slide.page];
-        if (hash && !slide.missingImage) slideImages.value[slide.page] = hash;
-      }
     } else {
       resetProject();
       sourceMissing.value = true;
@@ -333,16 +363,18 @@ export const useImportSessionStore = defineStore('importSession', () => {
       })));
       deckLoaded.value = true;
     }
+    // Selection is durable identity; a missing preview (even a missing deck) is not a revert.
+    slideImages.value = { ...workspace?.slide_images };
     deckTitle.value = draft.title;
     audience.value = draft.audience;
     teachingStyle.value = workspace?.teaching_style ?? 'practical';
     readOnly.value = data.read_only;
-    workspaceMissing.value = !workspace;
+    workspaceMissing.value = !workspace || data.workspace_recovery === true;
     // A saved binding is not itself a voice authorization. Restore only a
     // matching locally verified profile; otherwise require explicit selection.
     savedBinding = workspace?.speaker_id && workspace.speaker_rev ? {id:workspace.speaker_id,rev:workspace.speaker_rev} : null;
     const verified = speakers.value.find(s => s.id === workspace?.speaker_id &&
-      s.speakerRev === workspace?.speaker_rev && s.authorized);
+      s.speakerRev === workspace?.speaker_rev && s.authorized && validGrant(s.grant) && !blocksSamplePlayback(s.id,s.speakerRev));
     selectedSpeakerId.value = verified?.id ?? null;
   }
 
@@ -520,8 +552,11 @@ export const useImportSessionStore = defineStore('importSession', () => {
         throw new Error('页面或文件校验不一致，未应用补图。');
       }
       // Only a verified receipt changes the thumbnail and the workspace map.
-      if (slideImages.value[page]===hash && slide.imageDataUrl==='data:image/png;base64,'+encoded) {
-        imageNotice.value='同一张图，没有改动。';return false;
+      if (slideImages.value[page] === hash || slide.imageDataUrl === 'data:image/png;base64,' + encoded) {
+        // The native receipt also repairs damaged bytes at the same immutable identity.
+        slide.imageDataUrl = 'data:image/png;base64,' + encoded;
+        slide.missingImage = false;
+        imageNotice.value = '已核验同一张图，选图未改变。'; return false;
       }
       revokeScope();
       slideImages.value[page] = hash;
@@ -724,7 +759,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     }
     clock.value=Math.floor(Date.now()/1000);
     const next=res.data.filter(p=>!p.revoked && !p.id.startsWith('preset-') && p.speaker_rev>=1)
-      .map(p=>({id:p.id,name:p.display_name,role:'本机登记',grant:p.grant,authorized:validGrant(p.grant),
+      .map(p=>({id:p.id,name:p.display_name,role:'本机登记',grant:p.grant,authorized:validGrant(p.grant)&&!blocksSamplePlayback(p.id,p.speaker_rev),
         referenceText:'',noiseWarning:false,speakerRev:p.speaker_rev,sampleDurationMs:p.reference_duration_ms}));
     const wanted=selectedSpeaker.value ? {id:selectedSpeaker.value.id,rev:selectedSpeaker.value.speakerRev}:savedBinding;
     speakers.value=next; observeExpiry();
@@ -779,28 +814,39 @@ export const useImportSessionStore = defineStore('importSession', () => {
     return true;
   }
 
-  async function revokeSpeakerInBackend(speakerId: string): Promise<boolean> {
+  async function revokeSpeakerInBackend(speakerId: string, requestedRev?:number): Promise<boolean> {
     speakerListEpoch++;
     const existing=speakers.value.find(x=>x.id===speakerId);
-    const revision=existing?.speakerRev ?? savedBinding?.rev;
-    if(!revision) return false;
-    if(existing) existing.authorized=false;
-    if(selectedSpeakerId.value===speakerId) selectedSpeakerId.value=null;
-    invalidatePermission();
-    const res = await revokeSpeaker(speakerId,revision);
-    if (!res.ok) {
-      lastBackendError.value = res.error?.message ?? '撤销讲师授权失败';
+    const historic=[historicPlayback.value,failedHistoricWithdrawal.value,savedBinding].find(b=>b?.id===speakerId && (!requestedRev || b.rev===requestedRev));
+    const revision=requestedRev ?? existing?.speakerRev ?? historic?.rev;
+    if(!revision || (existing?.speakerRev!==revision && historic?.rev!==revision)) return false;
+    withdrawnPlayback.value.add(playbackKey(speakerId,revision));
+    const sameProject=generation;
+    if(existing?.speakerRev===revision) {
+      existing.authorized=false;
+      if(selectedSpeakerId.value===speakerId) selectedSpeakerId.value=null;
+    }
+    if(historic) invalidatePermission();
+    const res = await revokeSpeaker(speakerId,revision).catch(()=>null);
+    if (!res?.ok || !Number.isSafeInteger(res.data) || res.data < revision) {
+      if(historic) {
+        pendingHistoricRetries.add(playbackKey(speakerId,revision));
+        if(sameProject===generation) failedHistoricWithdrawal.value={id:speakerId,rev:revision};
+      }
+      lastBackendError.value = (res && !res.ok && res.error?.message) || '撤销讲师授权未获本机确认，请重试。';
       return false;
     }
     const target = speakers.value.find((s) => s.id === speakerId);
-    if (target) {
+    if (target?.speakerRev===revision) {
       target.authorized = false;
       speakers.value = speakers.value.filter((s) => s.id !== speakerId);
     }
-    if (selectedSpeakerId.value === speakerId) {
+    if (target?.speakerRev===revision && selectedSpeakerId.value === speakerId) {
       selectedSpeakerId.value = null;
     }
-    savedBinding=null;
+    pendingHistoricRetries.delete(playbackKey(speakerId,revision));
+    if(savedBinding?.id===speakerId && savedBinding.rev===revision) savedBinding=null;
+    if(failedHistoricWithdrawal.value?.id===speakerId && failedHistoricWithdrawal.value.rev===revision) failedHistoricWithdrawal.value=null;
     lastBackendError.value = null;
     return true;
   }
@@ -812,9 +858,10 @@ export const useImportSessionStore = defineStore('importSession', () => {
   }
 
   function enterVoiceOnlyMode() {
-    const speaker = selectedSpeakerId.value;
     resetProject();
-    selectedSpeakerId.value = speaker;
+    const choice = independentChoice;
+    const profile = choice && speakers.value.find(p => p.id === choice.id && p.speakerRev === choice.rev);
+    if (profile && !blocksSamplePlayback(profile.id, profile.speakerRev)) selectSpeaker(profile.id);
     voiceOnlyMode.value = true;
     deckLoaded.value = true;
     deckTitle.value = '纯配音工作台（无 PPT）';
@@ -853,7 +900,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     selectedSpeakerId,
     speakerDeferred,
     selectedSpeaker,
-    historicPlayback, inspectHistoricPlayback, invalidatePermission, canSynthesizeVoice, canProduceVoice, canDeliverVoice, selectSpeaker,
+    historicPlayback, failedHistoricWithdrawal, blocksSamplePlayback, inspectHistoricPlayback, invalidatePermission, canSynthesizeVoice, canProduceVoice, canDeliverVoice, productionPermissionHint, selectSpeaker,
     offlineMode,
     modelBaseUrl,
     modelName,
@@ -872,7 +919,7 @@ export const useImportSessionStore = defineStore('importSession', () => {
     authorizedProvider,
     lastScopeSha,
     requiresCloudAuth,
-    sendRecords,receiptError,loadReceipts,useSavedKey,clearSavedKey,
+    sendRecords,receiptError,receiptTotals,ledgerStatus,historyReady,dispatchNote,loadReceipts,useSavedKey,clearSavedKey,
     lastBackendError,
     reducedMotion,
     missingImagePages,

@@ -47,24 +47,25 @@ onBeforeUnmount(() => {
     <div ref="dialogRef" class="modal-card" role="dialog" aria-modal="true" aria-labelledby="native-export-title" tabindex="-1" @keydown.stop>
       <header class="modal-header"><h2 id="native-export-title" class="modal-title">导出真实交付包</h2></header>
       <div class="modal-body export-stack">
-        <template v-if="!prod.nativeExport">
+        <p v-if="prod.exportUnconfirmed" role="status">写出结果待核对，不会自动重写。关闭后可从「查看导出历史」核对已写出的交付包。</p>
+        <template v-else-if="!prod.nativeExport">
           <p>下列是本机当前已核验的文件。选目录后将显示实际另存位置，确认才写出。</p>
           <ul class="manifest-list"><li v-for="f in prod.nativeReceipt?.source_files" :key="f.relative_path">{{f.relative_path}} · {{f.bytes}} 字节</li></ul>
           <p>另生成复核回执 review.json 和交付索引 delivery-index.json，两个文件的大小在写出时确定。</p>
           <p v-if="prod.exportPlan" role="status">实际目标：{{prod.exportPlan.target}}。如该位置变化将停止，不覆盖。</p>
           <label>交付包名称 <input v-model="bundleName" class="native-text" :disabled="prod.nativeBusy" /></label>
         </template>
-        <div v-else class="done-box">
+        <div v-else-if="prod.nativeExport" class="done-box">
           <strong>本机交付清单已返回</strong>
           <p class="done-file">{{ prod.nativeExport.target_dir }}</p>
-          <p v-if="prod.nativeExport.history_recorded === false" role="status">文件已导出，但本机历史记录未保存。请保留交付索引。<button type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.retryNativeHistory()">只补记历史，不重新导出</button></p>
+          <p v-if="prod.nativeExport.history_recorded === false" role="status">文件已写出，但本机历史登记尚未确认。请保留交付索引。<button type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="prod.retryNativeHistory()">只补记历史，不重新导出</button></p>
           <ul class="manifest-list"><li v-for="file in prod.nativeExport.index.files" :key="file.relative_path">{{ file.relative_path }} · {{ file.bytes }} 字节</li></ul>
         </div>
         <p v-if="prod.lastBackendError" role="alert">{{ prod.lastBackendError }}</p>
       </div>
       <footer class="modal-footer">
         <button type="button" class="btn-secondary" :disabled="prod.nativeBusy" @click="closeAndRestoreFocus">关闭</button>
-        <button v-if="!prod.nativeExport" class="btn-primary" type="button" :disabled="prod.nativeBusy || !bundleName.trim()" @click="prod.exportNative(bundleName)">{{ prod.nativeBusy ? '等待本机回执…' : prod.exportPlan?.name===bundleName.trim() ? '确认写出本次清单' : '选择目录并预检' }}</button>
+        <button v-if="!prod.exportUnconfirmed && !prod.nativeExport" class="btn-primary" type="button" :disabled="prod.nativeBusy || !bundleName.trim()" @click="prod.exportNative(bundleName)">{{ prod.nativeBusy ? '等待本机回执…' : prod.exportPlan?.name===bundleName.trim() ? '确认写出本次清单' : '选择目录并预检' }}</button>
       </footer>
     </div>
   </div>

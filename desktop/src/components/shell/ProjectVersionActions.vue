@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { forkProjectRevision, rebindProjectSource, fetchProjectDeliveryHistory, type OpenProjectResult, type ProductionLock, type ProjectDeliveryHistoryEntry } from '../../ipc/client';
+import { recoverDeliveryHistory, forkProjectRevision, rebindProjectSource, fetchProjectDeliveryHistory, type OpenProjectResult, type ProductionLock, type ProjectDeliveryHistoryEntry } from '../../ipc/client';
 import { useEditorStore } from '../../stores/editor';
 import { useImportSessionStore } from '../../stores/session';
 import { useProductionStore } from '../../stores/production';
@@ -44,6 +44,17 @@ async function toggleHistory() {
     historyRows.value=res.data;
   }catch(e){if(current())historyError.value=e instanceof Error?e.message:'无法读取本机导出历史。';}
   finally{if(current())historyBusy.value=false;}
+}
+async function recoverHistory(){
+  if(!historyScope.value || historyBusy.value || props.storeReadOnly)return;
+  const scope=historyScope.value,ticket=++historyTicket,lock={project_id:editor.projectId,base_revision:editor.activeRevision,draft_seq:editor.draftSeq};
+  historyBusy.value=true;historyError.value='';
+  try{
+    const r=await recoverDeliveryHistory(lock);if(scope!==historyScope.value||ticket!==historyTicket)return;
+    if(!r.ok||r.data!==true||r.revision!==lock.base_revision||r.draft_seq!==lock.draft_seq)throw Error(r.ok?'未确认历史登记。':r.error.message);
+    historyOpen.value=false;await toggleHistory();
+  }catch(e){if(scope===historyScope.value&&ticket===historyTicket)historyError.value=e instanceof Error?e.message:'未确认历史登记。';}
+  finally{if(scope===historyScope.value&&ticket===historyTicket)historyBusy.value=false;}
 }
 const allowed = computed(()=>!props.storeReadOnly && !busy.value && !session.demoMode && !!editor.projectId &&
   editor.activeRevision > 0 && editor.draftSeq > 0 && !editor.hasUnsavedChanges && !prod.isActiveJob);
@@ -122,7 +133,8 @@ function onFile(e:Event) {
       <button class="btn-primary version-btn" type="button" :disabled="!allowed" @click="operate('fork')">确认复制到新版本</button>
     </div>
     <section v-if="historyOpen" class="delivery-history" aria-label="本机导出历史">
-      <strong>本机导出历史 · 只读</strong>
+      <strong>本机导出历史</strong>
+      <button type="button" class="btn-secondary version-btn" :disabled="historyBusy || props.storeReadOnly" @click="recoverHistory">核对已写出的交付包并补记（不重写文件）</button>
       <p class="history-note">历史交付不代表当前版本已经审核，也不会迁移授权。</p>
       <p v-if="historyBusy" role="status">正在读取本机导出记录…</p>
       <p v-else-if="historyError" role="alert">{{ historyError }}</p>

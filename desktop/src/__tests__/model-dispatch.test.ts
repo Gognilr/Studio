@@ -19,6 +19,7 @@ describe('Paid assistance is a separate, user-confirmed action',()=>{
   refuse=false;
   invoke.mockReset().mockImplementation(async(name,args)=>{
    const b=args.req.body;
+   if(name==='model_receipts')return ok(invoke.mock.calls.some(c=>c[0]==='model_dispatch')?[{request_id:TICKET,state:'usage_unknown',held:7,actual:null}]:[]);
    if(name==='model_authorize_scope')return ok({scope_sha:await scopeSha(b),revoked:false,preview_only:true,provider:b.provider,model:b.model});
    if(name==='model_prepare_send'){
     if(refuse)return {ok:false,error:{message:'本课程剩余金额或次数不足，未发送。'}};
@@ -82,5 +83,59 @@ describe('Paid assistance is a separate, user-confirmed action',()=>{
   const u=editor.units[0]!;u.ai_suggestion={base_text:'已过时',narration:'拒绝覆盖',reason:'测试'};
   const original=u.narration;editor.acceptAiSuggestion(u.id);expect(u.narration).toBe(original);
   u.ai_suggestion={base_text:original,narration:'拒绝覆盖',reason:'测试'};u.locked=true;editor.acceptAiSuggestion(u.id);expect(u.narration).toBe(original);
+ });
+ it('reads a deduplicated course ledger after dispatch and separates charged estimates from holds',async()=>{
+  const orig=invoke.getMockImplementation()!; let dispatched=false;
+  const row={request_id:TICKET,state:'usage_unknown',actual:null,held:7};
+  invoke.mockImplementation(async(n,a)=>{if(n==='model_dispatch')dispatched=true;if(n==='model_receipts')return ok(dispatched?[row,row,{request_id:'old',state:'completed',actual:2,held:7}]:[]);return orig(n,a)});
+  await click('预览本次发送');await vi.waitFor(()=>expect(view.text()).toContain('确认发送一次'));await click('确认发送一次');
+  expect(session.ledgerStatus).toContain('已发送');expect(session.receiptTotals).toEqual({calls:2,settled:2,held:7});
+  expect(view.text()).toContain('待核预留 USD 0.07');expect(ops().filter(n=>n==='model_dispatch')).toHaveLength(1);
+  view.unmount();view=mount(ModelAssistant,{global:{plugins:[pinia]}});await flushPromises();expect(session.receiptTotals.calls).toBe(2);expect(ops().filter(n=>n==='model_dispatch')).toHaveLength(1);
+ });
+ it('does not report settlement from an answer when independent accounting differs',async()=>{
+  const orig=invoke.getMockImplementation()!;
+  invoke.mockImplementation(async(n,a)=>n==='model_receipts'?ok([{request_id:TICKET,state:'completed',held:7,actual:2}]):orig(n,a));
+  await click('预览本次发送');await vi.waitFor(()=>expect(view.text()).toContain('确认发送一次'));await click('确认发送一次');
+  expect(view.text()).toContain('账本回执待核对');expect(session.dispatchNote).toContain('待核对');expect(view.text()).not.toContain('用量未知，按预留金额');expect(ops().filter(n=>n==='model_dispatch')).toHaveLength(1);
+ });
+ it('allows an explicitly confirmed new attempt only for known billed invalid content',async()=>{
+  const orig=invoke.getMockImplementation()!;
+  invoke.mockImplementation(async(n,a)=>n==='model_prepare_send'?ok({ticket:TICKET,worst_cents:7,already_cents:1,calls_used:1,prior_status:'settled_invalid'}):orig(n,a));
+  await click('预览本次发送');await vi.waitFor(()=>expect(view.text()).toContain('我同意按新报价'));
+  const button=view.findAll('button').find(b=>b.text().includes('确认发送一次'))!;
+  expect(button.attributes('disabled')).toBeDefined();await view.get('.summary input[type=checkbox]').setValue(true);await button.trigger('click');await flushPromises();
+  const dispatch=invoke.mock.calls.filter(c=>c[0]==='model_dispatch');expect(dispatch).toHaveLength(1);expect(dispatch[0]![1].req.body.retry_unknown).toBe(true);
+ });
+ it('blocks confirmation when a freshly read hold fills the budget after quoting',async()=>{
+  const orig=invoke.getMockImplementation()!;
+  invoke.mockImplementation(async(n,a)=>n==='model_receipts'?ok([{request_id:'another',state:'reserved',held:Math.round(session.budgetUsd*100),actual:null}]):orig(n,a));
+  await click('预览本次发送');await vi.waitFor(()=>expect(view.text()).toContain('确认发送一次'));await session.loadReceipts(editor.projectId);await flushPromises();
+  expect(view.text()).toContain('超过课程剩余额度');expect(view.findAll('button').find(b=>b.text().includes('确认发送一次'))!.attributes('disabled')).toBeDefined();expect(ops()).not.toContain('model_dispatch');
+ });
+ it('withdraws a preview before any send and invalidates confirmation after budget edits',async()=>{
+  await click('预览本次发送');await vi.waitFor(()=>expect(view.text()).toContain('确认发送一次'));await click('撤回');
+  expect(session.dispatchNote).toContain('未发取消');expect(ops()).not.toContain('model_dispatch');
+  await click('预览本次发送');await vi.waitFor(()=>expect(view.text()).toContain('确认发送一次'));session.budgetUsd+=0.1;await flushPromises();expect(session.requiresCloudAuth).toBe(true);expect(view.text()).not.toContain('确认发送一次');
+ });
+ it.each([['error','连接超时','送达和费用待核'],['service_rejected','服务限流','服务拒绝']])('never resends after %s',async(state,message,label)=>{
+  const orig=invoke.getMockImplementation()!;let sent=0;
+  invoke.mockImplementation(async(n,a)=>{if(n==='model_dispatch'){sent++;return {ok:false,error:{message}}}if(n==='model_receipts')return ok(sent?[{request_id:TICKET,state,actual:null,held:7}]:[]);if(n==='model_prepare_send'&&sent)return ok({ticket:'new',prior_status:state,worst_cents:7,already_cents:7,calls_used:1});return orig(n,a)});
+  await click('预览本次发送');await vi.waitFor(()=>expect(view.text()).toContain('确认发送一次'));await click('确认发送一次');
+  expect(session.ledgerStatus).toContain(label);expect(session.receiptTotals.held).toBe(7);await click('仅重新报价未完成页窗');
+  await vi.waitFor(()=>expect(view.text()).toContain('已有外发尝试'));expect(view.findAll('button').find(x=>x.text().includes('确认发送一次'))?.attributes('disabled')).toBeDefined();expect(sent).toBe(1);
+ });
+ it('cancel after dispatch keeps late confirmation out of results and reloads the native accounting only',async()=>{
+  const orig=invoke.getMockImplementation()!;let release!:(v:unknown)=>void;
+  invoke.mockImplementation(async(n,a)=>n==='model_dispatch'?new Promise(r=>{release=r}):n==='model_receipts'?ok([{request_id:TICKET,state:'cancelled_unknown',held:7,actual:null}]):orig(n,a));
+  await click('预览本次发送');await vi.waitFor(()=>expect(view.text()).toContain('确认发送一次'));await click('确认发送一次');await click('停止当前请求');
+  release(ok({request_id:TICKET,actual_cents:null,held_cents:7,pages:[]}));await flushPromises();
+  expect(view.text()).toContain('已请求中止');expect(view.text()).not.toContain('已有结果（不重发）');expect(session.ledgerStatus).toContain('送达未知');expect(session.receiptTotals.calls).toBe(1);
+ });
+ it('rejects delayed receipt loads from a different project and revokes the former scope',async()=>{
+  const orig=invoke.getMockImplementation()!;let release!:(v:unknown)=>void;
+  invoke.mockImplementation(async(n,a)=>n==='model_receipts'?(a.req.body.project==='fictional-course'?new Promise(r=>{release=r}):ok([])):orig(n,a));
+  const old=session.loadReceipts(editor.projectId);editor.projectId='other-fictional';await flushPromises();release(ok([{request_id:TICKET,held:999,actual:null,state:'usage_unknown'}]));await old;
+  expect(session.sendRecords).toEqual([]);expect(session.requiresCloudAuth).toBe(true);expect(session.ledgerStatus).toContain('无外发回执');
  });
 });

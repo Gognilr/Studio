@@ -29,7 +29,7 @@ fn slot(dir: &Path, seq: u32) -> PathBuf {
     dir.join(format!("draft.slot{}.json", seq % 2))
 }
 
-fn read_slot(dir: &Path, id: &str, rev: u32, seq: u32) -> Option<Snapshot> {
+pub(super) fn read_slot(dir: &Path, id: &str, rev: u32, seq: u32) -> Option<Snapshot> {
     let data = fs::read(slot(dir, seq)).ok()?;
     let snapshot: Snapshot = serde_json::from_slice(&data).ok()?;
     let receipt = &snapshot.receipt;
@@ -38,6 +38,37 @@ fn read_slot(dir: &Path, id: &str, rev: u32, seq: u32) -> Option<Snapshot> {
         && receipt.draft_seq == seq
         && receipt.draft_sha256 == sha256_hex(snapshot.draft_json.as_bytes()))
     .then_some(snapshot)
+}
+
+const EDIT_LIMIT: usize = 2 * 1024 * 1024;
+fn edit_slot(dir: &Path, seq: u32) -> PathBuf {
+    dir.join(format!("editor.recovery.slot{}.json", seq % 2))
+}
+
+pub(super) fn read_edit(dir: &Path, receipt: &DraftReceipt) -> Option<String> {
+    use std::io::Read;
+    let path = edit_slot(dir, receipt.draft_seq);
+    let canonical = path.canonicalize().ok()?;
+    if canonical.parent() != Some(dir.canonicalize().ok()?.as_path())
+        || canonical.file_name() != path.file_name()
+    {
+        return None;
+    }
+    let f = fs::File::open(canonical).ok()?;
+    const LIMIT: u64 = EDIT_LIMIT as u64 * 6 + 4096; // escaped JSON envelope
+    let metadata = f.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    f.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    let (bound, hash, data): (DraftReceipt, String, String) =
+        serde_json::from_slice(&bytes).ok()?;
+    (bound == *receipt && data.len() <= EDIT_LIMIT && hash == sha256_hex(data.as_bytes()))
+        .then_some(data)
 }
 
 impl Snapshot {
@@ -62,6 +93,29 @@ impl Snapshot {
     }
 
     pub fn stage(&self, dir: &Path) -> Result<(), StoreError> {
+        self.stage_edit(dir, None)
+    }
+
+    /// Publish the optional unsigned editing view in the OTHER slot before the
+    /// associated draft and DB commit. Keep the original journal wire format for
+    /// previous Studio versions. A stale companion cannot match a different receipt.
+    pub(super) fn stage_edit(&self, dir: &Path, edit: Option<&str>) -> Result<(), StoreError> {
+        let path = edit_slot(dir, self.receipt.draft_seq);
+        if let Some(s) = edit {
+            if s.len() > EDIT_LIMIT {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "editing snapshot too large",
+                )
+                .into());
+            }
+            atomic_write(
+                &path,
+                &serde_json::to_vec(&(&self.receipt, sha256_hex(s.as_bytes()), s))?,
+            )?;
+        } else if path.try_exists()? {
+            atomic_write(&path, b"null")?; // never resurrect an abandoned same-input attempt
+        }
         self.persist(dir)?;
         self.publish(dir)
     }

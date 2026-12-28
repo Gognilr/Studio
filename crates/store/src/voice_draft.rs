@@ -110,10 +110,14 @@ impl StudioStore {
         if changed.rows_affected() != 1 {
             return Err(VoiceDraftError::Conflict);
         }
+        // Source spans can exceed 120 characters when the glossary shortens a term.
         if draft.readings.len() > 500
+            || draft.readings.keys().map(String::len).sum::<usize>() > 4 * 1024 * 1024
             || draft.readings.iter().any(|(k, v)| {
                 k.is_empty()
-                    || k.len() > 36
+                    || (k.len() > 36
+                        && !((k.starts_with("r1:") || k.starts_with("hold:r1:"))
+                            && k.len() <= 120_256))
                     || v.trim().is_empty()
                     || v.chars().count() > 120
                     || v.contains(char::is_control)

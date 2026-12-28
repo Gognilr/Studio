@@ -7,7 +7,10 @@ import { useEditorStore } from '../stores/editor';
 import { useProductionStore } from '../stores/production';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+vi.mock('@tauri-apps/api/core', () => ({invoke:async (cmd:string,...args:unknown[])=>{
+  const r=await invoke(cmd,...args);
+  return cmd==='job_start' && r?.ok ? {...r,data:{...r.data,start_request_id:(args[0] as {req:{request_id:string}}).req.request_id}} : r;
+}}));
 const lock = { project_id:'p1', base_revision:3, draft_seq:9 };
 const ack = (data:unknown) => ({ok:true, revision:3, draft_seq:9, data});
 const frames = [

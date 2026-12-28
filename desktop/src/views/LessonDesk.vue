@@ -25,6 +25,15 @@ const editor = useEditorStore();
 const nativeSample = useNativeSampleStore();
 const previewAudio = usePreviewAudioStore();
 
+const compactQuery = window.matchMedia?.('(min-width: 991px) and (max-width: 1199px)');
+const compact = ref(compactQuery?.matches ?? false);
+const pane = ref<'script'|'picture'>('script'), pinned = ref(false);
+const propertyDialog = ref<HTMLDialogElement|null>(null);
+const propertyHost = ref<HTMLElement|null>(null);
+function syncCompact(){compact.value=compactQuery?.matches ?? false;if(!compact.value)propertyDialog.value?.close();}
+onMounted(()=>compactQuery?.addEventListener('change',syncCompact));
+onBeforeUnmount(()=>compactQuery?.removeEventListener('change',syncCompact));
+watch(()=>props.mode,()=>{propertyDialog.value?.close();});
 const sampleTab = ref<'audio' | 'video'>(session.demoMode?'audio':'video');
 const previewAudioError = ref<string | null>(null);
 watch(sampleTab, (tab) => {
@@ -115,7 +124,7 @@ function handleKeydown(e: KeyboardEvent) {
     return;
   }
 
-  if (isTextEditingTarget(e.target)) return;
+  if (isTextEditingTarget(e.target) || (e.target instanceof HTMLElement && e.target.closest('button, summary, dialog, .native-video'))) return;
 
   if (e.code === 'Space') {
     e.preventDefault();
@@ -251,7 +260,17 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="lesson-desk" :class="'lesson-desk--' + props.mode" :aria-label="props.mode === 'script' ? '编排讲稿工作台' : '预览样片工作台'">
+  <section class="lesson-desk" :class="['lesson-desk--'+props.mode, 'pane-'+pane, { pinned }]" :aria-label="props.mode === 'script' ? '编排讲稿工作台' : '预览样片工作台'">
+    <nav v-if="compact && props.mode==='script'" class="compact-tools" aria-label="讲稿工作区布局">
+      <button type="button" :aria-pressed="pane==='picture'" :disabled="pinned" @click="pane='picture'">画面</button>
+      <button type="button" :aria-pressed="pane==='script'" :disabled="pinned" @click="pane='script'">原句</button>
+      <button type="button" :aria-pressed="pinned" @click="pinned=!pinned">{{pinned?'取消固定':'固定对照'}}</button>
+      <button type="button" aria-haspopup="dialog" :disabled="!editor.selectedUnit" @click="propertyDialog?.showModal()">语段属性</button>
+    </nav>
+    <dialog ref="propertyDialog" class="property-drawer" :aria-label="`语段属性 · ${editor.selectedUnitId}`">
+      <header><strong>语段属性 · {{editor.selectedUnitId}}</strong><button type="button" autofocus @click="propertyDialog?.close()">关闭</button></header>
+      <div ref="propertyHost" />
+    </dialog>
     <SlideRail
       v-if="!session.voiceOnlyMode"
       :slides="session.slides"
@@ -290,7 +309,7 @@ onBeforeUnmount(() => {
         >
           <span>本机代表片</span>
           <span class="sample-tab-badge" :class="{ ok: nativeSample.playable }">
-            {{ nativeSample.playable ? '已确认' : '音画验证·可选' }}
+            {{ nativeSample.playable ? '可播放' : '音画验证·可选' }}
           </span>
         </button>
       </div>
@@ -408,6 +427,8 @@ onBeforeUnmount(() => {
     </div>
 
     <CueEditor
+      :compact-properties="compact && props.mode==='script'"
+      :property-host="propertyHost"
       :slide="currentSlide"
       :mode="props.mode"
       :can-synthesize-voice="session.canSynthesizeVoice"
@@ -542,7 +563,7 @@ onBeforeUnmount(() => {
   .lesson-desk--sample .center-stage {
     gap: 8px;
     padding: 10px 16px;
-    overflow-y: hidden;
+    overflow-y: auto;
   }
 }
 .sample-mode-tabs {
@@ -594,5 +615,21 @@ onBeforeUnmount(() => {
   .lesson-desk--sample .center-stage { gap: 8px; padding: 10px 12px; }
   .lesson-desk--sample .sample-guide-bar { padding: 8px 10px; }
   .lesson-desk--sample .sample-guide-actions > button { min-height: 36px; }
+}
+
+.compact-tools,.property-drawer header {display:flex;align-items:center;gap:8px;}
+.compact-tools{grid-area:tools;padding:4px 12px;border-bottom:1px solid var(--border-subtle);background:var(--surface-panel);}
+.compact-tools button,.property-drawer header button{min-height:32px;}
+.compact-tools [aria-pressed=true]{background:var(--surface-active-cue);border-color:var(--accent-border);}
+.property-drawer{position:fixed;inset:0 0 0 auto;margin:0;width:min(320px,100vw);max-height:100dvh;height:100dvh;overflow:auto;box-sizing:border-box;padding:12px;background:var(--surface-panel);color:var(--text-primary);border:1px solid var(--border-subtle);}
+.property-drawer::backdrop{background:rgb(30 40 45 / .22);}
+.property-drawer header{justify-content:space-between;}
+@media(min-width:991px) and (max-width:1199px){
+.lesson-desk--script{display:grid;grid-template-columns:136px minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);grid-template-areas:"tools tools" "rail main";--rail-left-width:136px;}
+.lesson-desk--script > :deep(.slide-rail){grid-area:rail;}
+.lesson-desk--script .center-stage,.lesson-desk--script > :deep(.cue-editor){grid-area:main;min-width:0;width:auto;}
+.lesson-desk--script:not(.pinned).pane-script .center-stage,.lesson-desk--script:not(.pinned).pane-picture > :deep(.cue-editor){display:none;}
+.lesson-desk--script.pinned{grid-template-columns:136px minmax(0,1fr) minmax(350px,1fr);grid-template-areas:"tools tools tools" "rail picture main";}
+.lesson-desk--script.pinned .center-stage{grid-area:picture;}
 }
 </style>

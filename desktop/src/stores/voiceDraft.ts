@@ -1,7 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
+import { planStandaloneAudio, type AudioPlanUnit } from '../ipc/client';
 import { IPC_PROTOCOL_VERSION, type IpcResponse } from '../ipc/types';
+
+const uniqueKey = /^r1:[0-9a-f]{64}:unique\|/;
+const splitLines = (text: string) => text.split(/[\r\n]/);
 
 interface VoiceText {
   script: string;
@@ -46,6 +50,47 @@ export const useVoiceDraftStore = defineStore('standalone-voice-draft', () => {
     return seq ? '仅配音草稿已保存到本机' : '讲稿和词表将自动保存到本机';
   });
 
+  // Ephemeral provenance, never a second segmenter. A valid native key already
+  // binds exact line bytes + segmentation + original unit. The index is used only
+  // to read its owning text from that same snapshot, never to match across edits.
+  let ownerLines = new Map<string, string>();
+  function rememberPlan(text: string, rows: AudioPlanUnit[]) {
+    if (text !== script.value || !Array.isArray(rows)) return;
+    const lines = splitLines(text);
+    const next = new Map([...ownerLines].filter(([key]) => Object.hasOwn(readings.value, key)));
+    for (const row of rows) {
+      const line = lines[row.source_line_index];
+      if (Number.isSafeInteger(row.source_line_index) && line && uniqueKey.test(row.source_key)) {
+        next.set(row.source_key, line);
+      }
+    }
+    ownerLines = next;
+  }
+
+  async function recoverOwners(data: VoiceText) {
+    const keys = Object.keys(data.readings ?? {}).filter(k => uniqueKey.test(k));
+    if (!keys.length) return;
+    // Fast path for old drafts: prove the existing r1 identity of a *whole,
+    // unsplit* line against the exact native [raw line, original units] tuple.
+    // This never segments text or accepts a suffix from a longer owner.
+    const lines = new Set(splitLines(data.script));
+    if (globalThis.crypto?.subtle) {
+      await Promise.all(keys.map(async key => {
+        const original = key.slice(key.indexOf('|') + 1);
+        if (!lines.has(original)) return;
+        const tuple = new TextEncoder().encode(JSON.stringify([original, [original]]));
+        const digest = await crypto.subtle.digest('SHA-256', tuple).catch(() => null);
+        if (!digest) return; // let the native planner resolve it
+        const bytes = new Uint8Array(digest);
+        const hex = Array.from(bytes, v => v.toString(16).padStart(2, '0')).join('');
+        if (key === 'r1:' + hex + ':unique|' + original) ownerLines.set(key, original);
+      }));
+    }
+    if (keys.every(k => ownerLines.has(k))) return;
+    const plan = await planStandaloneAudio(data.script, data.glossary, {});
+    if (plan.ok) rememberPlan(data.script, plan.data);
+  }
+
   function open(): Promise<void> {
     if (ready.value) return Promise.resolve();
     if (loading) return loading;
@@ -55,13 +100,14 @@ export const useVoiceDraftStore = defineStore('standalone-voice-draft', () => {
       return Promise.resolve();
     }
     loading = request<VoiceText>('voice_draft_load', null)
-      .then(({ data, seq: version }) => {
+      .then(async ({ data, seq: version }) => {
         if (typeof data?.script !== 'string' || typeof data?.glossary !== 'string') {
           throw new Error('读取的草稿不完整，已停止写入。');
         }
         script.value = data.script;
         glossary.value = data.glossary; readings.value={...(data.readings??{})};
         seq = version;
+        await recoverOwners(data);
         ready.value = true;
       })
       .catch((e: unknown) => {
@@ -71,7 +117,33 @@ export const useVoiceDraftStore = defineStore('standalone-voice-draft', () => {
     return loading;
   }
 
-  watch(script,()=>{if(ready.value)readings.value={};},{flush:'sync'});
+  // A duplicated owner cannot be identified again by removing one of the copies.
+  // Preserve manual work instead of guessing; an unrelated line or substring is not its owner.
+  watch(script, (now, old) => {
+    if (!ready.value || !Object.keys(readings.value).some(k => uniqueKey.test(k))) return;
+    const counts = (text: string) => {
+      const m = new Map<string, number>();
+      for (const line of splitLines(text)) if (line.trim()) m.set(line, (m.get(line) ?? 0) + 1);
+      return m;
+    };
+    const prev = counts(old), current = counts(now);
+    const affected = new Set([...prev.keys(), ...current.keys()].filter(line =>
+      (prev.get(line) ?? 0) !== (current.get(line) ?? 0) &&
+      Math.max(prev.get(line) ?? 0, current.get(line) ?? 0) > 1));
+    if (!affected.size) return;
+    const next = {...readings.value};
+    let changed = false;
+    for (const [key, value] of Object.entries(readings.value)) {
+      if (!uniqueKey.test(key)) continue; // never discard old ordinals or already pending notes
+      const owner = ownerLines.get(key);
+      if (owner !== undefined && !affected.has(owner)) continue;
+      // A previously unmatched key or an unavailable planner cannot prove ownership.
+      next['hold:r1:' + crypto.randomUUID() + ':' + key] = value;
+      delete next[key];
+      changed = true;
+    }
+    if (changed) readings.value = next;
+  }, {flush: 'sync'});
   watch([script, glossary,readings], () => {
     if (!ready.value || preview) return;
     generation++;
@@ -118,6 +190,7 @@ export const useVoiceDraftStore = defineStore('standalone-voice-draft', () => {
     if (saving.value || loading) return false;
     clearTimeout(timer);
     ready.value = false;
+    ownerLines.clear();
     dirty.value = false;
     error.value = '';
     script.value = '';
@@ -126,5 +199,5 @@ export const useVoiceDraftStore = defineStore('standalone-voice-draft', () => {
     return true;
   }
 
-  return { script, glossary, readings, working, ready, dirty, saving, status, error, open, flush, discardAfterConfirmation };
+  return { script, glossary, readings, working, ready, dirty, saving, status, error, open, flush, rememberPlan, discardAfterConfirmation };
 });

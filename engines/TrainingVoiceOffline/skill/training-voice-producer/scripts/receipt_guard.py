@@ -59,6 +59,12 @@ def verify(root, plan, profile, units, *, preview_hashes=None):
     hashes = preview_hashes if preview_hashes is not None else [digest(base / weights.get(k, fallback)) for k, fallback in [('t2s', T2S), ('vits', VITS)]]
     checked = set()
     seen = set()
+    if preview_hashes is None:
+        # Load only the adjacent build-pinned implementation; never a caller-selected module.
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('studio_alignment',Path(__file__).resolve().parents[3]/'app/speech_engine.py')
+        engine=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(engine)
     for u in units:
         uid = u['id']
         if not re.fullmatch('[a-z0-9_-]+', uid) or uid in seen or re.fullmatch(r'con|nul|aux|prn|(?:com|lpt)[1-9]',uid):
@@ -99,9 +105,12 @@ def verify(root, plan, profile, units, *, preview_hashes=None):
                 raise ValueError('Unexpected alignment in preview-only workspace')
             continue
         aligned = json.loads(read(root/'subtitle'/(uid+'.json')))
-        inputs = [u['narration'],u.get('tts_input'),plan['protected_terms'],plan['critical_phrases'], 'studio-align-v2/bounded-counts']
+        evidence=engine.speech_comparison(u.get('tts_input',u['narration']),aligned['recognized'],plan['critical_phrases'],plan['protected_terms'],u['narration'])
+        if any(aligned.get(k)!=v for k,v in evidence.items()):
+            raise ValueError('Speech comparison disagrees with original inputs: '+uid)
+        inputs = [u['narration'],u.get('tts_input'),plan['protected_terms'],plan['critical_phrases'], engine.ALIGN_POLICY]
         expected = hashlib.sha256(audio+json.dumps(inputs,ensure_ascii=False).encode()).hexdigest()
-        if (aligned.get('alignment_policy') != 'studio-align-v2/bounded-counts'
+        if (aligned.get('alignment_policy') != engine.ALIGN_POLICY
                 or aligned.get('cache_key') != expected or aligned.get('audio_sha256') != checksum
                 or aligned.get('narration') != u['narration']):
             raise ValueError('Stale alignment, realign: '+uid)

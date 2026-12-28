@@ -498,7 +498,7 @@ onBeforeUnmount(() => {
       <div class="stage-meta">
         <span v-if="mode === 'sample'" class="tc-chip tabular-nums">TC {{ formatTimecode(editor.timeMs) }}</span>
         <span v-if="slide" class="tabular-nums stage-page">第 {{ slide.page }} 页</span>
-        <span class="stage-title">{{ slide?.title ?? '纯配音工作区' }}</span>
+        <span class="stage-title" :title="slide?.title">{{ slide?.title ?? '纯配音工作区' }}</span>
       </div>
       <div class="stage-controls">
         <span v-if="mode === 'sample'" class="clip-measure" title="当前语段原始音频的最大采样幅度，不是扬声器音量">
@@ -584,7 +584,7 @@ onBeforeUnmount(() => {
             class="stage-slide-img"
             draggable="false"
           />
-          <div v-else class="slide-fallback-text">
+          <div v-else class="slide-fallback-text" tabindex="0" aria-label="页面文字预览，可滚动阅读全文">
             <h2 class="slide-heading">{{ slide?.title ?? '纯配音模式（无幻灯片画面）' }}</h2>
             <p class="slide-body">{{ slide?.bodyText ?? unit?.narration ?? '' }}</p>
           </div>
@@ -1367,5 +1367,10 @@ onBeforeUnmount(() => {
     transition: none !important;
     animation: none !important;
   }
+}
+@media (min-width:991px) and (max-width:1199px){
+.stage-controls{max-width:100%;flex-shrink:1;}
+.slide-fallback-text{box-sizing:border-box;max-height:calc(100% - 52px);overflow:auto;justify-content:flex-start;margin-bottom:40px;padding:8px 12px;overflow-wrap:anywhere;}
+.slide-fallback-text>*{flex-shrink:0;}
 }
 </style>

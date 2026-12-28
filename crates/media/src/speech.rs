@@ -242,8 +242,15 @@ fn spoken_course_numbers(text: &str) -> String {
         let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
         let page = prev == Some('第') && chars.get(i + 1) == Some(&'页');
         let minute = chars.get(i + 1..i + 3) == Some(&['分', '钟'][..])
-            && prev.is_none_or(|v| "待需共隔计续约时余，。；：、！？".contains(v));
-        if c.is_ascii_digit() && (page || minute) {
+            && i.checked_sub(2)
+                .and_then(|j| chars.get(j..i))
+                .is_some_and(|s| s == ['等', '待'] || s == ['等', '候'])
+            && chars.get(i + 3).is_none_or(|c| {
+                !c.is_numeric()
+                    && !"零〇一二两兩三四五六七八九十百千万萬亿億壹贰貳叁參肆伍陆陸柒捌玖拾佰仟"
+                        .contains(*c)
+            });
+        if ('1'..='9').contains(&c) && (page || minute) {
             result.push(
                 ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九']
                     [(c as u8 - b'0') as usize],
@@ -320,6 +327,12 @@ pub fn plan_course_text(
             units.extend(blocks);
         }
     }
+    if units
+        .iter()
+        .any(|u| !crate::reading_policy::same_reading_facts(&u.narration, &u.tts_input))
+    {
+        return Err("实际读法与原稿的数字、单位、动作或条件无法确认一致；请核对，若需改变含义请修改原稿后重新核对".into());
+    }
     let mut visible = 0usize;
     let mut boundaries = vec![0];
     for c in source.chars() {
@@ -376,6 +389,15 @@ mod course_text_tests {
                 );
             }
         }
+    }
+    #[test]
+    fn default_pronunciation_never_creates_a_self_rejected_reading() {
+        let source = "共6分钟，需8分钟，等待0分钟，等候6分钟，第0页。";
+        let plan = plan_course_text(source, source, "", 1.).unwrap();
+        assert_eq!(
+            plan.units[0].tts_input,
+            "共6分钟，需8分钟，等待0分钟，等候六分钟，第0页。"
+        );
     }
     #[test]
     fn pronunciations_preserve_original_identifiers() {

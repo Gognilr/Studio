@@ -109,7 +109,10 @@ export interface ProductionLock {
 }
 
 export interface ExportDeliverResult {
-  history_recorded?: boolean;
+  files_verified:boolean;
+  history_recorded: boolean;
+  job_id:string;
+  qc_receipt_id:string;
   target_dir: string;
   index: {
     bundle_name: string;
@@ -262,6 +265,7 @@ export interface OpenProjectResult {
   draft: DraftCourse;
   read_only: boolean;
   workspace: ProjectWorkspace | null;
+  workspace_recovery?: boolean;
   deck: ParsedDeckResult | null;
 }
 
@@ -320,11 +324,13 @@ export async function saveDraft(
   baseRevision: number,
   draftSeq: number,
   draft: DraftCourse,
-  advanceContext = false
+  advanceContext = false,
+  editableWorkspace?: ProjectWorkspace
 ): Promise<IpcResponse<number>> {
   if (isTauriRuntime()) {
     return invoke<IpcResponse<number>>('draft_save', {
       ...(advanceContext ? { advanceContext: true } : {}),
+      ...(editableWorkspace ? { editableWorkspace } : {}),
       req: makeRequest(
         { draft },
         { project_id: projectId, base_revision: baseRevision, draft_seq: draftSeq }
@@ -337,7 +343,7 @@ export async function saveDraft(
 export interface SpeechReviewItem {
   review_id: string; unit_id: string; page: number; segment_id: string;
   source: string; spoken: string; recognized: string; wav_sha: string;
-  seconds: number; machine_reason: string; reviewer?:string|null; srt_sha:string; machine_receipt_sha:string; decision: 'pending' | 'accepted' | 'rejected';
+  seconds: number; machine_reason: string; reviewer?:string|null; srt_sha:string; machine_receipt_sha:string; decision: 'pending' | 'accepted' | 'rejected' | 'diagnostic'; diagnostic_expires_ms?:number|null;
 }
 export interface SpeechReviewPlayback { item: SpeechReviewItem; ticket: string; audio_data_url: string }
 export async function listSpeechReviews(lock: ProductionLock): Promise<IpcResponse<SpeechReviewItem[]>> {
@@ -348,24 +354,38 @@ export async function playSpeechReview(lock: ProductionLock, item: SpeechReviewI
   if (!isTauriRuntime()) return noProjectStore();
   return invoke('media_speech_review_play', {req: makeRequest({unit_id:item.unit_id,review_id:item.review_id,segment_id:item.segment_id},lock)});
 }
-export async function decideSpeechReview(lock: ProductionLock, item: SpeechReviewItem, ticket:string, accepted:boolean, heard:boolean): Promise<IpcResponse<boolean>> {
+export async function decideSpeechReview(lock: ProductionLock, item: SpeechReviewItem, ticket:string, accepted:boolean, confirmed:boolean, played_ms:[number,number][]): Promise<IpcResponse<boolean>> {
   if (!isTauriRuntime()) return noProjectStore();
-  return invoke('media_speech_review_decide',{req:makeRequest({unit_id:item.unit_id,review_id:item.review_id,segment_id:item.segment_id,ticket,accepted,heard},lock)});
+  return invoke('media_speech_review_decide',{req:makeRequest({unit_id:item.unit_id,review_id:item.review_id,segment_id:item.segment_id,ticket,accepted,confirmed,played_ms,wav_sha:item.wav_sha},lock)});
 }
 
 export async function startJob(
   lock: ProductionLock,
-  kind: 'full_render'
-): Promise<IpcResponse<JobSnapshotResult>> {
+  kind: 'full_render', startId?: string
+): Promise<IpcResponse<JobSnapshotResult & {start_request_id:string}>> {
   if (!isTauriRuntime()) return noProjectStore();
-  return invoke<IpcResponse<JobSnapshotResult>>('job_start', {
-    req: makeRequest({ kind }, lock),
+  return invoke<IpcResponse<JobSnapshotResult & {start_request_id:string}>>('job_start', {
+    req: { ...makeRequest({ kind }, lock), ...(startId && {request_id:startId}) },
   });
+}
+
+export interface LaunchLookup {
+  start_request_id: string; disposition: 'owned'|'other'|'absent';
+  job: JobSnapshotResult|null; owner_draft_seq: number|null;
+}
+export async function reconcileStart(lock:ProductionLock,startId:string):Promise<IpcResponse<LaunchLookup>> {
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke('job_reconcile_start',{req:makeRequest({start_request_id:startId},lock)});
 }
 
 export async function priorProductionTimings(lock:ProductionLock,jobId:string):Promise<IpcResponse<Record<string,number[]>>>{
   if (!isTauriRuntime()) return noProjectStore();
   return invoke('production_prior_timings',{req:makeRequest({job_id:jobId},lock)});
+}
+// Observation of an obsolete input returns only its immutable owner's task status, never media.
+export async function fetchOwnedJobStatus(lock: ProductionLock, jobId: string): Promise<IpcResponse<JobSnapshotResult>> {
+  if (!isTauriRuntime()) return noProjectStore();
+  return invoke('job_owned_status',{req:makeRequest({job_id:jobId},lock)});
 }
 export async function fetchJobEvents(
   lock: ProductionLock,
@@ -675,6 +695,8 @@ export async function runMachineQc(
 }
 
 export interface MediaReviewInfo {
+  media_bundle_sha256?:string;
+  reviewer?:string|null;
   source_files?: {relative_path:string;bytes:number;sha256:string}[];
   job_id: string;
   qc_receipt_id: string;
@@ -687,6 +709,7 @@ async function mediaCommand<T>(command: string, lock: ProductionLock, body: obje
   return invoke<IpcResponse<T>>(command, { req: makeRequest(body, lock) });
 }
 export interface SampleRenderResult {
+  playback?: { speaker_id: string; speaker_rev: number; purpose: 'sample_playback' };
   extra_ids?: string[];
   job_id: string;
   scene_ids: string[];
@@ -752,6 +775,7 @@ export function submitMediaReview(lock: ProductionLock, body: {
 }) {
   return mediaCommand<boolean>('media_primary_review', lock, body);
 }
+export function recoverDeliveryHistory(lock:ProductionLock){return mediaCommand<boolean>('export_recover_history',lock,{});}
 export function retryExportHistory(lock: ProductionLock,job_id:string){return mediaCommand<boolean>('export_retry_history',lock,{job_id});}
 export function pickExportDir(lock: ProductionLock, job_id: string, qc_receipt_id:string,bundle_name:string) {
   return mediaCommand<{token:string;target:string}>('export_pick_dir', lock, { job_id,qc_receipt_id,bundle_name });
@@ -782,10 +806,13 @@ export async function synthesizePreviewAudio(payload: SpeakerBinding & {
 }
 
 export interface StandaloneSegment {id:string; original:string; reading:string; start_frame:number; end_frame:number}
-export interface AudioPlanUnit {id:string;narration:string;tts_input:string;}
+export interface AudioPlanUnit {source_key:string;source_line_index:number;reading_error?:string;id:string;narration:string;tts_input:string;}
 export const planStandaloneAudio=(script:string,glossary:string,readings:Record<string,string>)=>voiceCommand<AudioPlanUnit[]>('media_plan_audio',{script,glossary,readings});
 export interface StandaloneStage {token:string; segments:StandaloneSegment[]; heard?:string[]}
-export const stageStandaloneAudio=(payload:SpeakerBinding & {full_script:string;glossary:string;previous_token?:string})=>voiceCommand<StandaloneStage>('media_stage_audio',payload);
+export const stageStandaloneAudio=(payload:SpeakerBinding & {full_script:string;glossary:string;previous_token?:string;diagnostic_token?:string})=>voiceCommand<StandaloneStage>('media_stage_audio',payload);
+export interface StandaloneDiagnostic {id:string;source_key:string;original:string;reading:string;recognized:string;sha:string;expires_ms:number;url:string}
+export const readStandaloneDiagnostic=(token:string)=>voiceCommand<StandaloneDiagnostic>('media_review_staged_audio',{action:'listen_diagnostic',token});
+export const discardStandaloneDiagnostic=(token:string)=>voiceCommand<boolean>('media_review_staged_audio',{action:'discard_diagnostic',token});
 export const readStandaloneSegment=(token:string,id:string)=>voiceCommand<{url:string;nonce:string}>('media_review_staged_audio',{action:'listen',token,id});
 export const attestStandaloneSegment=(token:string,id:string,nonce:string)=>voiceCommand<boolean>('media_review_staged_audio',{action:'heard',token,id,nonce});
 export const publishStandaloneStage=(token:string)=>voiceCommand<AudioExportReceiptResult>('media_review_staged_audio',{action:'publish',token});
@@ -865,6 +892,7 @@ export function forkProjectRevision(lock: ProductionLock) {
 }
 
 export interface ProjectDeliveryHistoryEntry {
+  media_bundle_sha256?:string;
   delivered_at: string;
   version: number;
   seq: number;

@@ -1,3 +1,4 @@
+import { revealsAnswer, DISCLOSURE } from "./quizDisclosure";
 import type { MarkKind, QuizCard, UnitKind, VoiceTone } from './types';
 
 export type TeachingMark = { target: string; anchor: string; kind: MarkKind };
@@ -57,7 +58,7 @@ export function quizProblem(question:string, options:string[], answer:string, ta
   if(!options.includes(answer)) return '请从当前选项中重新选择正确答案。';
   if(takeaway && !valid(takeaway)) return '小结最多 1000 字。';
   if(!Number.isInteger(seconds)||seconds<0||seconds>120) return '思考留白应为 0 到 120 秒的整数。';
-  if(narration.includes(answer)||question.includes(answer)||/(?:正确答案|答案(?:是|为|[：:])|正确选项(?:是|为|[：:]))\s*[^？?\s]/u.test(narration+' '+question))return '问题画面或问题旁白可能提前揭示答案，请分到讲评段。';
+  if([question,narration].some(s=>revealsAnswer(s,options,answer)))return DISCLOSURE;
   return '';
 }
 export function validateEdition(plan:TeachingProposal,group:Group,edits:Edition[]):string {

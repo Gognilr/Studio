@@ -1,3 +1,5 @@
+import { questionProblem } from "../ipc/quizDisclosure";
+import { sameReadingFacts } from './readingPolicy';
 import { offlineTeaching } from './offlineTeaching';
 import { defineStore } from 'pinia';
 import { boundedAnnotation } from '../components/PreviewPlayer/imageGeometry';
@@ -105,17 +107,10 @@ export function splitSlideNotes(text:string):string[]{
   return parts;
 }
 // Immediate editing feedback only. Native plan_course_text remains authoritative.
-export function courseTextProblem(source: string, reading = source): string | null {
+export function courseTextProblem(source: string, reading = source, terms: readonly string[] = []): string | null {
   const len = (s: string) => Array.from(s).length;
   if (!source.trim() || !reading.trim() || len(source) > 1800 || len(reading) > 1800 ||
       source.includes('\0') || reading.includes('\0')) return '原文和读音均须为 1 至 1800 字的有效文本';
-  if(source!==reading){
-    const negatives=(text:string)=>text.match(/不得|不能|禁止|严禁|不可|不允许/gu)??[];
-    const numbers=(text:string)=>text.normalize('NFKC').match(/[-+]?\d+(?:\.\d+)?/gu)??[];
-    const a=numbers(source),b=numbers(reading);
-    if(negatives(source).length!==negatives(reading).length || (a.length&&b.length&&JSON.stringify(a)!==JSON.stringify(b)))
-      return '实际读法改变了原文数字或否定含义，请纠正读法后再核对';
-  }
   const left = source.split(/\r\n|\n|\r/u);
   if (source === reading) return left.some(s => s.length > 0 && !s.trim()) ? '请核对只含空格的行' : null;
   const right = reading.split(/\r\n|\n|\r/u);
@@ -123,6 +118,7 @@ export function courseTextProblem(source: string, reading = source): string | nu
     const r = right[i] ?? '';
     return !(s === '' && r === '') && (!s.trim() || !r.trim() || len(s) > 120 || len(r) > 120);
   })) return '请将原句和替读在对应位置换行，每行最多 120 字';
+  if (left.some((s,i)=>!sameReadingFacts(s,right[i]!,terms))) return '无法确认读法与原稿的关键条件、动作、对象、数字、单位及术语一致；请核对，若需改变含义请修改原稿后重新核对';
   return null;
 }
 
@@ -241,7 +237,7 @@ export const useEditorStore = defineStore('editor', () => {
   let generation = 0;
   let changeSeq = 0;
   let lastConfirmedWorkspace: ProjectWorkspace | null = null;
-  let pendingWorkspace: { at: number; workspace: ProjectWorkspace; key: string; seq: number } | null = null;
+  let pendingWorkspace: { at: number; workspace: ProjectWorkspace; key: string; seq: number; attempted: boolean } | null = null;
   let acknowledgedDraft: string | null = null;
   let acknowledgedWorkspace: string | null = null;
   // Navigation is not a new edition. Save the last location alongside the next real edit.
@@ -285,7 +281,8 @@ export const useEditorStore = defineStore('editor', () => {
     let cursor = 0;
     for (const u of units.value) {
       const startMs = cursor;
-      const endMs = startMs + u.duration_ms + u.pause_after_ms;
+      // Keep the question selected throughout its silent thinking interval.
+      const endMs = startMs + u.duration_ms + u.pause_after_ms + (u.kind==='question'?u.thinking_ms:0);
       spans.push({
         unitId: u.id,
         page: u.page,
@@ -409,8 +406,15 @@ export const useEditorStore = defineStore('editor', () => {
   function pageImageChanged(page: number) {
     if (readOnly.value) return;
     for (const unit of units.value) {
-      if (unit.page === page) unit.reviewed = false;
+      if (unit.page !== page) continue;
+      unit.reviewed = false;
+      delete unit.audioDataUrl;
+      unit.peaks = [];
     }
+    const slide = session.slides.find(s => s.page === page);
+    if (slide) slide.sampleGenerated = false;
+    isPlaying.value = false;
+    pendingRedub.value = null;
     contentVersion.value++;
     markDirty();
   }
@@ -431,10 +435,20 @@ export const useEditorStore = defineStore('editor', () => {
 
   async function writeSnapshots(ticket: number, title: string, audience: string, sourceSha: string): Promise<boolean> {
     try {
-      let justAcknowledged = false;
+      let justAcknowledged = false, replaceRejected = false;
       while (ticket === generation) {
         if (pendingWorkspace !== null) {
           const retry = pendingWorkspace;
+          // The outcome of a previous attempt may be unknown. Retry identical contents
+          // at the same generation, but never replay an obsolete review over a newer edit.
+          if (retry.attempted && (retry.key !== workKey(workspaceSnapshot()) ||
+              acknowledgedDraft !== contentKey(buildDraftCoursePayload(title, audience, sourceSha)))) {
+            pendingWorkspace = null;
+            acknowledgedWorkspace = null;
+            replaceRejected = true;
+            continue;
+          }
+          retry.attempted = true;
           const ack = await saveProjectWorkspace(projectId.value, activeRevision.value, retry.seq, retry.workspace);
           if (ticket !== generation) return false;
           if (!ack.ok) return failed(`讲稿已写入，编排状态未保存：${ack.error.message}`, ack.error.code);
@@ -482,15 +496,16 @@ export const useEditorStore = defineStore('editor', () => {
           activeRevision.value = revision;
           draftSeq.value = draft_seq;
           studio.rememberProject(data);
-        } else if (acknowledgedDraft !== draftKey || (pendingWorkspace === null && !session.workspaceMissing)) {
+        } else if (acknowledgedDraft !== draftKey || (pendingWorkspace === null && (!session.workspaceMissing || replaceRejected))) {
           const rev = activeRevision.value;
           const seq = draftSeq.value;
-          const result = await saveDraft(projectId.value, rev, seq, draft, acknowledgedDraft === draftKey);
+          const result = await saveDraft(projectId.value, rev, seq, draft, acknowledgedDraft === draftKey, workspace);
           if (ticket !== generation) return false;
           if (!result.ok) return failed(result.error.message, result.error.code);
           if (result.revision !== rev || result.data !== result.draft_seq || result.data !== seq + 1) {
             return failed('保存回执的版本或序号不一致，未确认写入。');
           }
+          replaceRejected = false;
           draftSeq.value = result.data; // revision changes only on an explicit fork.
         }
         // A failed sidecar write must not roll the already committed seq back.
@@ -501,9 +516,11 @@ export const useEditorStore = defineStore('editor', () => {
         workspace.review_bindings = Object.fromEntries(workspace.reviewed_ids.map(id => {
           const u = draft.units.find(item => item.id === id)!;
           return [id, JSON.stringify([projectId.value,activeRevision.value,draftSeq.value,draft.source_sha256,
-            workspace.source_slug,u.id,u.page,u.narration,u.tts_input ?? null])];
+            workspace.source_slug,u.id,u.page,u.narration,u.tts_input ?? null,
+            ...(workspace.slide_images?.[u.page] ? [workspace.slide_images[u.page]] : []),
+            ...(u.question_id?[draft.units.filter(v=>v.question_id===u.question_id).map(v=>[v.id,v.kind,v.chapter,v.thinking_ms,v.card?[v.card.question,v.card.options,v.card.answer??null,v.card.takeaway??null]:null])]:[])])];
         }));
-        pendingWorkspace = { at: savedChange, workspace, key: workspaceKey, seq: draftSeq.value };
+        pendingWorkspace = { at: savedChange, workspace, key: workspaceKey, seq: draftSeq.value, attempted: false };
         // Replay these exact bytes before considering a newer edit or navigation.
 
       }
@@ -541,6 +558,7 @@ export const useEditorStore = defineStore('editor', () => {
     lastBackendSyncError.value = null;
     const ticket = generation;
     const stamp = changeSeq;
+    if(units.value.some(u=>locateTextProblem(u)))return null;
     if (readOnly.value || unreviewedCount.value !== 0 || !units.value.length || sourceSha256 !== session.deckSha256) {
       lastBackendSyncError.value = '请先核对当前课程全部语段。';
       return null;
@@ -640,10 +658,20 @@ export const useEditorStore = defineStore('editor', () => {
     draftSeq.value = seq;
     draftTemplate = data.draft;
     const reviewed = new Set(data.workspace?.reviewed_ids ?? []);
-    units.value = data.draft.units.map((u) => ({ ...editableUnit(u), model_source:data.workspace?.model_sources?.[u.id], reviewed: reviewed.has(u.id) }));
+    units.value = data.draft.units.map((u) => ({ ...editableUnit(u), model_source:data.workspace?.model_sources?.[u.id], reviewed: reviewed.has(u.id) && !(data.workspace?.slide_images?.[u.page] && session.slides.find(s => s.page === u.page)?.missingImage) }));
+    const legacyLeak=units.value.find(u=>questionProblem(u,units.value));
+    if(legacyLeak)for(const q of units.value)if(questionProblem(q,units.value))q.reviewed=false;
+    // Old persisted review flags predate the current fact policy. Revalidate
+    // only previously reviewed units in memory; never rewrite the source or
+    // grant review to an unreviewed unit during project opening.
+    const terms=[...(data.draft.critical_phrases??[]),...(data.draft.protected_terms??[])];
+    const staleReview=units.value.filter(u=>u.reviewed&&courseTextProblem(u.narration,u.tts_input,terms));
+    for(const u of staleReview)u.reviewed=false;
     annotations.value = data.workspace?.annotations.map((a) => ({ ...a })) ?? [];
     const lastUnit = data.workspace?.last_unit ?? data.project.last_unit;
     selectUnit(units.value.find((u) => u.id === lastUnit)?.id ?? units.value[0]?.id ?? '');
+    if(legacyLeak)locateTextProblem(legacyLeak);
+    else if(staleReview[0])locateTextProblem(staleReview[0]);
     acknowledgedDraft = contentKey(buildDraftCoursePayload(session.deckTitle, session.audience, session.deckSha256));
     lastConfirmedWorkspace = data.workspace ? JSON.parse(JSON.stringify(data.workspace)) : null;
     acknowledgedWorkspace = data.workspace ? workKey(workspaceSnapshot()) : null;
@@ -858,8 +886,11 @@ export const useEditorStore = defineStore('editor', () => {
   }
 
   function locateTextProblem(unit: DemoUnitExtended): boolean {
-    const problem = courseTextProblem(unit.narration, unit.tts_input);
+    const quiz = questionProblem(unit,units.value);
+    if(quiz){unit.reviewed=false;selectUnit(unit.id);impactNotice.value=`第 ${unit.page} 页语段 ${unit.id}：${quiz}原文未更改，请修正后保存。`;return true;}
+    const problem = courseTextProblem(unit.narration, unit.tts_input,[...(draftTemplate?.critical_phrases??[]),...(draftTemplate?.protected_terms??[])]);
     if (!problem) return false;
+    unit.reviewed=false;
     selectUnit(unit.id);
     impactNotice.value = `第 ${unit.page} 页语段 ${unit.id}：${problem}。草稿仍可保存。`;
     return true;
@@ -893,6 +924,7 @@ export const useEditorStore = defineStore('editor', () => {
   function markAllUnitsReviewed() {
     if (!session.demoMode) return;
     for (const u of units.value) {
+      if(locateTextProblem(u))return;
       u.reviewed = true;
     }
     impactNotice.value = `已将全部 ${units.value.length} 段讲稿标为已核对，可直接进入预览样片`;

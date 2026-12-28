@@ -137,8 +137,11 @@ async fn stage(state: &AppState, runtime: &Runtime, p: Prepared) -> Api<Quote> {
                 None,
             ));
         }
-        if r.attempts > i64::from(p.input.scope.max_retries) {
-            return no("该页窗已到重试上限，不会重复收费。");
+        if r.state != "response_invalid"
+            || r.actual.is_none()
+            || r.attempts > i64::from(p.input.scope.max_retries)
+        {
+            return no("该页窗已有外发记录，请核对回执；不出票、不重发。");
         }
     }
     if !admitted(&p) {
@@ -152,7 +155,7 @@ async fn stage(state: &AppState, runtime: &Runtime, p: Prepared) -> Api<Quote> {
         calls_used: calls,
         valid_seconds: 300,
         cached: None,
-        prior_status: prior.map(|r| r.state),
+        prior_status: prior.map(|_| "settled_invalid".to_string()),
     };
     let mut entries = runtime
         .entries
@@ -431,7 +434,7 @@ pub async fn model_receipts(
         Err(_) => return no("无法读取本机回执。"),
         _ => (),
     }
-    match sqlx::query_as::<_,LogRow>("SELECT request_id,created_at,model,provider,held,actual,state,scope_sha FROM model_call_receipts_v1 WHERE project=? ORDER BY rowid DESC LIMIT 50").bind(&req.body.project).fetch_all(db).await{
+    match sqlx::query_as::<_,LogRow>("SELECT request_id,created_at,model,provider,held,actual,state,scope_sha FROM model_call_receipts_v1 WHERE project=? ORDER BY rowid DESC").bind(&req.body.project).fetch_all(db).await{
         Ok(rows)=>Ok(IpcResponse::success(rows,None,None)),Err(_)=>no("无法读取本机回执。")
     }
 }

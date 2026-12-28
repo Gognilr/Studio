@@ -33,6 +33,51 @@ pub(crate) struct Inputs {
     pub(crate) plan_sha: String,
 }
 
+// Use the same expansion as synthesis (including glossary rules), before starting any worker.
+fn check_question_speech(
+    d: &DraftCourse,
+    u: &studio_domain::DraftUnit,
+    glossary: &str,
+) -> Result<(), String> {
+    let pair = studio_domain::quiz::answer_card(d, u).zip(u.card.as_ref());
+    let check_quiz_text = |text: &str| -> Result<(), String> {
+        let Some((paired, card)) = pair else {
+            return Ok(());
+        };
+        let answer = paired.answer.as_deref().ok_or("讲评缺少正确选项")?;
+        studio_media::validate_quiz_pair(&studio_media::QuizPairCheck {
+            question_narration: text.to_owned(),
+            question_options: card.options.clone(),
+            answer_options: paired.options.clone(),
+            answer_key: answer.to_owned(),
+        })
+        .map_err(|_| format!("第 {} 页语段 {} 提前揭示答案，请分到讲评段。", u.page, u.id))
+    };
+    let reading = u.tts_input.as_deref().unwrap_or(&u.narration);
+    if let Some((_, card)) = pair {
+        check_quiz_text(&card.question)?;
+        check_quiz_text(&u.narration)?;
+        if reading != u.narration {
+            check_quiz_text(reading)?;
+        }
+    }
+    // Preserve the independent source/reading facts guard. Then inspect the
+    // exact post-glossary voice text, not just the author's unexpanded field.
+    let plan = studio_media::speech::plan_course_text(&u.narration, reading, glossary, u.speed)
+        .map_err(|e| format!("第 {} 页语段 {}：{e}", u.page, u.id))?;
+    if pair.is_some() {
+        let spoken = plan
+            .units
+            .iter()
+            .map(|s| s.tts_input.as_str())
+            .collect::<String>();
+        if spoken != reading {
+            check_quiz_text(&spoken)?;
+        }
+    }
+    Ok(())
+}
+
 fn support(draft: &DraftCourse) -> Result<(), String> {
     let pages: BTreeSet<_> = draft
         .units
@@ -80,13 +125,7 @@ fn support(draft: &DraftCourse) -> Result<(), String> {
                 u.page, u.id
             ));
         }
-        studio_media::speech::plan_course_text(
-            &u.narration,
-            u.tts_input.as_deref().unwrap_or(&u.narration),
-            "",
-            u.speed,
-        )
-        .map_err(|e| format!("第 {} 页语段 {}：{e}", u.page, u.id))?;
+        check_question_speech(draft, u, "")?;
     }
     Ok(())
 }
@@ -401,17 +440,20 @@ pub(crate) async fn validate_sample_source(
     plan_sha: &str,
     scene_ids: &[String],
     playback_only: bool,
-) -> Result<(), String> {
+) -> Result<(String, u32), String> {
     let selected: BTreeSet<_> = scene_ids.iter().cloned().collect();
     if selected.is_empty() || selected.len() != scene_ids.len() {
         return Err("代表片语段范围无效".into());
     }
     let actual = inputs(state, id, rev, seq, playback_only, Some(&selected)).await?;
     if actual.plan_sha == plan_sha {
-        return Ok(());
+        return Ok((actual.speaker_id, actual.speaker_rev));
     }
-    if playback_only && inputs(state, id, rev, seq, true, None).await?.plan_sha == plan_sha {
-        return Ok(());
+    if playback_only {
+        let legacy = inputs(state, id, rev, seq, true, None).await?;
+        if legacy.plan_sha == plan_sha {
+            return Ok((legacy.speaker_id, legacy.speaker_rev));
+        }
     }
     Err("代表片来源、选中页图或回放许可已失效".into())
 }
@@ -870,6 +912,152 @@ mod tests {
         );
         assert!(chosen_units(&d, Some(&BTreeSet::new())).is_err());
         assert!(chosen_units(&d, Some(&BTreeSet::from(["missing".to_owned()]))).is_err());
+    }
+    #[test]
+    fn fix07_blocks_early_answer_in_draft_and_production_preflight() {
+        let mut d = draft();
+        let mut q = d.units[0].clone();
+        q.kind = UnitKind::Question;
+        q.id = "q".into();
+        q.question_id = Some("pair".into());
+        q.card = Some(
+            serde_json::from_value(json!({"question":"本节选哪项？","options":["甲项","乙项"]}))
+                .unwrap(),
+        );
+        let mut a = q.clone();
+        a.id = "a".into();
+        a.kind = UnitKind::Answer;
+        a.card.as_mut().unwrap().answer = Some("乙项".into());
+        a.narration = "正确答案是乙项。".into();
+        q.thinking_ms = 6000;
+        q.narration = "甲项、乙项，哪项符合条件？".into();
+        d.units.extend([q, a]);
+        studio_domain::validate_draft(&d).unwrap();
+        support(&d).unwrap();
+        // No glossary from intake in this course path; test the real expansion function, not a fabricated spoken string.
+        d.units[1].narration = "代词。".into();
+        assert!(
+            check_question_speech(&d, &d.units[1], "代词 => 正确答案是乙项")
+                .unwrap_err()
+                .contains("提前揭示")
+        );
+        assert!(check_question_speech(&d, &d.units[1], "代词 => 请作答").is_ok());
+        for tts in [false, true] {
+            if tts {
+                d.units[1].narration = "请作答。".into();
+                d.units[1].tts_input = Some("正确答案是乙项。".into());
+            } else {
+                d.units[1].narration = "正确答案是乙项。".into();
+            }
+            let domain = studio_domain::validate_draft(&d);
+            let production = support(&d);
+            println!("R09 tts={tts} question={} thinking={} answer={} domain={domain:?} production={production:?}",d.units[1].id,d.units[1].thinking_ms,d.units[2].id);
+            assert!(domain.is_err() && production.is_err());
+        }
+    }
+    #[test]
+    fn r204_quiz_domain_and_actual_media_inputs() {
+        let base: DraftCourse = serde_json::from_value(json!({
+            "schema_version":1,"title":"题组","audience":"虚构","source_sha256":"a".repeat(64),"page_count":1,
+            "chapters":[{"id":1,"title":"测试"}],"core_items":[{"id":"k","page":1,"text":"讲稿"}],
+            "units":[{"id":"u","page":1,"chapter":1,"kind":"lecture","core_ids":["k"],"narration":"讲稿"},
+            {"id":"q","page":1,"chapter":1,"kind":"question","core_ids":["k"],"question_id":"pair","thinking_ms":6000,"narration":"请选出符合条件的一项。","card":{"question":"本节选哪项？","options":["甲项","乙项"]}},
+            {"id":"a","page":1,"chapter":1,"kind":"answer","core_ids":["k"],"question_id":"pair","narration":"乙项符合条件。","card":{"question":"本节选哪项？","options":["甲项","乙项"],"answer":"乙项"}}]
+        })).unwrap();
+        let mut wrong = Vec::new();
+        for (input, allowed) in [
+            ("正确答案是乙项。", false),
+            ("正确答案是，乙项。", false),
+            ("本题选乙项。", false),
+            ("乙项就是正确答案。", false),
+            ("甲项还是乙项？", true),
+            ("答案是乙项吗？", true),
+        ] {
+            for field in ["正文", "读法", "题面"] {
+                let mut d = base.clone();
+                match field {
+                    "正文" => d.units[1].narration = input.into(),
+                    "读法" => d.units[1].tts_input = Some(input.into()),
+                    _ => {
+                        for u in &mut d.units[1..] {
+                            u.card.as_mut().unwrap().question = input.into();
+                        }
+                    }
+                }
+                let q = &d.units[1];
+                let r = studio_domain::validate_draft(&d);
+                let m = support(&d);
+                let plan = studio_media::speech::plan_course_text(
+                    &q.narration,
+                    q.tts_input.as_deref().unwrap_or(&q.narration),
+                    "",
+                    q.speed,
+                );
+                let caption_and_voice = plan.as_ref().map(|p| {
+                    (
+                        p.units
+                            .iter()
+                            .map(|s| s.narration.as_str())
+                            .collect::<String>(),
+                        p.units
+                            .iter()
+                            .map(|s| s.tts_input.as_str())
+                            .collect::<String>(),
+                    )
+                });
+                if let Ok((subtitle, reading)) = &caption_and_voice {
+                    assert_eq!(subtitle, &q.narration);
+                    assert_eq!(reading, q.tts_input.as_deref().unwrap_or(&q.narration));
+                } else {
+                    // Replacing “一项” with an entirely new alternate script drops an
+                    // existing fact. Remediation 03 independently rejects it; no subtitle is produced.
+                    assert_eq!(field, "读法");
+                    assert!(plan.as_ref().err().unwrap().contains("数字、单位或否定"));
+                }
+                let layout = studio_media::validate_quiz_pair(&studio_media::QuizPairCheck {
+                    question_narration: input.into(),
+                    question_options: q.card.as_ref().unwrap().options.clone(),
+                    answer_options: d.units[2].card.as_ref().unwrap().options.clone(),
+                    answer_key: "乙项".into(),
+                });
+                println!("quiz {field} {input}: draft={r:?} layout={layout:?} production={m:?} caption/reading plan={caption_and_voice:?} thinking={} reveal={}",q.thinking_ms,d.units[2].narration);
+                assert_eq!(q.thinking_ms, 6000);
+                assert!(check_question_speech(&d, &d.units[2], "").is_ok());
+                if r.is_ok() != allowed
+                    || layout.is_ok() != allowed
+                    || m.is_ok() != (allowed && plan.is_ok())
+                    || (!allowed && !m.as_ref().err().is_some_and(|e| e.contains("提前揭示")))
+                {
+                    wrong.push((field, input));
+                }
+                // Same literal alternate reading on a neutral source: legitimate
+                // questions pass, leaks fail for the quiz reason alone.
+                if field == "读法" {
+                    d.units[1].narration = "请作答。".into();
+                    let alt = support(&d);
+                    println!("neutral source + {input}: production={alt:?}");
+                    if alt.is_ok() != allowed {
+                        wrong.push(("中性原稿替读", input));
+                    }
+                }
+            }
+            let mut d = base.clone();
+            d.units[1].narration = "提示词".into();
+            let rule = format!("提示词 => {input}");
+            let plan =
+                studio_media::speech::plan_course_text("提示词", "提示词", &rule, 1.0).unwrap();
+            assert_eq!(plan.units[0].narration, "提示词");
+            assert_eq!(plan.units[0].tts_input, input);
+            let m = check_question_speech(&d, &d.units[1], &rule);
+            println!(
+                "quiz 词表 {input} subtitle=提示词 expanded={} media={m:?}",
+                plan.units[0].tts_input
+            );
+            if m.is_ok() != allowed {
+                wrong.push(("词表", input));
+            }
+        }
+        assert!(wrong.is_empty(), "wrong decisions {wrong:?}");
     }
     #[test]
     fn quiz_pairs_preserve_original_page_and_do_not_sample_answer_alone() {

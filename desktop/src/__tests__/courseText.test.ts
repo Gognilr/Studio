@@ -27,3 +27,37 @@ describe('shared editor/native fixture', () => {
     if (row.title !== undefined) expect(slideScriptSource(row.title, row.body ?? '', '')).toBe(source);
   });
 });
+
+import { createPinia, setActivePinia } from 'pinia';
+import { useEditorStore } from '../stores/editor';
+describe('editor edit, invalidate and review again', () => {
+  for (const row of textCases.filter(r => r.id.startsWith('FIX06-'))) it(row.id, () => {
+    setActivePinia(createPinia());
+    const e=useEditorStore();
+    e.loadDefaultDemo();
+    const u=e.units[0]!;
+    e.updateUnitNarration(u.id,row.source);
+    e.markUnitReviewed(u.id,true);
+    expect(u.reviewed).toBe(true);
+    e.updateUnitTtsInput(u.id,row.reading!);
+    expect(u.reviewed).toBe(false);
+    e.markUnitReviewed(u.id,true);
+    expect(u.reviewed).toBe(row.ok);
+  });
+});
+
+import boundaries from '../../../crates/media/tests/fixtures/reading-boundaries.json';
+describe('R2-03: re-review edited text with scoped evidence', () => {
+  for (const [source, reading, allowed] of boundaries as [string,string,boolean][]) {
+    it(source+' ⇒ '+reading, () => {
+      setActivePinia(createPinia());
+      const editor=useEditorStore();
+      editor.loadStressFixture(1);
+      const unit=editor.units[0]!;
+      editor.updateUnitNarration(unit.id,source);
+      editor.updateUnitTtsInput(unit.id,reading);
+      editor.markUnitReviewed(unit.id,true);
+      expect([unit.narration,unit.tts_input,unit.reviewed]).toEqual([source,reading,allowed]);
+    });
+  }
+});

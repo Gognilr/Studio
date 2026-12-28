@@ -93,7 +93,11 @@ pub async fn finish(
 ) -> Result<(), &'static str> {
     let (prompt, completion) = tokens;
     let mut tx = pool.begin().await.map_err(|_| "无法写入本机回执。")?;
-    sqlx::query("UPDATE model_call_receipts_v1 SET actual=?,state=?,prompt_tokens=?,completion_tokens=?,elapsed_ms=? WHERE request_id=?").bind(actual).bind(state).bind(prompt).bind(completion).bind(elapsed).bind(id).execute(&mut *tx).await.map_err(|_|"无法更新费用回执。")?;
+    let changed = sqlx::query("UPDATE model_call_receipts_v1 SET actual=?,state=?,prompt_tokens=?,completion_tokens=?,elapsed_ms=? WHERE request_id=? AND state='reserved'").bind(actual).bind(state).bind(prompt).bind(completion).bind(elapsed).bind(id).execute(&mut *tx).await.map_err(|_|"无法更新费用回执。")?;
+    // The first terminal receipt wins. A replay never changes costs or validated content.
+    if changed.rows_affected() != 1 {
+        return Err("本次调用未预留或已登记，不重复写回。");
+    }
     sqlx::query("UPDATE model_windows_v1 SET validated_content=?,state=? WHERE request_id=?")
         .bind(content)
         .bind(state)

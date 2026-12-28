@@ -10,8 +10,8 @@ from pathlib import Path, PureWindowsPath
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = 'engines/TrainingVoiceOffline'
-PINS = {'windows-cpu.json':'d516b2a6e2351c84a83f4927088185a6b82266bbff090da177dead1250b42b09',
-        'skills.json':'663ec18a90a4993734bd94e45ed84ed4b822ba4f932c724159f381d7e812d758'}
+PINS = {'windows-cpu.json':'22fda908019cc2091e549d9766bae562144336e4da28f1e118c3ced169d12787',
+        'skills.json':'303dcc82f5aad9fdcdef2e8c4c950e0e5476929dea32da6ed8380e32949d54b5'}
 
 
 def simple(rel):

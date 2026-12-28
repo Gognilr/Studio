@@ -111,7 +111,17 @@ def generate(speaker,script,out,ids=None,*,preview_models=None,formal_models=Non
     save(out/'course.json',c)
     if preview_models is None:
         if formal_models is None:
-            voice(out,ids);align(out,ids)
+            # The default CPU lane cannot reliably hold GPT-SoVITS/torch and
+            # Whisper/MKL in one interpreter. End the TTS child before loading
+            # ASR, keeping the same PCM, receipt and cache semantics.
+            # No detached/breakaway process: stdout/stderr and the parent's
+            # managed Windows JobObject are inherited for cancellation.
+            child=[sys.executable,'-I','-B','-X','utf8',str(Path(__file__).resolve()),
+                   '_voice-stage','--out',str(out)]
+            if ids is not None:child.extend(['--ids',ids])
+            subprocess.run(child,check=True,stdout=sys.stdout,stderr=sys.stderr,
+                           creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            align(out,ids)
         else:
             voice(out,ids,formal_models=formal_models);align(out,ids,formal_models=formal_models)
     else:
@@ -173,6 +183,19 @@ def preview_worker(work,speaker_id,*,formal=False):
             reply({'v':1,'job':token,'kind':'audition_only'})
 
 def main():
+    # Private child protocol, not a second public export/approval entry point.
+    # It only creates intermediate voice/receipt files in the existing session;
+    # the parent must still complete ASR and the native receipt/quality gates.
+    if sys.argv[1:2]==['_voice-stage']:
+        child=argparse.ArgumentParser(prog='internal voice stage')
+        child.add_argument('--out',required=True);child.add_argument('--ids')
+        opts=child.parse_args(sys.argv[2:])
+        out=Path(opts.out).resolve()
+        _require(sys.flags.isolated and sys.dont_write_bytecode and not out.is_relative_to(ROOT),
+                 'Isolated TTS stage must use an external session directory')
+        from speech_engine import voice
+        voice(out,opts.ids)
+        return
     a=argparse.ArgumentParser();a.add_argument('command',choices=['selftest','enrol','approve','generate','export','preview-worker','formal-worker']);a.add_argument('--recordings');a.add_argument('--speaker');a.add_argument('--speaker-id');a.add_argument('--script');a.add_argument('--out');a.add_argument('--id');a.add_argument('--text');a.add_argument('--ids');a.add_argument('--consented',action='store_true');x=a.parse_args()
     if x.command=='preview-worker':preview_worker(x.out,x.speaker_id)
     elif x.command=='formal-worker':preview_worker(x.out,x.speaker_id,formal=True)

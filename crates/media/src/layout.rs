@@ -99,7 +99,11 @@ pub fn validate_quiz_pair(check: &QuizPairCheck) -> Result<(), LayoutError> {
     if check.question_options != check.answer_options {
         return Err(LayoutError::QuizOptionsMismatch);
     }
-    if !check.answer_key.is_empty() && check.question_narration.contains(&check.answer_key) {
+    if studio_domain::quiz::reveals_answer(
+        &check.question_narration,
+        &check.question_options,
+        &check.answer_key,
+    ) {
         return Err(LayoutError::QuizAnswerLeaked(check.answer_key.clone()));
     }
     Ok(())

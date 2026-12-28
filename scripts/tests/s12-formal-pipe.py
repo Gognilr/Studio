@@ -25,8 +25,8 @@ class Pipe(unittest.TestCase):
    p.write_text("def audio_check(out,sp,sc):\n "+("raise ValueError('test failure')" if guarderr else "assert (out/'n').is_file()"))
    for key in ('unit-abcdef','unit-abcdef2'):
     d=r/key;d.mkdir();(d/'script.json').write_text('{}')
-   cp=subprocess.run([sys.executable,'-B','-c',RUNNER,str(CLI),t],input=frames,capture_output=True,timeout=10,text=True)
-   return cp.returncode,[json.loads(x) for x in cp.stdout.splitlines()],[(f.parent.parent.name,f.read_text()) for f in sorted(r.glob('unit-*/session/n'))]
+   cp=subprocess.run([sys.executable,'-B','-c',RUNNER,str(CLI),t],input=frames.encode("utf8"),capture_output=True,timeout=10)
+   return cp.returncode,[json.loads(x) for x in cp.stdout.decode("utf8").splitlines()],[(f.parent.parent.name,f.read_text()) for f in sorted(r.glob('unit-*/session/n'))]
  def test_reuses_process_runs_two_gates(self):
   rc,rows,counts=self.run_frame('START-FORMAL-V1\n'+''.join(json.dumps({'v':1,'job':k})+'\n' for k in ('unit-abcdef','unit-abcdef2')))
   self.assertEqual(rc,0);self.assertIs(rows[0]['ready']['audition'],False)

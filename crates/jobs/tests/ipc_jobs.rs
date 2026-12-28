@@ -470,3 +470,300 @@ async fn s06_local_render_timing_window_survives_database_reopen() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn terminal_write_failure_retains_exact_job_until_receipt_recovers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempdir().unwrap();
+    let store = StudioStore::open(dir.path()).await.unwrap().store;
+    let d = dummy_draft();
+    let p = store
+        .create_project(&d.title, &d.source_sha256, &d)
+        .await
+        .unwrap();
+    let jobs = JobManager::new(store.clone());
+    let (j, first) = jobs.queue_production("start", &p.id, 1, 1).await.unwrap();
+    assert!(first.is_some());
+    jobs.record_event(
+        &j.job_id,
+        "render",
+        "running",
+        None,
+        0,
+        Some(1),
+        "rendering",
+    )
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER fixture_fail_terminal BEFORE UPDATE ON jobs WHEN NEW.ended_at IS NOT NULL BEGIN SELECT RAISE(ABORT,'fictional disk fault'); END").execute(store.pool()).await.unwrap();
+    let pending = AtomicBool::new(false);
+    let observe = async {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let (same, claim) = jobs.queue_production("repeat", &p.id, 1, 1).await.unwrap();
+        assert_eq!(same.job_id, j.job_id);
+        assert!(claim.is_none());
+        assert_eq!(same.state, "running");
+        eprintln!(
+            "fixture id={} while_write_denied={} seq={} fresh_launch=false pending={}",
+            same.job_id,
+            same.state,
+            same.last_seq,
+            pending.load(Ordering::Acquire)
+        );
+        sqlx::query("DROP TRIGGER fixture_fail_terminal")
+            .execute(store.pool())
+            .await
+            .unwrap();
+    };
+    let (end, _) = tokio::join!(
+        jobs.finish_worker(
+            &j.job_id,
+            "render",
+            "cancelled",
+            None,
+            0,
+            Some(1),
+            "cancelled_at_boundary",
+            &pending
+        ),
+        observe
+    );
+    let end = end.expect("original worker must not disappear on a transient terminal write fault");
+    assert_eq!((end.seq, end.status.as_str()), (3, "cancelled"));
+    assert_eq!(jobs.events_after(&j.job_id, 2).await.unwrap().len(), 1);
+    eprintln!(
+        "fixture id={} recovered={} seq={}",
+        j.job_id, end.status, end.seq
+    );
+}
+
+#[tokio::test]
+async fn historical_status_is_exact_and_never_makes_old_media_current() {
+    let dir = tempdir().unwrap();
+    let store = StudioStore::open(dir.path()).await.unwrap().store;
+    let mut d = dummy_draft();
+    let p = store
+        .create_project(&d.title, &d.source_sha256, &d)
+        .await
+        .unwrap();
+    let jobs = JobManager::new(store.clone());
+    let (job, _) = jobs.queue_production("start", &p.id, 1, 1).await.unwrap();
+    d.units[0].narration.push_str("changed");
+    store.save_draft(&p.id, 1, 1, &d).await.unwrap();
+    assert!(matches!(
+        jobs.queue_production("different-draft", &p.id, 1, 2).await,
+        Err(JobError::PreviousWorkerActive)
+    ));
+    for (id, r, s) in [
+        ("foreign", 1, 1),
+        (p.id.as_str(), 2, 1),
+        (p.id.as_str(), 1, 2),
+    ] {
+        assert!(jobs
+            .owned_production_status(&job.job_id, id, r, s)
+            .await
+            .is_err());
+    }
+    assert!(jobs
+        .current_production_job(&job.job_id, &p.id, 1, 1)
+        .await
+        .is_err());
+    assert_eq!(
+        jobs.owned_production_status(&job.job_id, &p.id, 1, 1)
+            .await
+            .unwrap()
+            .state,
+        "queued"
+    );
+}
+
+#[tokio::test]
+async fn r205_committed_claim_survives_lost_reply_and_other_starts_cannot_adopt_it() {
+    let dir = tempdir().unwrap();
+    let store = StudioStore::open(dir.path()).await.unwrap().store;
+    let draft = dummy_draft();
+    let p = store
+        .create_project(&draft.title, &draft.source_sha256, &draft)
+        .await
+        .unwrap();
+    let jobs = JobManager::new(store.clone());
+    // Exactly the boundary used before emitting an event/spawning the renderer. Drop the
+    // returned response instead of simulating a second worker. Count launch permits.
+    let (j, first) = jobs
+        .queue_owned_production("attempt-a", &p.id, 1, 1)
+        .await
+        .unwrap();
+    let mut launched = usize::from(first.is_some());
+    let (same, permit) = jobs
+        .queue_owned_production("attempt-a", &p.id, 1, 1)
+        .await
+        .unwrap();
+    launched += usize::from(permit.is_some());
+    assert_eq!(same.job_id, j.job_id);
+    let (owned, row) = jobs
+        .reconcile_production_start("attempt-a", &p.id, 1, 1)
+        .await
+        .unwrap();
+    assert!(owned);
+    let (row, seq) = row.unwrap();
+    assert_eq!((&row.job_id, row.last_seq, seq), (&j.job_id, 1, 1));
+    assert!(matches!(
+        jobs.reconcile_production_start("attempt-a", &p.id, 1, 2)
+            .await,
+        Err(JobError::DedupConflict)
+    ));
+    assert!(matches!(
+        jobs.queue_owned_production("other", &p.id, 1, 1).await,
+        Err(JobError::PreviousWorkerActive)
+    ));
+    let mut changed = draft.clone();
+    changed.units[0].narration.push_str("（修订）");
+    assert_eq!(store.save_draft(&p.id, 1, 1, &changed).await.unwrap(), 2);
+    let (owned, row) = jobs
+        .reconcile_production_start("other", &p.id, 1, 2)
+        .await
+        .unwrap();
+    assert!(!owned);
+    let (blocker, owner_seq) = row.unwrap();
+    assert_eq!((&blocker.job_id, owner_seq), (&j.job_id, 1));
+    jobs.record_event(
+        &j.job_id,
+        "render",
+        "cancelled",
+        None,
+        0,
+        None,
+        "cancelled_at_boundary",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        jobs.reconcile_production_start("other", &p.id, 1, 2)
+            .await
+            .unwrap(),
+        (false, None)
+    );
+    assert!(jobs
+        .queue_owned_production("other", &p.id, 1, 2)
+        .await
+        .is_err());
+    let reopened = StudioStore::open(dir.path()).await.unwrap().store;
+    let again = JobManager::new(reopened);
+    let (_, r) = again
+        .reconcile_production_start("attempt-a", &p.id, 1, 1)
+        .await
+        .unwrap();
+    let (r, _) = r.unwrap();
+    assert_eq!((r.state.as_str(), r.last_seq), ("cancelled", 2));
+    assert_eq!(launched, 1);
+    let fresh = again
+        .queue_owned_production("separate-explicit-click", &p.id, 1, 2)
+        .await
+        .unwrap();
+    assert!(fresh.1.is_some());
+    assert_ne!(fresh.0.job_id, r.job_id);
+    eprintln!(
+        "R2-05 actual SQLite original={} seq={} unique worker permit={} fresh manual retry={}",
+        r.job_id, r.last_seq, launched, fresh.0.job_id
+    );
+}
+
+#[tokio::test]
+async fn r205_absent_lookup_fences_delayed_start_and_other_project_is_not_adopted() {
+    let dir = tempdir().unwrap();
+    let store = StudioStore::open(dir.path()).await.unwrap().store;
+    let mut d = dummy_draft();
+    let p = store
+        .create_project(&d.title, &d.source_sha256, &d)
+        .await
+        .unwrap();
+    d.source_sha256 = sha256_hex(b"second fixture");
+    let q = store
+        .create_project(&d.title, &d.source_sha256, &d)
+        .await
+        .unwrap();
+    let jobs = JobManager::new(store.clone());
+    assert_eq!(
+        jobs.reconcile_production_start("delayed", &p.id, 1, 1)
+            .await
+            .unwrap(),
+        (false, None)
+    );
+    let jobs2 = JobManager::new(StudioStore::open(dir.path()).await.unwrap().store);
+    assert!(jobs2
+        .queue_owned_production("delayed", &p.id, 1, 1)
+        .await
+        .is_err());
+    let (other, permit) = jobs2
+        .queue_owned_production("unrelated", &q.id, 1, 1)
+        .await
+        .unwrap();
+    assert!(permit.is_some());
+    assert_eq!(
+        jobs.reconcile_production_start("unrelated", &p.id, 1, 1)
+            .await
+            .unwrap(),
+        (false, None)
+    );
+    let (own, ok) = jobs
+        .queue_owned_production("manual", &p.id, 1, 1)
+        .await
+        .unwrap();
+    assert!(ok.is_some());
+    assert_ne!(own.job_id, other.job_id);
+    eprintln!("R2-05 no-task fenced then reopened: late dispatch count=0; unrelated job={} vs explicit new={}",other.job_id,own.job_id);
+}
+
+#[tokio::test]
+async fn r205_parallel_lookup_and_claim_have_one_linear_order() {
+    let dir = tempdir().unwrap();
+    let store = StudioStore::open(dir.path()).await.unwrap().store;
+    let d = dummy_draft();
+    let p = store
+        .create_project(&d.title, &d.source_sha256, &d)
+        .await
+        .unwrap();
+    let jobs = JobManager::new(store);
+    let (start, status) = tokio::join!(
+        jobs.queue_owned_production("crossed", &p.id, 1, 1),
+        jobs.reconcile_production_start("crossed", &p.id, 1, 1)
+    );
+    match status.unwrap() {
+        (true, Some((s, 1))) => {
+            let (j, permit) = start.unwrap();
+            assert_eq!(j.job_id, s.job_id);
+            assert!(permit.is_some());
+        }
+        (false, None) => assert!(matches!(start, Err(JobError::StaleCandidate))),
+        result => panic!("non-atomic race: {result:?}"),
+    }
+}
+
+#[tokio::test]
+async fn r205_upgrade_v1_store_adds_fence_without_changing_source_draft() {
+    let dir = tempdir().unwrap();
+    let store = StudioStore::open(dir.path()).await.unwrap().store;
+    let d = dummy_draft();
+    let p = store
+        .create_project(&d.title, &d.source_sha256, &d)
+        .await
+        .unwrap();
+    // Isolated fixture only: represent a v1 library created before R2-05.
+    sqlx::query("DROP TABLE production_start_fences")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.pool().close().await;
+    let open = StudioStore::open(dir.path()).await.unwrap();
+    assert!(!open.read_only);
+    let (draft, seq) = open.store.load_verified_draft(&p.id, 1).await.unwrap();
+    assert_eq!(seq, 1);
+    assert_eq!(draft.source_sha256, d.source_sha256);
+    let jobs = JobManager::new(open.store);
+    assert_eq!(
+        jobs.reconcile_production_start("old-project-missing", &p.id, 1, 1)
+            .await
+            .unwrap(),
+        (false, None)
+    );
+}

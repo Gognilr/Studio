@@ -238,6 +238,8 @@ pub struct JobSnapshot {
 
 #[derive(Debug, Error)]
 pub enum JobError {
+    #[error("PREVIOUS_WORKER_ACTIVE: previous project job has no confirmed terminal event")]
+    PreviousWorkerActive,
     #[error("REVISION_CONFLICT: project revision or draft sequence changed")]
     StaleCandidate,
     #[error("INVALID_JOB: invalid or read-only project, request or draft")]

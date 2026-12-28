@@ -25,6 +25,7 @@ enum Mode {
 }
 struct Gate {
     mode: Mutex<Mode>,
+    terminal_pending: std::sync::atomic::AtomicBool,
     wake: Condvar,
     project_id: String,
     revision: u32,
@@ -34,6 +35,7 @@ impl Gate {
     fn new(project_id: &str, revision: u32, draft_seq: u32) -> Self {
         Self {
             mode: Mutex::new(Mode::Running),
+            terminal_pending: Default::default(),
             wake: Condvar::new(),
             project_id: project_id.to_owned(),
             revision,
@@ -114,6 +116,19 @@ pub(crate) fn child(parent: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 impl WorkerState {
+    pub(crate) fn pending_terminal(&self, job: &str, id: &str, r: u32, s: u32) -> bool {
+        self.workers
+            .lock()
+            .ok()
+            .and_then(|m| m.get(job).cloned())
+            .is_some_and(|g| {
+                g.project_id == id
+                    && g.revision == r
+                    && g.draft_seq == s
+                    && g.terminal_pending
+                        .load(std::sync::atomic::Ordering::Acquire)
+            })
+    }
     pub(crate) fn current_job(&self, id: &str, r: u32, s: u32) -> Option<String> {
         self.workers
             .lock()
@@ -167,6 +182,14 @@ pub(crate) async fn start(
     if req.body.kind != "full_render" {
         return IpcResponse::failure("UNSUPPORTED_JOB", "不支持该制作任务。", false, None);
     }
+    if state.store.is_read_only() {
+        return IpcResponse::failure(
+            "START_STORE_READ_ONLY",
+            "资料库为只读，未发送制作任务。",
+            false,
+            None,
+        );
+    }
     let owner = app.state::<WorkerState>();
     if owner._lease.is_none() {
         return IpcResponse::failure(
@@ -182,10 +205,18 @@ pub(crate) async fn start(
     };
     let (snap, first) = match state
         .jobs
-        .queue_production(&req.request_id, id, rev, seq)
+        .queue_owned_production(&req.request_id, id, rev, seq)
         .await
     {
         Ok(v) => v,
+        Err(studio_jobs::JobError::PreviousWorkerActive) => {
+            return IpcResponse::failure(
+                "PREVIOUS_WORKER_ACTIVE",
+                "本课原任务尚未确认结束；未启动新任务。请先核取原任务状态。",
+                true,
+                None,
+            )
+        }
         Err(studio_jobs::JobError::StaleCandidate) => return delivery::stale(),
         Err(_) => {
             return IpcResponse::failure(
@@ -456,7 +487,16 @@ pub(crate) async fn start(
             };
             if let Ok(e) = state
                 .jobs
-                .record_event(&job, stage, end, segment, done, end_total, &detail)
+                .finish_worker(
+                    &job,
+                    stage,
+                    end,
+                    segment,
+                    done,
+                    end_total,
+                    &detail,
+                    &gate.terminal_pending,
+                )
                 .await
             {
                 let _ = app.emit("studio://job", &e);
@@ -718,6 +758,34 @@ pub(crate) async fn production_manage_cache(
 #[cfg(test)]
 mod s06_failure_codes {
     use super::failure_code;
+    #[test]
+    fn paused_boundary_unblocks_only_on_control_and_preserves_original_identity() {
+        let g = std::sync::Arc::new(super::Gate::new("fiction", 3, 9));
+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+        assert!(g.update("pause"));
+        let c = g.clone();
+        let thread = std::thread::spawn(move || c.at(&send, "render", None, 0));
+        let e = events.blocking_recv().unwrap();
+        assert_eq!(e.1, "paused");
+        assert!(g.update("cancel"));
+        assert!(thread.join().unwrap().is_err());
+        assert!(!g.update("resume"));
+        let worker = super::WorkerState {
+            maintenance: Default::default(),
+            _lease: None,
+            workers: Default::default(),
+        };
+        worker
+            .workers
+            .lock()
+            .unwrap()
+            .insert("j-1".into(), g.clone());
+        g.terminal_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(worker.pending_terminal("j-1", "fiction", 3, 9));
+        assert!(!worker.pending_terminal("j-1", "fiction", 3, 10));
+        assert!(!worker.pending_terminal("j-2", "fiction", 3, 9));
+    }
     #[test]
     fn stage_uses_closed_tool_failures_not_raw_model_output() {
         for code in [

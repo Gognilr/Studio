@@ -80,7 +80,7 @@ def phonemes(text):
 # This is a comparison-only contract. Never rewrite ASR text, source text, or
 # word timestamps. Deliberately small: single-digit page ordinals and isolated
 # minute counts after an explicit waiting verb. Other forms remain literal.
-ALIGN_POLICY = 'studio-align-v2/bounded-counts'
+ALIGN_POLICY = 'studio-align-v6/anchored-context'
 _COUNT = dict(zip('123456789','一二三四五六七八九'))
 _NUM = '0-9０-９零〇一二两兩三四五六七八九十百千万萬亿億壹贰貳叁參肆伍陆陸柒捌玖拾佰仟'
 _PAGE = re.compile(r'第([1-9一二三四五六七八九])[页頁]')
@@ -112,7 +112,65 @@ def _sensitive(text):
               for m in _NEGATIVE.finditer(text)]
     return numeric,negative
 
-def speech_comparison(expected, recognized, critical_phrases, protected_terms):
+# Keep these patterns in lockstep with crates/media/src/reading-policy.json.
+_FACT_NUMBER = re.compile('(?:百分之|第|[负負正￥¥$%％+＋−－-])?\\s*[0-9０-９零〇一二两兩三四五六七八九十百千万萬亿億壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]+(?:[.．,/／:：-][0-9０-９零〇一二两兩三四五六七八九十百千万萬亿億]+)*(?:\\s*(?:[°℃℉][CF]?|[%％]|(?:千|兆|吉|毫|微|纳|奈|皮|分|厘|公)?(?:安培|牛顿米|牛米|牛顿|伏特|欧姆|帕斯卡|赫兹|焦耳|瓦特|开尔文|摄氏度|华氏度|摄氏|华氏|公斤|分钟|小时|马力|海里|英尺|英寸|磅|美元|英镑|句|段|项|个|台|件|张|章|处|安|伏|欧|帕|瓦|克|米|升|吨|秒|分|时|日|年|月|页|号|倍|度|元|圆|角)|[A-Za-zµμ]+(?:[/·⋅*^²³-][A-Za-zµμ0-9²³-]+)*|[\\u3400-\\u9fff]{1,3}))?(?:\\s*[/／每·⋅*]\\s*(?:[A-Za-zµμ°℃℉²³0-9^]+|[\\u3400-\\u9fff]+))*')
+_FACT_NEG = re.compile('(?:严禁|嚴禁|禁止|不得|不许|不許|不能|不可|无需|無需|没有|沒有|没|沒|无|無|未|勿|莫|非|不)[^，,。.!！？?；;：:\\n\\r、]*')
+_CLAUSE_BREAK = re.compile('[，,]+')
+_SENTENCE_BREAK = re.compile('[。；;！？!?\\r\\n]+')
+_ORDINARY_CLAUSE = re.compile('^(?:请)?(?:先|再)?(?:熟悉|阅读|浏览|查看|查阅|参阅|复习|学习|翻阅)(?:本|该|此|当前)?(?:页面|叶面|手册|首册|教材|课件|讲义)$')
+_READY_CLAUSE = re.compile('^(?:已经|已|现已)?准备就[绪序]$')
+_PAGE_HEADING = re.compile('^(第[一二三四五六七八九])(?:页|夜)(第[0-9０-９零〇一二两兩三四五六七八九十百千万萬亿億]+句)[：:]?')
+_SECTION_LABEL = re.compile('^第[0-9０-９零〇一二两兩三四五六七八九十百千万萬亿億壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]+(?:页|頁|段|句|章|项|項)$')
+_ACTION = re.compile('严禁|嚴禁|禁止|不得|不许|不許|不能|不可|不要|无需|無需|没有|沒有|勿|允许|允許|许可|許可|可以|应当|應當|必须|必須|不得不|启动|啟動|停机|停機|开启|開啟|关闭|關閉|重启|重啟|切断|切斷|接通|断开|斷開|排放|投料|卸料|注入|转交|轉交|切换|切換|应该|應該|应予|應予|应由|應由|方可|才可|方能|才能|只能|务必|務必|有权|有權|无权|無權')
+_QUANTITY_CONTEXT = re.compile('上限|下限|至少|至多|最大|最小|不超过|不低于|阈值|閾值|每|[/／]|[0-9０-９零〇一二两兩三四五六七八九十百千万萬亿億壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]\\s*(?:[°℃℉%％]|(?:千|兆|吉|毫|微|纳|奈|皮|厘|公)?(?:安培|牛顿米|牛米|牛顿|伏特|欧姆|帕斯卡|赫兹|焦耳|瓦特|公斤|马力|海里|英尺|英寸|升|吨|克|米|安|伏|欧|帕|瓦|次|件|台|套|转|元))')
+def _facts(text):
+    line,_=_comparison_spelling(text)
+    line=line.replace('頁','页').replace('鐘','钟')
+    tight=lambda v: re.sub(r"""[\s"'“”‘’「」]""",'',v)
+    quantities,actions=[],[]
+    for sentence in _SENTENCE_BREAK.split(line):
+        action_here=number_here=False
+        context=[]
+        for part in _CLAUSE_BREAK.split(sentence):
+            clause=tight(part.rstrip('.'))
+            if _ACTION.search(clause) or _FACT_NEG.search(clause):
+                actions.append(clause)
+                action_here=True
+            numeric=bool(_FACT_NUMBER.search(clause))
+            if numeric and _QUANTITY_CONTEXT.search(clause):
+                quantities.append(clause)
+            number_here=number_here or any(not _SECTION_LABEL.fullmatch(tight(m[0])) for m in _FACT_NUMBER.finditer(clause))
+            # Exact, complete noncritical reading expressions only. Unknown
+            # adjacent propositions remain literal, not inferred as harmless.
+            if _ORDINARY_CLAUSE.fullmatch(clause):
+                canonical=clause.replace('叶面','页面').replace('首册','手册')
+            elif _READY_CLAUSE.fullmatch(clause):
+                canonical=clause.replace('就序','就绪')
+            else:
+                # Page label projection avoids a duplicate scope flag only. Raw
+                # number facts remain literal and still forbid auto approval.
+                canonical=_PAGE_HEADING.sub(lambda m:m[1]+'页'+m[2],clause)
+            context.append(canonical)
+        # Any adjacent condition, even without a known marker, is protected
+        # when this sentence contains a critical fact. No cross-sentence join.
+        bound='@'+'，'.join(context)
+        if action_here:actions.append(bound)
+        if number_here:quantities.append(bound)
+    return ([tight(m[0]) for m in _FACT_NUMBER.finditer(line)],
+            [tight(m[0]) for m in _FACT_NEG.finditer(line)],
+            [m[0] for m in re.finditer(r'[A-Za-z0-9_-]+',line)
+             if re.search('[0-9]',m[0]) and re.search('[A-Za-z_-]',m[0])], quantities, actions)
+
+def source_reading_flags(source,reading,critical,protected):
+    flags=[]
+    a,b=_facts(source),_facts(reading)
+    for i,code in enumerate(('numeric_or_unit_mismatch','negation_scope_mismatch','identifier_mismatch',
+                             'quantity_scope_mismatch','action_scope_mismatch')):
+        if a[i]!=b[i]:flags.append(code)
+    flags.extend(t for t in [*critical,*protected] if t and source.count(t)!=reading.count(t))
+    return flags
+
+def speech_comparison(expected, recognized, critical_phrases, protected_terms, original=None):
     def ratio(a,b):
         x,y=phonemes(a),phonemes(b)
         matcher=difflib.SequenceMatcher(None,x,y,autojunk=False)
@@ -139,6 +197,7 @@ def speech_comparison(expected, recognized, critical_phrases, protected_terms):
     identifiers=lambda t:[m[0] for m in re.finditer(r'[A-Za-z0-9_-]+',t) if any(ch.isdigit() for ch in m[0]) and any(ch.isalpha() or ch in '_-' for ch in m[0])]
     if identifiers(expected)!=identifiers(recognized):flags.append('identifier_mismatch')
     if lg!=rg:flags.append('negation_scope_mismatch')
+    flags=list(dict.fromkeys(flags+source_reading_flags(expected,recognized,critical_phrases,protected_terms)+source_reading_flags(expected if original is None else original,expected,critical_phrases,protected_terms)))
     return dict(raw_phoneme_ratio=raw_ratio,phoneme_ratio=score,critical_flags=flags,
                 numeric_equivalences=reasons,needs_speech_review=score<.95 or bool(flags))
 
@@ -196,7 +255,7 @@ def align(root,ids=None,*,formal_models=None):
         def boundary(i):return 0 if i==0 else duration if i>=len(text) else float(np.interp(i-.5,positions,times,left=0,right=duration))
         cues=[{'start':boundary(a),'end':boundary(b),'text':wrap(t,c['protected_terms'])} for a,b,t in caption_chunks(text)]
         _require(''.join(x['text'].replace('\n','') for x in cues)==text and all(x['end']>x['start'] for x in cues),'Caption cue integrity failed: '+u['id'])
-        comparison=speech_comparison(u.get('tts_input',text),recognized,c['critical_phrases'],c['protected_terms']);ratio=comparison['phoneme_ratio']
+        comparison=speech_comparison(u.get('tts_input',text),recognized,c['critical_phrases'],c['protected_terms'],text);ratio=comparison['phoneme_ratio']
         peak=float(np.max(abs(wave)));frame=round(.02*sr);rr=np.sqrt(np.mean(np.pad(wave,(0,(-len(wave))%frame)).reshape(-1,frame)**2,axis=1))
         quiet=rr<10**(-45/20);runs=[];begin=None
         for i,q in enumerate([*quiet,False]):
@@ -212,6 +271,11 @@ def assert_speech(root,units):
     for u in units:
         uid=u['id'];a=read(root/'subtitle'/f'{uid}.json');wav=root/'voice'/f'{uid}.wav'
         if a.get('alignment_policy')!=ALIGN_POLICY or a['audio_sha256']!=sha(wav) or a['narration']!=u['narration']:errors.append('Stale alignment '+uid)
+        if source_reading_flags(u['narration'],u.get('tts_input',u['narration']),[],[]):errors.append('Source and reading disagree '+uid)
+        recognized=a.get('recognized')
+        if (not isinstance(a.get('needs_speech_review'),bool) or not isinstance(recognized,str) or not recognized.strip()
+                or (not a['needs_speech_review'] and source_reading_flags(u.get('tts_input',u['narration']),recognized,[],[]))):
+            errors.append('Invalid automatic speech decision '+uid)
         if not a['signal_ok']:errors.append('Signal failure '+uid)
         r=accepted.get(uid,{})
         if a['needs_speech_review'] and not (r.get('status')=='PASSED' and r.get('audio_sha256')==sha(wav) and r.get('reason')):errors.append('Speech needs review '+uid)
@@ -227,6 +291,7 @@ def validate(root):
         uid=u['id']
         _require(bool(re.fullmatch('[a-z0-9_-]+',uid)) and uid not in seen,'Invalid or duplicate unit: '+str(uid))
         _require(not re.fullmatch(r'con|nul|aux|prn|(?:com|lpt)[1-9]',uid),'Reserved Windows filename: '+uid)
+        _require(not source_reading_flags(u['narration'],u.get('tts_input',u['narration']),c['critical_phrases'],c['protected_terms']),'Source and reading disagree: '+uid)
         seen.add(uid);_require(bool(u['narration'].strip()) and u.get('reference','neutral') in p['references'],'Invalid narration or unknown reference: '+uid)
         _require(.5<=u.get('speed',.98)<=1.5 and 0<=u.get('pause_after',.4)<=10,'Invalid speed or pause_after: '+uid)
     return root,c,p

@@ -1,11 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils';
-import { createPinia, setActivePinia } from 'pinia';
+import { createPinia, setActivePinia, getActivePinia, disposePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import AudioOnlyView from '../views/AudioOnlyView.vue';
 import SpeakerSheet from '../views/SpeakerSheet.vue';
 import LessonDesk from '../views/LessonDesk.vue';
 import { useEditorStore } from '../stores/editor';
 import { useImportSessionStore } from '../stores/session';
+import { useVoiceDraftStore } from '../stores/voiceDraft';
 import { usePreviewAudioStore } from '../stores/previewAudio';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -61,6 +62,18 @@ function previewReply(body: Record<string, unknown>) {
     engine: 'synthetic-test', audio_data_url: 'data:audio/wav;base64,' + b64 } };
 }
 
+// App.vue awaits the singleton draft before a user can leave. A bare
+// mounted view has no App guard; emulate it before replacing test Pinia/IPC.
+async function finishVoiceView(view: {unmount():void}) {
+  try {
+    const draft=useVoiceDraftStore();
+    expect(await draft.flush()).toBe(true);
+    expect(draft.dirty).toBe(false);
+  } finally {
+    view.unmount();
+  }
+}
+
 describe('Desktop audio user actions with mocked transport (not model acceptance)', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
@@ -68,6 +81,7 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     invoke.mockReset();
   });
   afterEach(() => {
+    const pinia=getActivePinia();if(pinia)disposePinia(pinia);
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     vi.restoreAllMocks();
   });
@@ -78,12 +92,12 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     ['STANDALONE_READING_MISMATCH','u0088',false],
     ['REVOKED','u0002',false],
   ])('only locates current structured reading failure: %s/%s',async(code,id,allowed)=>{
-    selectFixture();const original='甲段。\n乙段。';let save:Record<string,unknown>|undefined;
+    selectFixture();const original='甲段。\n乙段。';let save:Record<string,unknown>|undefined, seq=0;
     invoke.mockImplementation((cmd,args)=>{
       if(cmd==='voice_draft_load')return {ok:true,draft_seq:0,data:{script:'',glossary:''}};
-      if(cmd==='voice_draft_save'){save=args.req.body;return {ok:true,draft_seq:1,data:null};}
+      if(cmd==='voice_draft_save'){save=args.req.body;return {ok:true,draft_seq:++seq,data:null};}
       if(cmd==='media_stage_audio')return {ok:false,error:{code,unit_id:id,message:'第 u0002 段转写与读音不一致，需核对讲稿或词表后重新生成，未导出。'}};
-      if(cmd==='media_plan_audio')return {ok:true,data:['甲段。','乙段。'].map((n,i)=>({id:'u000'+(i+1),narration:n,tts_input:n}))};
+      if(cmd==='media_plan_audio')return {ok:true,data:['甲段。','乙段。'].map((n,i)=>({source_key:'test-key:'+n,id:'u000'+(i+1),narration:n,tts_input:n}))};
       throw new Error('unexpected '+cmd);
     });
     const view=mount(AudioOnlyView,{attachTo:document.body});try{
@@ -96,7 +110,80 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
       }
       expect(save?.script).toBe(original);expect(invoke.mock.calls.filter(c=>c[0]==='media_stage_audio')).toHaveLength(1);
       expect(invoke.mock.calls.some(c=>c[0]==='media_review_staged_audio')).toBe(false);
-    }finally{view.unmount();}
+    }finally{await finishVoiceView(view);}
+  });
+
+  it('independent failed speech is read-only diagnostic, not a stage or receipt', async () => {
+    selectFixture();let seq=0;let token='';
+    const original='丙段保存结果。',source='source-unique';
+    invoke.mockImplementation((cmd,args)=>{
+      if(cmd==='voice_draft_load')return {ok:true,draft_seq:0,data:{script:'',glossary:''}};
+      if(cmd==='voice_draft_save')return {ok:true,draft_seq:++seq,data:null};
+      if(cmd==='media_stage_audio'){token=args.req.body.diagnostic_token;return {ok:false,error:{code:'STANDALONE_READING_MISMATCH_DIAGNOSTIC',unit_id:'u0001',message:'机检失败'}};}
+      if(cmd==='media_plan_audio')return {ok:true,data:[{id:'u0001',source_key:source,narration:original,tts_input:original}]};
+      if(cmd==='media_review_staged_audio'){
+        expect(args.req.body.token).toBe(token);
+        if(args.req.body.action==='listen_diagnostic')return {ok:true,draft_seq:seq,data:{id:'u0001',source_key:source,original,reading:original,recognized:'頂斷保存結果',sha:'a'.repeat(64),expires_ms:Date.now()+60000,url:'data:audio/wav;base64,UklGRgAAAAA='}};
+        expect(args.req.body.action).toBe('discard_diagnostic');return {ok:true,data:true};
+      }
+      throw new Error(cmd);
+    });
+    const view=mount(AudioOnlyView);
+    await flushPromises();await view.get('#audio-script').setValue(original);
+    await view.get('button.btn-primary').trigger('click');await flushPromises();
+    const button=(name:string)=>view.findAll('button').find(b=>b.text()===name);
+    await button('加载本次失败音频（仅诊断）')!.trigger('click');await flushPromises();
+    expect(view.text()).toContain('頂斷保存結果');expect(view.find('audio').exists()).toBe(true);
+    expect(button('确认导出 WAV 和 MP3')).toBeUndefined();expect(view.text()).not.toContain('已核听');
+    await button('删除本次诊断音频')!.trigger('click');await flushPromises();expect(view.find('audio').exists()).toBe(false);
+    expect(invoke.mock.calls.filter(([n])=>n==='media_review_staged_audio').map(([,a])=>a.req.body.action)).toEqual(['listen_diagnostic','discard_diagnostic']);
+    await finishVoiceView(view);
+  });
+
+  it('settles the previous edited reading before the next fixture can receive its autosave', async () => {
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+    const firstPinia=getActivePinia()!;
+    const trace:{fixture:string;cmd:string;seq?:number;body:unknown}[]=[];
+    let fixture='first',seq=0;
+    const original='甲段。\n乙段。';
+    const next='  🍃第一句。\n\n'+'长段落。'.repeat(500)+' 尾句  ';
+    invoke.mockImplementation((cmd,{req})=>{
+      trace.push({fixture,cmd,seq:req.draft_seq,body:req.body});
+      if(cmd==='voice_draft_load')return {ok:true,draft_seq:seq,data:{script:'',glossary:''}};
+      if(cmd==='voice_draft_save')return {ok:true,draft_seq:++seq,data:null};
+      if(cmd==='media_stage_audio')return {ok:false,error:{code:'STANDALONE_READING_MISMATCH',unit_id:'u0002',message:'虚构读法需核对'}};
+      if(cmd==='media_plan_audio')return {ok:true,data:['甲段。','乙段。'].map((n,i)=>({source_key:'test-key:'+n,id:'u000'+(i+1),narration:n,tts_input:n}))};
+      throw Error(cmd);
+    });
+    selectFixture();
+    const old=mount(AudioOnlyView);
+    let current:{unmount():void}|undefined;
+    try{
+      await flushPromises();
+      await old.get('#audio-script').setValue(original);
+      await old.get('button.btn-primary').trigger('click');await flushPromises();
+      await old.get('#reading-u0002').setValue('乙段替读。');
+      const oldStore=useVoiceDraftStore();
+      expect(oldStore.dirty).toBe(true);
+      await finishVoiceView(old); // fixture leaves the same surface with a pending debounce
+      console.log('exit',JSON.stringify({dirty:oldStore.dirty,timers:vi.getTimerCount(),trace}));
+      disposePinia(firstPinia);
+      setActivePinia(createPinia());fixture='next';seq=0;selectFixture();
+      const nextView=mount(AudioOnlyView);current=nextView;await flushPromises();
+      await nextView.get('#audio-script').setValue(next);
+      await nextView.get('#audio-glossary').setValue('MCP => M-C-P');
+      await nextView.get('button.btn-primary').trigger('click');await flushPromises();
+      await vi.advanceTimersByTimeAsync(300);
+      const writes=trace.filter(t=>t.fixture==='next'&&t.cmd==='voice_draft_save');
+      console.log('next-fixture-writes',JSON.stringify(writes.map(t=>({seq:t.seq,script:((t.body as {script:string}).script).slice(0,24),readings:(t.body as {readings?:unknown}).readings}))));
+      expect(trace.filter(t=>t.fixture==='next'&&(t.cmd==='voice_draft_save'||t.cmd==='media_stage_audio')).map(t=>t.cmd)).toEqual(['voice_draft_save','media_stage_audio']);
+      expect(writes).toEqual([{fixture:'next',cmd:'voice_draft_save',seq:0,body:{script:next,glossary:'MCP => M-C-P'}}]);
+      expect(trace.filter(t=>t.fixture==='first'&&t.cmd==='voice_draft_save').at(-1)?.body).toEqual({script:original,glossary:'',readings:{'test-key:乙段。':'乙段替读。'}});
+    }finally{
+      current?.unmount();
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
   });
 
   it('requires a chosen file, reviewed transcript and explicit operator; sends real file bytes, not a duration', async () => {
@@ -150,6 +237,7 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     expect(invoke.mock.calls.map(c=>c[0])).toEqual(['voice_draft_save','media_stage_audio']);
     expect(invoke.mock.calls[1]?.[1].req.body).toEqual({
       speaker_id: 'test', speaker_rev: 7, full_script: script, glossary: 'MCP => M-C-P',
+      diagnostic_token:expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
     invoke.mockRejectedValueOnce(new Error('IPC unavailable'));
     await view.get('button.btn-primary').trigger('click');
@@ -157,7 +245,6 @@ describe('Desktop audio user actions with mocked transport (not model acceptance
     expect(view.text()).toContain('本机配音请求未完成');
     expect(view.get('button.btn-primary').attributes('disabled')).toBeUndefined();
     invoke.mockResolvedValueOnce({ ok: true, draft_seq: 1, data: null });
-    const { useVoiceDraftStore } = await import('../stores/voiceDraft');
     expect(await useVoiceDraftStore().flush()).toBe(true);
     view.unmount();
   });

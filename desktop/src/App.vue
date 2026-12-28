@@ -39,20 +39,22 @@ const activeSurface = ref<'start' | 'workspace' | 'audio_only' | 'library'>('sta
 if (typeof document !== 'undefined') document.documentElement.dataset.theme = 'light';
 const projectOrigin = ref<'start' | 'library'>('start');
 const startView = ref<InstanceType<typeof StartView> | null>(null);
-const skippedSample = ref(false);
+
 const stepEvidence = computed<Record<string,string>>(() => ({
   intake: session.sourceMissing ? '缺原件' : session.deckLoaded ? '已导入' : '待导入',
   script: editor.hasUnsavedChanges ? '未保存' : editor.unreviewedCount ? '待核' : editor.units.length ? '已核对' : '待编排',
-  sample: nativeSample.playable ? '可播放' : skippedSample.value ? '已跳过' : '待试听',
+  sample: nativeSample.playable ? '可播放' : nativeSample.status === 'skipped' ? '已跳过' : '待试听',
   produce: prod.isActiveJob ? '制作中' : prod.canReview ? (prod.isDemo ? '演示结果' : '有候选') : '待制作',
   review: prod.canExportNative ? '主审已确认' : '待复核'
 }));
 const maxUnlockedIndex = ref(1);
 
 const activeModal = ref<'speaker' | 'settings' | 'scope' | 'export' | null>(null);
+const speakerPurpose = ref<'production' | 'delivery'>();
 const modalTriggerEl = ref<HTMLElement | null>(null);
 
-function openModal(kind: 'speaker' | 'settings' | 'scope' | 'export', trigger: HTMLElement | null) {
+function openModal(kind: 'speaker' | 'settings' | 'scope' | 'export', trigger: HTMLElement | null, purpose?: 'production'|'delivery') {
+  speakerPurpose.value = purpose ?? (activeSurface.value === 'audio_only' ? 'delivery' : undefined);
   if (kind === 'export' && !prod.canPreviewDemo && !prod.canExportNative) return;
   const focused = document.activeElement;
   modalTriggerEl.value = trigger ?? (
@@ -85,7 +87,7 @@ const versionActionBusy = ref(false);
 const opening = computed(() => session.parsing || studio.opening || studio.updatingArchive || leaving.value || versionActionBusy.value);
 
 function resetProgress() {
-  skippedSample.value = false;
+  nativeSample.reset();
   maxUnlockedIndex.value = 1;
   studio.activeStep = 'intake';
   studio.jobStreams = {};
@@ -94,7 +96,7 @@ function resetProgress() {
   modalTriggerEl.value = null;
 }
 
-async function canLeaveProject() {
+async function canLeaveProject(allowDiscard = true) {
   if (opening.value || nativeSample.busy || voiceDraft.working) return false;
   if (prod.isActiveJob) {
     prod.showCloseGuard = true;
@@ -112,7 +114,7 @@ async function canLeaveProject() {
   leaving.value = true;
   try {
     if (await editor.saveCurrentDraft() && !editor.hasUnsavedChanges) return true;
-    return window.confirm('当前课程仍有未保存的修改。放弃这些修改并离开吗？取消可返回继续编辑或复制讲稿。');
+    return allowDiscard && window.confirm('当前课程仍有未保存的修改。放弃这些修改并离开吗？取消可返回继续编辑或复制讲稿。');
   } finally {
     leaving.value = false;
   }
@@ -132,17 +134,18 @@ async function goHome() {
 function enterStep(step: CourseStage) {
   if (versionActionBusy.value) return;
   const idx = stepToIndex(step);
-  if (prod.isActiveJob && step !== 'produce') return;
+  if (prod.isActiveJob && step !== 'produce') { prod.showCloseGuard = true; return; }
   if (nativeSample.busy && step === 'produce') return;
   if (idx === 5 && !prod.canReview) return;
   if (idx > 2 && (editor.readOnly || session.sourceMissing || editor.unreviewedCount > 0 || (!session.demoMode && editor.annotationTriggerProblems.length > 0))) return;
   if (idx > maxUnlockedIndex.value) maxUnlockedIndex.value = idx;
-  if (step === 'produce' && studio.activeStep === 'sample' && !nativeSample.playable) skippedSample.value = true;
+  if (step === 'produce' && studio.activeStep === 'sample' && !nativeSample.playable) nativeSample.skip();
   studio.activeStep = step;
   activeSurface.value = 'workspace';
 }
 
 function handleOpenIntake() {
+  if (prod.isActiveJob) { prod.showCloseGuard=true; return; }
   if (studio.opening || !session.deckLoaded) return;
   resetProgress();
   studio.openError = '';
@@ -153,6 +156,7 @@ function handleOpenIntake() {
 }
 
 async function handleResumeProject(project: ProjectSummary) {
+  if (prod.isActiveJob) { prod.showCloseGuard=true; return; }
   if (opening.value) return;
   const loaded = await studio.loadProject(project.id);
   if (!loaded) return;
@@ -163,6 +167,13 @@ async function handleResumeProject(project: ProjectSummary) {
   // Old list labels do not establish a playable sample or finished candidate.
   const initial = loaded.data.workspace?.last_step === 'intake' && !session.sourceMissing ? 'intake' : 'script';
   enterStep(initial);
+  // An older draft's interrupted launch must remain recoverable even when the
+  // newly opened editor is read-only or its teaching material is no longer ready.
+  if(prod.restoreStartIntent(project.id)){
+    maxUnlockedIndex.value=Math.max(maxUnlockedIndex.value,4);
+    activeSurface.value='workspace';studio.activeStep='produce';
+    await prod.refreshNativeJob();return;
+  }
   if (session.sourceMissing || editor.readOnly || editor.unreviewedCount > 0) return;
   const lock = { project_id: editor.projectId, base_revision: editor.activeRevision, draft_seq: editor.draftSeq };
   const current = () => editor.projectId === lock.project_id && editor.activeRevision === lock.base_revision &&
@@ -202,7 +213,7 @@ function applyVersionReceipt(data: OpenProjectResult, seq: number) {
 }
 
 async function handleEnterVoiceOnly() {
-  if (!await canLeaveProject()) return;
+  if (activeSurface.value === 'audio_only' || !await canLeaveProject(false)) return;
   activeSurface.value = 'audio_only';
   editor.clearProject();
   session.enterVoiceOnlyMode();
@@ -210,6 +221,7 @@ async function handleEnterVoiceOnly() {
 }
 
 function handleOpenLibrary() {
+  if (prod.isActiveJob) { prod.showCloseGuard=true; return; }
   if (opening.value) return;
   studio.openError = '';
   studio.archiveNotice = '';
@@ -223,8 +235,12 @@ watch(() => [session.audience, session.teachingStyle], () => {
 
 watch(() => editor.contentVersion, () => {
   if (activeSurface.value !== 'workspace') return;
+  if (prod.isActiveJob) return; // Keep the original production console and its recovery controls.
+  const correctingVoice = studio.activeStep === 'produce' && activeModal.value === 'speaker' &&
+    !prod.unresolvedJob && !editor.unreviewedCount && !editor.readOnly && !session.sourceMissing;
   prod.resetForProject(session.demoMode);
   studio.jobStreams = {};
+  if (correctingVoice) return; // Drop old candidate; keep the authorized operator at preflight.
   const stayInSample = studio.activeStep === 'sample' && editor.unreviewedCount === 0 && !editor.readOnly && !session.sourceMissing;
   maxUnlockedIndex.value = Math.min(maxUnlockedIndex.value, stayInSample ? 3 : 2);
   if (stepToIndex(studio.activeStep) > 2 && !stayInSample) enterStep('script');
@@ -236,7 +252,7 @@ const workspaceWarning = computed(() => {
   const warnings = [];
   if (editor.readOnly) warnings.push('只读：项目库版本较高或当前版本已冻结');
   if (session.sourceMissing) warnings.push('原课件快照缺失或校验失败，仅显示已恢复的讲稿');
-  if (session.workspaceMissing) warnings.push('编排记录缺失，全部语段待重新核对');
+  if (session.workspaceMissing) warnings.push('编排尚未确认，请保存并重新核对语段');
   return warnings.join('；');
 });
 
@@ -288,12 +304,12 @@ const footerConfig = computed(() => {
 
   if (activeSurface.value === 'audio_only') {
     return {
-      statusText: session.canSynthesizeVoice
+      statusText: session.canDeliverVoice
         ? '独立配音模式：已授权讲师声音，生成后逐段核听再导出'
-        : '独立配音模式：请先在声音中心授权讲师',
-      statusTone: session.canSynthesizeVoice ? ('ok' as const) : ('warn' as const),
+        : '独立配音需单独选用允许本机导出的声音，可先编稿',
+      statusTone: session.canDeliverVoice ? ('ok' as const) : ('warn' as const),
       backLabel: '返回起点',
-      primaryLabel: session.canSynthesizeVoice ? '打开声音中心' : '先授权讲师声音',
+      primaryLabel: session.canDeliverVoice ? '打开声音中心' : '选择独立配音讲师',
       primaryDisabled: false,
       secondaryHint: null,
     };
@@ -349,16 +365,16 @@ const footerConfig = computed(() => {
       const parts: string[] = [];
       if (generated) parts.push(`试听语音已生成 ${generated} 页，已播放完整 ${played} 页`);
       if (nativeSample.playable) parts.push('本机代表片可播放');
-      const statusText = !session.canSynthesizeVoice
+      const statusText = !session.canProduceVoice && session.canSynthesizeVoice ? session.productionPermissionHint : !session.canSynthesizeVoice
         ? (nativeSample.playable ? '已核验旧代表片可播放；制作新媒体需重新授权讲师' : '未选择已授权讲师，不能制作全课')
         : parts.length
           ? `${parts.join(' · ')}${incomplete ? ' · 抽查未全部完成' : ''}；可继续核对或进入制作`
           : '可先抽查试听或制作代表片，也可直接进入全课制作';
       return {
         statusText,
-        statusTone: session.canSynthesizeVoice && !incomplete ? ('ok' as const) : ('warn' as const),
+        statusTone: session.canProduceVoice && !incomplete ? ('ok' as const) : ('warn' as const),
         backLabel: '上一步：编排讲稿',
-        primaryLabel: session.canSynthesizeVoice ? '进入全课制作' : '先授权讲师声音',
+        primaryLabel: session.canProduceVoice ? '进入全课制作' : session.canSynthesizeVoice ? '查看制作授权要求' : '先授权讲师声音',
         primaryDisabled: nativeSample.busy,
         secondaryHint: null,
       };
@@ -420,7 +436,7 @@ function handleFooterPrimary() {
     return;
   }
   if (activeSurface.value === 'audio_only') {
-    openModal('speaker', null);
+    openModal('speaker', null, 'delivery');
     return;
   }
 
@@ -573,7 +589,7 @@ onMounted(async () => {
       <ProductionView
         v-else-if="studio.activeStep === 'produce'"
         @jump-to-script-unit="handleJumpToScriptUnit"
-        @open-speaker="(el) => openModal('speaker', el)"
+        @open-speaker="(el) => openModal('speaker', el, 'production')"
       />
 
       <ReviewView
@@ -604,6 +620,7 @@ onMounted(async () => {
     <SpeakerSheet
       v-if="activeModal === 'speaker'"
       :trigger-el="modalTriggerEl"
+      :purpose="speakerPurpose"
       @close="closeModal"
       @enter-voice-only="handleEnterVoiceOnly"
     />

@@ -6,6 +6,8 @@ use sqlx::Row;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeliveryRecord {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub media_bundle_sha256: String,
     pub delivered_at: String,
     pub version: u32,
     pub seq: u32,
@@ -36,6 +38,44 @@ fn bad() -> String {
     "交付历史不可用，已交付的文件不会因此被删除。".into()
 }
 impl StudioStore {
+    /// This table is not a permission or a publication record. Registration further
+    /// requires a full verification of the final native directory and its files.
+    pub async fn prepare_publication(
+        &self,
+        id: &str,
+        r: u32,
+        s: u32,
+        proof: &str,
+    ) -> Result<(), String> {
+        if self.is_read_only() {
+            return Err(bad());
+        }
+        let mut tx = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|_| bad())?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS publication_proofs(project_id TEXT NOT NULL REFERENCES projects(id),rev INTEGER NOT NULL,seq INTEGER NOT NULL,proof TEXT NOT NULL,PRIMARY KEY(project_id,rev,seq,proof))").execute(&mut *tx).await.map_err(|_|bad())?;
+        sqlx::query("INSERT OR IGNORE INTO publication_proofs VALUES(?,?,?,?)")
+            .bind(id)
+            .bind(r)
+            .bind(s)
+            .bind(proof)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| bad())?;
+        tx.commit().await.map_err(|_| bad())
+    }
+    pub async fn publication_prepared(
+        &self,
+        id: &str,
+        r: u32,
+        s: u32,
+        proof: &str,
+    ) -> Result<bool, String> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM publication_proofs WHERE project_id=? AND rev=? AND seq=? AND proof=?)").bind(id).bind(r).bind(s).bind(proof).fetch_one(self.pool()).await.map_err(|_|bad())
+    }
+
     /// At most a single final filesystem rename while the current revision cannot
     /// be changed. No media bytes are processed here. The transaction has no
     /// writes: failure to close SQLite must not turn an already-published file into a false failure.
@@ -121,10 +161,10 @@ impl StudioStore {
         if !exists {
             return Ok(vec![]);
         }
-        let rows=sqlx::query("SELECT rev,seq,delivered_at,payload FROM delivered_bundles WHERE project_id=? ORDER BY id DESC LIMIT 500").bind(id).fetch_all(&mut *tx).await.map_err(|_|bad())?;
+        let rows=sqlx::query("SELECT rev,seq,delivered_at,payload,bundle_hash FROM delivered_bundles WHERE project_id=? ORDER BY id DESC LIMIT 500").bind(id).fetch_all(&mut *tx).await.map_err(|_|bad())?;
         rows.into_iter()
             .map(|r| {
-                let v: DeliveryRecord =
+                let mut v: DeliveryRecord =
                     serde_json::from_str(r.try_get::<&str, _>(3).map_err(|_| bad())?)
                         .map_err(|_| bad())?;
                 if !validate(&v)
@@ -134,6 +174,7 @@ impl StudioStore {
                 {
                     return Err(bad());
                 }
+                v.media_bundle_sha256 = r.try_get(4).map_err(|_| bad())?;
                 Ok(v)
             })
             .collect()
@@ -166,6 +207,7 @@ mod tests {
             .unwrap()
             .is_empty());
         let mut record = DeliveryRecord {
+            media_bundle_sha256: String::new(),
             delivered_at: chrono::Utc::now().to_rfc3339(),
             version: 1,
             seq: 1,

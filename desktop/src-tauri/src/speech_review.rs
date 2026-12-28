@@ -21,7 +21,9 @@ pub struct DecideBody {
     segment_id: String,
     ticket: String,
     accepted: bool,
-    heard: bool,
+    confirmed: bool,
+    played_ms: Vec<[u64; 2]>,
+    wav_sha: String,
 }
 #[derive(Serialize)]
 pub struct PlaybackResponse {
@@ -108,6 +110,13 @@ pub(crate) async fn play(
         return Err("疑音身份已变化".into());
     }
     render_inputs::validate_source(state, id, rev, seq, &i.plan_sha).await?;
+    let guard = state.speakers.lock().map_err(|_| "讲师授权不可用")?;
+    let live = guard
+        .verify_active_for_job(&i.speaker_id, i.speaker_rev)
+        .map_err(|_| "讲师授权已撤回")?;
+    if serde_json::to_vec(live).ok() != serde_json::to_vec(&p).ok() {
+        return Err("讲师授权已变化".into());
+    }
     Ok(result)
 }
 #[allow(clippy::too_many_arguments)] // Explicit native identity and revision binding.
@@ -138,13 +147,16 @@ pub(crate) async fn decide(
         &i.speaker_id,
         i.speaker_rev,
     )?;
-    if !voice_review::list(&state.data_dir, &b, &p)?
-        .iter()
-        .any(|x| {
-            x.review_id == body.review_id
-                && x.segment_id == body.segment_id
-                && x.decision == "pending"
-        })
+    let item = voice_review::list(&state.data_dir, &b, &p)?
+        .into_iter()
+        .find(|x| x.review_id == body.review_id && x.segment_id == body.segment_id)
+        .ok_or("疑音身份或判定已变化")?;
+    if item.decision != "pending"
+        && !(item.decision == "diagnostic"
+            && !body.accepted
+            && !body.confirmed
+            && body.ticket.is_empty()
+            && body.played_ms.is_empty())
     {
         return Err("疑音身份或判定已变化".into());
     }
@@ -157,6 +169,15 @@ pub(crate) async fn decide(
     if serde_json::to_vec(live).ok() != serde_json::to_vec(&p).ok() {
         return Err("讲师授权已变化".into());
     }
+    if item.decision == "diagnostic" {
+        return voice_review::discard_diagnostic(
+            &b,
+            &p,
+            &body.segment_id,
+            &body.review_id,
+            &body.wav_sha,
+        );
+    }
     voice_review::decide(
         &state.data_dir,
         &b,
@@ -164,7 +185,9 @@ pub(crate) async fn decide(
         &body.segment_id,
         &body.ticket,
         body.accepted,
-        body.heard,
+        body.confirmed,
+        &body.wav_sha,
+        &body.played_ms,
     )
 }
 fn failed<T>(e: String) -> IpcResponse<T> {

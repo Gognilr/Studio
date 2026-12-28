@@ -8,6 +8,22 @@ import unittest
 from pathlib import Path
 
 class UserState(unittest.TestCase):
+    def test_normal_launcher_preserves_isolated_install_bytecode_policy(self):
+        import re
+        launcher=Path(__file__).resolve().parents[2]/'engines/TrainingVoiceOffline/launch.cmd'
+        raw=launcher.read_bytes()
+        self.assertRegex(raw,rb'(?m)^"%~dp0runtime\\python\\python\.exe" -I -B "%~dp0app\\cli\.py" %\*\r?$')
+        # Check the actual command flags, not PYTHONDONTWRITEBYTECODE: -I ignores env.
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            (root/'fresh_module.py').write_text('value=7',encoding='utf8')
+            flags=re.search(rb'python\.exe" (-I -B) ',raw).group(1).decode().split()
+            code="import sys;sys.path.insert(0,sys.argv[1]);import fresh_module;assert sys.dont_write_bytecode and fresh_module.value==7"
+            cmd=[sys.executable,*flags,'-c',code,str(root)]
+            result=subprocess.run(cmd,capture_output=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(sorted(p.name for p in root.iterdir()),['fresh_module.py'])
+
     def test_real_report_writer_no_install_mutation(self):
         app=Path(__file__).resolve().parents[2]/'engines/TrainingVoiceOffline/app'
         with tempfile.TemporaryDirectory() as d:

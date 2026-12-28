@@ -19,11 +19,29 @@ pub struct SampleBody {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SampleResult {
+    // Recomputed on every resume (also for legacy checkpoints). Not a grant.
+    #[serde(default, skip_deserializing)]
+    playback: Option<PlaybackBinding>,
     #[serde(default)]
     extra_ids: Vec<String>,
     job_id: String,
     scene_ids: Vec<String>,
     duration_ms: u64,
+}
+#[derive(Clone, Serialize)]
+struct PlaybackBinding {
+    speaker_id: String,
+    speaker_rev: u32,
+    purpose: &'static str,
+}
+impl From<(String, u32)> for PlaybackBinding {
+    fn from((speaker_id, speaker_rev): (String, u32)) -> Self {
+        Self {
+            speaker_id,
+            speaker_rev,
+            purpose: "sample_playback",
+        }
+    }
 }
 #[derive(Clone)]
 struct Entry {
@@ -145,12 +163,12 @@ pub(crate) async fn media_make_sample(
         let chapters: BTreeSet<_>=prepared.scenes.iter().map(|s|s.chapter).collect();
         let work=render_worker::child(&parent,&prepared.plan_sha)?;
         let output=studio_media::native_render::render_course(&work,&prepared.ffmpeg,&prepared.ffprobe,&prepared.scenes,|_|Ok(()))?;
-        handle.block_on(render_inputs::validate_sample_source(&state_copy,&rev_id,rev,seq,&prepared.plan_sha,&ids,false))?;
+        let binding=handle.block_on(render_inputs::validate_sample_source(&state_copy,&rev_id,rev,seq,&prepared.plan_sha,&ids,false))?;
         let plan=MediaPlan{project_id:rev_id,revision:rev,draft_seq:seq,job_id:job_id.clone(),course_plan_sha256:prepared.plan_sha,chapter_ids:chapters.into_iter().collect(),scene_ids:ids.clone()};
         let sha=media_bundle_sha256(&plan,&output.files).map_err(|_|"样片媒体校验失败")?;
         let cues=studio_media::sample_stream::timeline(&output.srt_content,&ids,&output.review_points,output.duration_ms)?;
         let extra_ids=draft.units.iter().filter(|u|req.body.extra_ids.contains(&u.id)).map(|u|u.id.clone()).collect();
-        let result=SampleResult{job_id,scene_ids:ids,extra_ids,duration_ms:output.duration_ms};
+        let result=SampleResult{playback:Some(binding.into()),job_id,scene_ids:ids,extra_ids,duration_ms:output.duration_ms};
         let manifest=serde_json::json!({"purpose":"sample_only","plan":&plan,"sample":&result,"media_sha256":&sha});
         studio_store::atomic_write(&job_dir.join("sample-manifest.json"),&serde_json::to_vec_pretty(&manifest).map_err(|_|"样片清单不可用")?).map_err(|_|"无法写入样片清单")?;
         Ok(Entry{plan,files:output.files,sha,result,cues})
@@ -256,7 +274,7 @@ pub(crate) async fn resume(
         .values()
         .find(|e| e.plan.project_id == id && e.plan.revision == r && e.plan.draft_seq == s)
         .cloned();
-    let entry = if let Some(e) = existing {
+    let mut entry = if let Some(e) = existing {
         e
     } else {
         let v: Saved = native_checkpoint::read(&state.data_dir, Kind::Sample, id)?;
@@ -281,7 +299,7 @@ pub(crate) async fn resume(
             cues: v.cues,
         }
     };
-    render_inputs::validate_sample_source(
+    let binding = render_inputs::validate_sample_source(
         state,
         id,
         r,
@@ -293,6 +311,7 @@ pub(crate) async fn resume(
     .await
     .ok()?;
     entry.path(id, r, s, &entry.plan.job_id).ok()?;
+    entry.result.playback = Some(binding.into());
     let result = entry.result.clone();
     let mut m = samples.entries.lock().ok()?;
     m.retain(|_, v| v.plan.project_id != id);

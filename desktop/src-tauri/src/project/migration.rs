@@ -89,12 +89,78 @@ pub(super) async fn fork(store: &StudioStore, req: IpcRequest<ForkBody>) -> IpcR
     if seq != s {
         return delivery::stale();
     }
-    let w = clean_workspace(load_workspace(store, id, r, s, &draft), &draft);
-    let new_rev = match store.fork_current_revision(id, r, s).await {
+    let Some(original) = load_workspace(store, id, r, s, &draft) else {
+        return err("当前编排记录缺失或损坏，未创建副本。");
+    };
+    let w = clean_workspace(Some(original), &draft);
+    if let Err(e) = images::verify_workspace(store.data_root(), &w, &draft, None) {
+        return err(&e);
+    }
+    let mut project = match store.list_projects(false).await {
+        Ok(list) => match list.into_iter().find(|p| p.id == id && p.active_rev == r) {
+            Some(p) => p,
+            None => return delivery::stale(),
+        },
+        Err(e) => return error(e),
+    };
+    if project.source_sha != draft.source_sha256
+        || !studio_domain::validate::repairable_draft(&draft)
+    {
+        return err("草稿来源不一致，未切换版本。");
+    }
+    let last_unit = w.last_unit.clone();
+    let mut ready = None;
+    let prepare = |rev, dir: &Path, now: &str| {
+        images::verify_workspace(store.data_root(), &w, &draft, None)
+            .map_err(std::io::Error::other)?;
+        let deck = restore_deck(store.data_root(), &w, &draft)
+            .ok_or_else(|| std::io::Error::other("课件快照不完整，未切换版本。"))?;
+        let bytes = serde_json::to_vec(&WorkspaceFile {
+            project_id: id.into(),
+            revision: rev,
+            seq: 1,
+            draft_sha: sha256_hex(&serde_json::to_vec(&draft)?),
+            workspace: w.clone(),
+        })?;
+        if bytes.len() as u64 > MAX_WORKSPACE {
+            return Err(std::io::Error::other("编排过大").into());
+        }
+        let dir = revision_dir(store, id, rev)
+            .filter(|p| dir.canonicalize().ok().as_ref() == Some(p))
+            .ok_or_else(|| std::io::Error::other("副本目录无效"))?;
+        atomic_write(&dir.join("editor.seq1.json"), &bytes)?;
+        if bounded_read(&dir, "editor.seq1.json", MAX_WORKSPACE).as_deref()
+            != Some(bytes.as_slice())
+        {
+            return Err(std::io::Error::other("副本编排写入复验失败").into());
+        }
+        project.active_rev = rev;
+        project.updated_at = now.to_owned();
+        project.last_step = w.last_step.clone();
+        project.last_unit = w.last_unit.clone();
+        ready = Some(Opened {
+            project,
+            draft,
+            read_only: false,
+            workspace_recovery: false,
+            workspace: Some(w),
+            deck: Some(deck),
+        });
+        Ok(())
+    };
+    let new_rev = match store
+        .fork_current_with(id, r, s, Some(("script", last_unit.as_deref())), prepare)
+        .await
+    {
         Ok(v) => v,
         Err(e) => return error(e),
     };
-    finish(store, id, new_rev, 1, w).await
+    // All fallible validation and response construction happened before the commit.
+    IpcResponse::success(
+        ready.expect("prepared before commit"),
+        Some(new_rev),
+        Some(1),
+    )
 }
 #[tauri::command]
 pub(crate) async fn project_rebind_source(

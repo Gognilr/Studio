@@ -191,6 +191,9 @@ pub struct ExportDeliverBody {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExportDeliverResult {
+    pub files_verified: bool,
+    pub job_id: String,
+    pub qc_receipt_id: String,
     pub history_recorded: bool,
     pub target_dir: String,
     pub index: DeliveryIndex,
@@ -237,6 +240,8 @@ pub struct StandaloneAudioExportBody {
     pub glossary: String,
     #[serde(default)]
     pub previous_token: Option<String>,
+    #[serde(default)]
+    pub diagnostic_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -527,25 +532,30 @@ async fn draft_save(
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<DraftSaveBody>,
     advance_context: Option<bool>,
+    editable_workspace: Option<project::Workspace>,
 ) -> Result<IpcResponse<u32>, String> {
-    if advance_context == Some(true) {
-        save_checked_in_store(&state.store, req, true).await
-    } else {
-        save_in_store(&state.store, req).await
-    }
+    save_checked_in_store(
+        &state.store,
+        req,
+        advance_context == Some(true),
+        editable_workspace,
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn save_in_store(
     store: &StudioStore,
     req: IpcRequest<DraftSaveBody>,
 ) -> Result<IpcResponse<u32>, String> {
-    save_checked_in_store(store, req, false).await
+    save_checked_in_store(store, req, false, None).await
 }
 
 async fn save_checked_in_store(
     store: &StudioStore,
     req: IpcRequest<DraftSaveBody>,
     context_changed: bool,
+    editable_workspace: Option<project::Workspace>,
 ) -> Result<IpcResponse<u32>, String> {
     let (Some(project_id), Some(base_rev), Some(seq)) = (
         req.project_id
@@ -592,8 +602,29 @@ async fn save_checked_in_store(
         }
         Err(e) => return Ok(project::error(e)),
     }
+    let edit = match editable_workspace
+        .map(|w| project::prepare_edit(store, project_id, base_rev, seq, &req.body.draft, w))
+        .transpose()
+    {
+        Ok(edit) => edit,
+        Err(e) => {
+            return Ok(IpcResponse::failure(
+                "WORKSPACE_SAVE_FAILED",
+                e,
+                false,
+                None,
+            ))
+        }
+    };
     match store
-        .save_draft_context(project_id, base_rev, seq, &req.body.draft, context_changed)
+        .save_draft_edit(
+            project_id,
+            base_rev,
+            seq,
+            &req.body.draft,
+            context_changed,
+            edit,
+        )
         .await
     {
         Ok(new_seq) => Ok(IpcResponse::success(new_seq, Some(base_rev), Some(new_seq))),
@@ -601,21 +632,204 @@ async fn save_checked_in_store(
     }
 }
 
+#[derive(serde::Serialize)]
+struct StartedProduction {
+    start_request_id: String,
+    #[serde(flatten)]
+    job: JobSnapshot,
+}
+
 #[tauri::command]
 async fn job_start(
     app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     req: IpcRequest<JobStartBody>,
-) -> Result<IpcResponse<JobSnapshot>, String> {
-    Ok(render_worker::start(&app, state.inner().clone(), req).await)
+) -> Result<IpcResponse<StartedProduction>, String> {
+    let start_request_id = req.request_id.clone();
+    Ok(
+        match render_worker::start(&app, state.inner().clone(), req).await {
+            IpcResponse::Ok {
+                data,
+                revision,
+                draft_seq,
+                ..
+            } => IpcResponse::success(
+                StartedProduction {
+                    start_request_id,
+                    job: data,
+                },
+                revision,
+                draft_seq,
+            ),
+            IpcResponse::Err { ok, error } => IpcResponse::Err { ok, error },
+        },
+    )
 }
 
 #[tauri::command]
 async fn job_events(
     state: State<'_, Arc<AppState>>,
+    worker: State<'_, render_worker::WorkerState>,
     req: IpcRequest<JobEventsBody>,
 ) -> Result<IpcResponse<Vec<JobEvent>>, String> {
+    if delivery::scope(&req)
+        .is_some_and(|(id, r, s)| worker.pending_terminal(&req.body.job_id, id, r, s))
+    {
+        return Ok(IpcResponse::failure(
+            "TERMINAL_WRITE_PENDING",
+            "原任务等待保存终态。请检查资料库磁盘或写权限后重新核取。",
+            true,
+            None,
+        ));
+    }
     Ok(delivery::events(&state.jobs, req).await)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchLookup {
+    start_request_id: String,
+}
+#[derive(serde::Serialize)]
+struct LaunchResult {
+    start_request_id: String,
+    disposition: &'static str,
+    job: Option<JobSnapshot>,
+    owner_draft_seq: Option<u32>,
+}
+
+#[tauri::command]
+async fn job_reconcile_start(
+    state: State<'_, Arc<AppState>>,
+    req: IpcRequest<LaunchLookup>,
+) -> Result<IpcResponse<LaunchResult>, String> {
+    Ok(reconcile_start_receipt(&state.jobs, req).await)
+}
+
+async fn reconcile_start_receipt(
+    jobs: &JobManager,
+    req: IpcRequest<LaunchLookup>,
+) -> IpcResponse<LaunchResult> {
+    let Some((id, r, s)) = delivery::scope(&req) else {
+        return delivery::stale();
+    };
+    let token = &req.body.start_request_id;
+    if !project::valid_id(token) {
+        return delivery::stale();
+    }
+    match jobs.reconcile_production_start(token, id, r, s).await {
+        Ok((own, pair)) => {
+            let disposition = if own {
+                "owned"
+            } else if pair.is_some() {
+                "other"
+            } else {
+                "absent"
+            };
+            let (job, owner_draft_seq) = pair.map(|(a, b)| (Some(a), Some(b))).unwrap_or_default();
+            IpcResponse::success(
+                LaunchResult {
+                    start_request_id: token.clone(),
+                    disposition,
+                    job,
+                    owner_draft_seq,
+                },
+                Some(r),
+                Some(s),
+            )
+        }
+        Err(_) => IpcResponse::failure(
+            "START_LOOKUP_UNAVAILABLE",
+            "未核实原启动请求，未再次开工。",
+            true,
+            None,
+        ),
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn r205_native_lookup_scope_and_json_match_the_desktop_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StudioStore::open(dir.path()).await.unwrap().store;
+    let d:DraftCourse=serde_json::from_value(serde_json::json!({"schema_version":1,"title":"虚构",
+       "audience":"测试","source_sha256":"a".repeat(64),"page_count":1,"chapters":[{"id":1,"title":"章"}],
+       "core_items":[{"id":"c","page":1,"text":"项"}],"units":[{"id":"u","page":1,"chapter":1,"kind":"lecture","narration":"测试。","core_ids":["c"]}]})).unwrap();
+    let p = store
+        .create_project(&d.title, &d.source_sha256, &d)
+        .await
+        .unwrap();
+    let jobs = JobManager::new(store);
+    let token = "fixture-launch";
+    let (actual, permit) = jobs
+        .queue_owned_production(token, &p.id, 1, 1)
+        .await
+        .unwrap();
+    assert!(permit.is_some()); // Lose the acknowledgement after SQLite committed.
+    let probe = |start: &str, seq| IpcRequest {
+        v: 1,
+        request_id: "separate-lookup".into(),
+        project_id: Some(p.id.clone()),
+        base_revision: Some(1),
+        draft_seq: Some(seq),
+        body: LaunchLookup {
+            start_request_id: start.into(),
+        },
+    };
+    let reply =
+        serde_json::to_value(reconcile_start_receipt(&jobs, probe(token, 1)).await).unwrap();
+    assert_eq!(reply["data"]["disposition"], "owned");
+    assert_eq!(reply["data"]["start_request_id"], token);
+    assert_eq!(reply["revision"], 1);
+    assert_eq!(reply["draft_seq"], 1);
+    assert_eq!(reply["data"]["owner_draft_seq"], 1);
+    assert_eq!(reply["data"]["job"]["job_id"], actual.job_id);
+    assert_eq!(reply["data"]["job"]["last_seq"], 1);
+    let start = serde_json::to_value(StartedProduction {
+        start_request_id: token.into(),
+        job: actual,
+    })
+    .unwrap();
+    assert_eq!(start["start_request_id"], token);
+    assert_eq!(start["job_id"], reply["data"]["job"]["job_id"]);
+    let wrong =
+        serde_json::to_value(reconcile_start_receipt(&jobs, probe(token, 2)).await).unwrap();
+    assert_eq!(wrong["ok"], false);
+    let other =
+        serde_json::to_value(reconcile_start_receipt(&jobs, probe("another-request", 1)).await)
+            .unwrap();
+    assert_eq!(other["data"]["disposition"], "other");
+    assert_eq!(other["data"]["owner_draft_seq"], 1);
+    eprintln!("native serialized recovery job={} event={} permits=1, wrong scope refused, foreign claim not owned",start["job_id"],reply["data"]["job"]["last_seq"]);
+}
+
+#[tauri::command]
+async fn job_owned_status(
+    state: State<'_, Arc<AppState>>,
+    worker: State<'_, render_worker::WorkerState>,
+    req: IpcRequest<MachineQcBody>,
+) -> Result<IpcResponse<JobSnapshot>, String> {
+    let Some((id, r, s)) = delivery::scope(&req) else {
+        return Ok(delivery::stale());
+    };
+    if worker.pending_terminal(&req.body.job_id, id, r, s) {
+        return Ok(IpcResponse::failure(
+            "TERMINAL_WRITE_PENDING",
+            "原任务正在补存终态。",
+            true,
+            None,
+        ));
+    }
+    Ok(
+        match state
+            .jobs
+            .owned_production_status(&req.body.job_id, id, r, s)
+            .await
+        {
+            Ok(j) => IpcResponse::success(j, Some(r), Some(s)),
+            Err(_) => delivery::stale(),
+        },
+    )
 }
 
 #[tauri::command]
@@ -1513,6 +1727,22 @@ async fn export_deliver_bundle(
         if !review_delivery::matches_delivery(&state, &receipts, &req, &job).await {
             return Ok(delivery::stale());
         }
+        // Save only digests and scope, before the first externally visible rename.
+        // If the process exits before publication, recovery finds no matching bytes.
+        let proof = review_delivery::publication_proof(&permit.target, &data.index)?;
+        if state
+            .store
+            .prepare_publication(&id, *rev, *seq, &proof)
+            .await
+            .is_err()
+        {
+            return Ok(IpcResponse::failure(
+                "HISTORY_UNAVAILABLE",
+                "无法保存交付恢复凭据；未写出。",
+                true,
+                None,
+            ));
+        }
         let published = state
             .store
             .publish_if_current(&id, *rev, *seq, || {
@@ -1559,27 +1789,28 @@ async fn export_deliver_bundle(
                 None,
             ));
         }
-        let i = &data.index;
-        use studio_store::delivery_history::DeliveryRecord;
-        data.history_recorded = state
-            .store
-            .record_native_delivery(
-                &id,
-                &i.media_bundle_sha256,
-                DeliveryRecord {
-                    delivered_at: i.exported_at.clone(),
-                    version: *rev,
-                    seq: *seq,
-                    files: i.files.iter().map(|f| f.relative_path.clone()).collect(),
-                    delivery_name: std::path::Path::new(&data.target_dir)
-                        .file_name()
-                        .and_then(|x| x.to_str())
-                        .unwrap_or(&i.bundle_name)
-                        .to_owned(),
-                },
-            )
-            .await
-            .is_ok();
+        let observed = review_delivery::verify_existing(&permit.target).await;
+        let Ok((actual, index)) = observed else {
+            return Ok(IpcResponse::failure(
+                "PUBLISHED_UNVERIFIED",
+                "目标已写出，但文件复核没有通过。请保留目录并核对，不要重新导出。",
+                false,
+                None,
+            ));
+        };
+        if actual != proof {
+            return Ok(IpcResponse::failure(
+                "PUBLISHED_UNVERIFIED",
+                "写出内容与本次交付不符；不登记，不自动重写。",
+                false,
+                None,
+            ));
+        }
+        data.files_verified = true;
+        data.history_recorded =
+            review_delivery::register_verified(&state.store, &id, *rev, *seq, &proof, index)
+                .await
+                .is_ok();
         if !data.history_recorded {
             desk.pending
                 .lock()
@@ -1613,19 +1844,15 @@ async fn export_retry_history(
             None,
         ));
     };
-    let i = data.index;
-    let entry = studio_store::delivery_history::DeliveryRecord {
-        delivered_at: i.exported_at,
-        version: r,
-        seq: s,
-        files: i.files.into_iter().map(|f| f.relative_path).collect(),
-        delivery_name: i.bundle_name,
-    };
-    let ok = state
-        .store
-        .record_native_delivery(id, &i.media_bundle_sha256, entry)
-        .await
-        .is_ok();
+    let ok = review_delivery::register_existing(
+        &state.store,
+        id,
+        r,
+        s,
+        std::path::Path::new(&data.target_dir),
+    )
+    .await
+    .is_ok();
     if ok {
         desk.pending
             .lock()
@@ -1886,6 +2113,8 @@ pub fn run() {
             draft_save,
             job_start,
             job_events,
+            job_owned_status,
+            job_reconcile_start,
             render_worker::job_control,
             sample_preview::media_make_sample,
             sample_preview::media_open_sample,
@@ -1924,6 +2153,7 @@ pub fn run() {
             media_run_qc,
             export_deliver_bundle,
             export_retry_history,
+            review_delivery::export_recover_history,
             production_retry_checkpoint,
             production_diagnostics_export,
             production_prior_timings,

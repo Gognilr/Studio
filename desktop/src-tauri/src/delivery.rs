@@ -184,6 +184,9 @@ impl Render {
         )
         .ok()?;
         Some(ExportDeliverResult {
+            files_verified: false,
+            job_id: body.job_id.clone(),
+            qc_receipt_id: body.qc_receipt_id.clone(),
             history_recorded: false,
             target_dir: target_dir.to_string_lossy().into_owned(),
             index,

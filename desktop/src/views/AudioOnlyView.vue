@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useVoiceDraftStore } from '../stores/voiceDraft';
-import { planStandaloneAudio,type AudioPlanUnit,stageStandaloneAudio,readStandaloneSegment,attestStandaloneSegment,publishStandaloneStage,discardStandaloneStage, type StandaloneStage, type AudioExportReceiptResult } from '../ipc/client';
+import { readStandaloneDiagnostic,discardStandaloneDiagnostic,type StandaloneDiagnostic, planStandaloneAudio,type AudioPlanUnit,stageStandaloneAudio,readStandaloneSegment,attestStandaloneSegment,publishStandaloneStage,discardStandaloneStage, type StandaloneStage, type AudioExportReceiptResult } from '../ipc/client';
 import { useImportSessionStore } from '../stores/session';
 
 const session = useImportSessionStore();
@@ -38,7 +38,29 @@ let element:HTMLAudioElement|null=null, playEpoch=0;
 const listening=ref(''), finished=ref<{id:string;nonce:string}|null>(null);
 function stopListen(){++playEpoch;if(element){element.onended=null;element.onseeking=null;element.onerror=null;element.pause();element.removeAttribute('src');element.load();element=null;}listening.value='';finished.value=null;}
 let previous='';
-function resetStage(keep=false){stopListen();const token=stage.value?.token||previous;previous=keep?token:'';if(token&&!keep)void discardStandaloneStage(token);stage.value=null;heard.value=[];}
+const diagnosticToken=ref(''), diagnostic=ref<StandaloneDiagnostic|null>(null);
+let diagnosticClock:ReturnType<typeof setTimeout>|undefined;
+function clearDiagnostic(){
+  if(diagnosticClock!==undefined){clearTimeout(diagnosticClock);diagnosticClock=undefined;}
+  diagnostic.value=null;const token=diagnosticToken.value;diagnosticToken.value='';
+  if(token)void discardStandaloneDiagnostic(token).catch(()=>{});
+}
+async function loadDiagnostic(){
+  const token=diagnosticToken.value,n=revision,id=blockedReading.value;
+  if(!token||!id||!session.canDeliverVoice||running.value)return;
+  try{
+    const r=await readStandaloneDiagnostic(token);
+    if(n!==revision||token!==diagnosticToken.value||!session.canDeliverVoice)return;
+    if(!r.ok){errorMessage.value=r.error.message;return;}
+    const x=r.data, row=plan.value.find(u=>u.id===id);
+    if(!row||x.id!==id||x.source_key!==row.source_key||x.original!==row.narration||x.reading!==row.tts_input||!x.url.startsWith('data:audio/wav;base64,UklGR')||!Number.isFinite(x.expires_ms)||x.expires_ms<=Date.now()||!/^[0-9a-f]{64}$/.test(x.sha)){clearDiagnostic();errorMessage.value='诊断身份已失效，仍无可导出音频。';return;}
+    diagnostic.value=x;
+    if(diagnosticClock!==undefined)clearTimeout(diagnosticClock);
+    diagnosticClock=setTimeout(clearDiagnostic,Math.min(600000,x.expires_ms-Date.now()));
+  }catch{if(n===revision)errorMessage.value='无法加载本次失败诊断。';}
+}
+
+function resetStage(keep=false){clearDiagnostic();stopListen();const token=stage.value?.token||previous;previous=keep?token:'';if(token&&!keep)void discardStandaloneStage(token);stage.value=null;heard.value=[];}
 async function listen(id:string){
  const current=stage.value;if(!current)return;stopListen();const n=playEpoch;
  const r=await readStandaloneSegment(current.token,id);if(n!==playEpoch||stage.value?.token!==current.token)return;
@@ -67,6 +89,15 @@ async function publish(){
 let revision = 0;
 const plan=ref<AudioPlanUnit[]>([]);
 const planError=ref('');
+const pending=computed(()=>plan.value.length?Object.entries(draft.readings).filter(([k])=>!plan.value.some(u=>u.source_key===k)):[]);
+const decision=ref('');
+function reconcile(key:string,to:string){
+ if(running.value||!pending.value.some(([k])=>k===key))return;
+ if(!to){if(decision.value!==key){decision.value=key;return;}}
+ else if(!plan.value.some(u=>u.source_key===to)||Object.hasOwn(draft.readings,to))return;
+ const data={...draft.readings};if(to)data[to]=data[key]!;delete data[key];draft.readings=data;decision.value='';
+ void inspectPlan();
+}
 const blockedReading=ref('');
 function focusBlockedReading(){
  if(!session.canDeliverVoice||!plan.value.some(u=>u.id===blockedReading.value))return;
@@ -75,12 +106,12 @@ function focusBlockedReading(){
 async function inspectPlan(){
  const n=revision,r=await planStandaloneAudio(rawScript.value,glossaryNote.value,draft.readings);
  if(n!==revision)return;
- if(r.ok){plan.value=r.data;planError.value='';}else{plan.value=[];planError.value=r.error.message;}
+ if(r.ok){draft.rememberPlan(rawScript.value,r.data);plan.value=r.data;planError.value='';}else{plan.value=[];planError.value=r.error.message;}
 }
 function editReading(id:string,value:string){
- const old=plan.value.find(s=>s.id===id);if(!old)return;
- const next={...draft.readings};if(!value.trim()||value===old.narration)delete next[id];else next[id]=value;
- draft.readings=next;
+ const old=plan.value.find(s=>s.id===id);if(!old?.source_key)return;
+ const next={...draft.readings};if(!value.trim()||value===old.narration)delete next[old.source_key];else next[old.source_key]=value;
+ draft.readings=next;void inspectPlan();
 }
 watch([rawScript,glossaryNote],()=>{plan.value=[];planError.value='';},{flush:'sync'});
 const segments = computed(() => rawScript.value.split(/\r\n?|\n/).filter((s) => s.trim()));
@@ -128,21 +159,25 @@ async function runStandalonePipeline() {
   try {
     if(!await draft.flush()||ticket!==revision) return;
     resetStage(true);const restore=previous;previous='';
-    const res=await stageStandaloneAudio({...payload,...(restore?{previous_token:restore}:{})});
-    if(ticket!==revision){if(res.ok)void discardStandaloneStage(res.data.token);return;}
+    const diagnosticId=crypto.randomUUID();diagnosticToken.value=diagnosticId;
+    const res=await stageStandaloneAudio({...payload,diagnostic_token:diagnosticId,...(restore?{previous_token:restore}:{})});
+    if(ticket!==revision){void discardStandaloneDiagnostic(diagnosticId).catch(()=>{});if(res.ok)void discardStandaloneStage(res.data.token);return;}
     if(!res.ok){
       errorMessage.value=res.error.message;
+      if(res.error.code!=='STANDALONE_READING_MISMATCH_DIAGNOSTIC')diagnosticToken.value='';
       const id=res.error.unit_id;
-      if(res.error.code==='STANDALONE_READING_MISMATCH'&&typeof id==='string'&&/^u[0-9]{4}$/.test(id)&&session.canDeliverVoice){
+      if(res.error.code==='READING_REVIEW_REQUIRED')await inspectPlan();
+      if((res.error.code==='STANDALONE_READING_MISMATCH'||res.error.code==='STANDALONE_READING_MISMATCH_DIAGNOSTIC')&&typeof id==='string'&&/^u[0-9]{4}$/.test(id)&&session.canDeliverVoice){
         await inspectPlan();
         if(ticket===revision&&plan.value.some(u=>u.id===id)){blockedReading.value=id;await nextTick();}
       }
       return;
     }
+    diagnosticToken.value="";
     if(!res.data.token || !Array.isArray(res.data.segments) || !res.data.segments.length || res.data.segments.some((s,i,a)=>!s.id || !s.original?.trim() || !s.reading?.trim() || !Number.isSafeInteger(s.start_frame) || !Number.isSafeInteger(s.end_frame) || s.end_frame<=s.start_frame || s.start_frame!==(i?a[i-1]!.end_frame:0))){errorMessage.value='暂存凭据无效；没有导出文件。';return;}
     const seen=res.data.heard??[];
     if(new Set(res.data.segments.map(s=>s.id)).size!==res.data.segments.length || new Set(seen).size!==seen.length || !seen.every(id=>res.data.segments.some(s=>s.id===id))){errorMessage.value='分段核听凭据不完整。';void discardStandaloneStage(res.data.token);return;}
-    stage.value=res.data;heard.value=seen;
+    diagnosticToken.value="";stage.value=res.data;heard.value=seen;
   } catch {
     if (ticket === revision) errorMessage.value = '未能核对本次配音结果，请检查桌面端和本机输出。';
   } finally {
@@ -185,10 +220,20 @@ async function runStandalonePipeline() {
       <div class="panel studio-panel">
         <button type="button" class="btn-secondary" :disabled="running || !rawScript.trim()" @click="inspectPlan">查看实际分段与替读</button>
         <p v-if="planError" role="alert">{{planError}}</p>
+        <section v-if="pending.length" aria-label="待核对的人工替读">
+          <h3>待核对的人工替读</h3><p>原句变更或旧稿只有序号。请重新指定原句或明确移除，再生成配音。</p>
+          <div v-for="[k,v] in pending" :key="k">
+            <span>{{k.includes('|')?k.slice(k.indexOf('|')+1):'旧稿 '+k}} → {{v}}</span>
+            <select :disabled="running" aria-label="重新指定原句" @change="reconcile(k,($event.target as HTMLSelectElement).value)">
+              <option value="" disabled selected>请选择原句</option>
+              <option v-for="u in plan.filter(x=>!Object.hasOwn(draft.readings,x.source_key))" :value="u.source_key" :key="u.source_key">{{u.id}} {{u.narration}}</option>
+            </select><button type="button" :disabled="running" @click="reconcile(k,'')">{{decision===k?'确认移除此替读':'移除此替读'}}</button>
+          </div>
+        </section>
         <ol v-if="plan.length" aria-label="实际送读分段">
-          <li v-for="u in plan" :key="u.id"><strong>{{u.id}}</strong> {{u.narration}}
+          <li v-for="u in plan" :key="u.source_key"><strong>{{u.id}}</strong> {{u.narration}}
             <span v-if="blockedReading===u.id" class="status-pill warn">待核对</span>
-            <label>本句替读<input :id="'reading-'+u.id" :value="draft.readings[u.id]??''" :placeholder="u.tts_input" maxlength="240" :disabled="running" @change="editReading(u.id,($event.target as HTMLInputElement).value)"/></label>
+            <span v-if="u.reading_error" role="alert">{{u.reading_error}}</span><label>本句替读<input :id="'reading-'+u.id" :value="draft.readings[u.source_key]??''" :placeholder="u.tts_input" maxlength="120" :disabled="running" @change="editReading(u.id,($event.target as HTMLInputElement).value)"/></label>
           </li>
         </ol>
         <h2 v-else class="panel-title">原稿预览（{{ segments.length }} 行）</h2>
@@ -199,7 +244,7 @@ async function runStandalonePipeline() {
           <button
             type="button"
             class="btn-primary"
-            :disabled="!draft.ready || !session.canDeliverVoice || segments.length === 0 || running"
+            :disabled="!draft.ready || !session.canDeliverVoice || segments.length === 0 || pending.length > 0 || plan.some(u=>u.reading_error) || running"
             @click="runStandalonePipeline"
           >
             {{ running ? '正在本机合成并校验…' : '生成待核听配音' }}
@@ -220,6 +265,13 @@ async function runStandalonePipeline() {
           <div v-if="blockedReading && session.canDeliverVoice" role="group" aria-label="核对失败句">
             <button type="button" data-fix-reading @click="focusBlockedReading">修正 {{ blockedReading }} 本句替读</button>
             <p>只修改送读，不改原稿。下次生成时整稿重新核验；本次没有可导出的音频。</p>
+            <button v-if="diagnosticToken" type="button" @click="loadDiagnostic">加载本次失败音频（仅诊断）</button>
+            <section v-if="diagnostic" aria-label="独立配音仅诊断">
+              <p>原稿：{{diagnostic.original}}</p><p>实际送读：{{diagnostic.reading}}</p><p>机器原转写：{{diagnostic.recognized}}</p>
+              <audio :src="diagnostic.url" controls preload="metadata" aria-label="原始失败音频（仅诊断）"></audio>
+              <p>本次机检仍失败，复听不能记为合格或导出。请纠读后重新生成。</p>
+              <button type="button" @click="clearDiagnostic">删除本次诊断音频</button>
+            </section>
           </div>
           <span v-else-if="!errorMessage && !session.canDeliverVoice" class="status-pill warn">请在声音中心选择允许本机导出的讲师</span>
           <div v-else-if="receipt" class="result" role="status">

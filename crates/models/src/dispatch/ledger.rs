@@ -45,8 +45,11 @@ pub async fn inspect(
             tx.commit().await.map_err(|_| "无法读取页窗回执。")?;
             return Ok((spent as u64, calls as u32, prior));
         }
+        if row.state != "response_invalid" || row.actual.is_none() {
+            return Err("该页窗已有调用记录，结果或费用待核，不会重发。");
+        }
         if !retry_confirmed || row.attempts > i64::from(d.scope.max_retries) {
-            return Err("上次可能已计费，未授权或已到重试上限；不会重发。");
+            return Err("未明确授权重新调用，或已到重试上限。");
         }
     }
     if spent < 0

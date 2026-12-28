@@ -22,6 +22,7 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
     invalidate(); extras.value=ordered; status.value=hadWork?'stale':'new';
     return true;
   }
+  function reset(){ invalidate(); extras.value=[]; status.value='new'; }
   function skip(){ invalidate(); status.value='skipped'; }
   function validOrder(list:string[],ids:string[]) {return list.every((id,i)=>ids.includes(id) && (!i || ids.indexOf(id)>ids.indexOf(list[i-1]!)));}
   const matching = computed(() => !!lock.value && !session.demoMode && !editor.hasUnsavedChanges &&
@@ -30,7 +31,12 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
     lock.value.draft_seq === editor.draftSeq);
   const eligible = computed(() => !session.demoMode && session.canProduceVoice &&
     !editor.readOnly && !session.sourceMissing && editor.units.length > 0 && editor.unreviewedCount === 0);
-  const playable = computed(() => matching.value && !!result.value);
+  function allowed(sample: SampleRenderResult) {
+    const b=sample.playback;
+    return !!b && b.purpose==='sample_playback' && typeof b.speaker_id==='string' && !!b.speaker_id &&
+      Number.isSafeInteger(b.speaker_rev) && b.speaker_rev>0 && !session.blocksSamplePlayback(b.speaker_id,b.speaker_rev);
+  }
+  const playable = computed(() => matching.value && !!result.value && allowed(result.value));
   const playbackLock = computed(() => playable.value ? lock.value : null);
   function invalidate() {
     ++epoch;
@@ -44,6 +50,9 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
     const stale=!!result.value||busy.value; invalidate(); extras.value=[]; status.value=stale?'stale':'new';
   }, { flush: 'sync' });
   watch(()=>[session.selectedSpeakerId,session.selectedSpeaker?.speakerRev],()=>{if(lock.value||busy.value){invalidate();status.value='stale';}},{flush:'sync'});
+  watch(()=>!!result.value && !allowed(result.value), denied=>{
+    if(denied){invalidate();status.value='stale';}
+  },{flush:'sync'});
   watch(matching, valid => { if (!valid && lock.value) invalidate(); }, { flush: 'sync' });
 
   async function prepare(extra: string[]) {
@@ -71,7 +80,8 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
       if (!res.ok) throw Error(res.error.message);
       const sample = res.data;
       if (res.revision !== requestLock.base_revision || res.draft_seq !== requestLock.draft_seq ||
-          !sample.job_id || !Number.isSafeInteger(sample.duration_ms) || sample.duration_ms <= 0 ||
+          !allowed(sample) || sample.playback?.speaker_id!==session.selectedSpeakerId ||
+          sample.playback?.speaker_rev!==session.selectedSpeaker?.speakerRev || !sample.job_id || !Number.isSafeInteger(sample.duration_ms) || sample.duration_ms <= 0 ||
           !Array.isArray(sample.scene_ids) || !sample.scene_ids.length || new Set(sample.scene_ids).size !== sample.scene_ids.length ||
           sample.scene_ids[0]!==ids[0] || !validOrder(sample.scene_ids,ids) || (sample.extra_ids && JSON.stringify(sample.extra_ids)!==JSON.stringify(extras.value)) || extra.some(id => !sample.scene_ids.includes(id))) throw Error('未收到当前版本有效的代表片回执。');
       result.value = sample; status.value='ready';
@@ -86,7 +96,7 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
     if (session.demoMode || editor.readOnly || session.sourceMissing || editor.unreviewedCount > 0 ||
         !editor.units.length || busy.value || editor.hasUnsavedChanges ||
         savedLock.project_id !== editor.projectId || savedLock.base_revision !== editor.activeRevision ||
-        savedLock.draft_seq !== editor.draftSeq || !sample?.job_id ||
+        savedLock.draft_seq !== editor.draftSeq || !sample?.job_id || !allowed(sample) ||
         !Number.isSafeInteger(sample.duration_ms) || sample.duration_ms <= 0 ||
         !Array.isArray(sample.scene_ids) || !sample.scene_ids.length ||
         new Set(sample.scene_ids).size !== sample.scene_ids.length ||
@@ -118,5 +128,5 @@ export const useNativeSampleStore = defineStore('nativeSample', () => {
       return false;
     } finally { if (ticket === epoch) busy.value = false; }
   }
-  return { busy, error, result, extras, setExtras, status, skip, eligible, playable, playbackLock, prepare, replay, restore };
+  return { busy, error, result, extras, setExtras, status, skip, reset, eligible, playable, playbackLock, prepare, replay, restore };
 });

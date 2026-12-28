@@ -13,13 +13,21 @@ const redactText=ref(''),includeImages=ref(true),visionCap=ref(false),maskOn=ref
 const crop=ref<Crop>({left:0,top:0,width:50,height:50});
 type WindowItem={scope:ScopeDraft;quote:Quote;pages:number[];reviewUnits:ReviewUnit[];answer?:Answer};
 const batch=ref<WindowItem[]>([]),busy=ref(false),notice=ref(''),active=ref(''),done=ref(0);
-const planKind=ref(props.area==='review'?'course_review':'course_draft'),long=ref(false),perWindow=ref(4),retry=ref(false);
+const planKind=ref(props.area==='review'?'course_review':'course_draft'),long=ref(false),perWindow=ref(4);
+watch(()=>editor.projectId,(p,old)=>{if(old&&old!==p)session.revokeScope();void session.loadReceipts(p);},{immediate:true,flush:'sync'});
+const retryKnown=ref(false);
 const first=computed(()=>batch.value[0]);
 const missing=computed(()=>batch.value.filter(w=>!w.answer));
 const total=computed(()=>missing.value.reduce((n,w)=>n+w.quote.worst_cents,0));
 const results=computed(()=>batch.value.flatMap(w=>w.answer?[w.answer]:[]));
 const entries=computed(()=>results.value.flatMap(a=>a.pages.map(s=>({a,s}))));
-const budgetExceeded=computed(()=>Boolean(batch.value[0]&&(total.value+batch.value[0].quote.already_cents>Math.round(batch.value[0].scope.budgetUsd*100)||missing.value.length+batch.value[0].quote.calls_used>batch.value[0].scope.maxCalls)));
+const budgetExceeded=computed(()=>{
+ const w=first.value;if(!w||!missing.value.length)return false;
+ const t=session.receiptTotals, quotes=missing.value.map(item=>item.quote);
+ const occupied=Math.max(session.historyReady?t.settled+t.held:0,...quotes.map(q=>q.already_cents));
+ const calls=Math.max(session.historyReady?t.calls:0,...quotes.map(q=>q.calls_used));
+ return total.value+occupied>Math.round(w.scope.budgetUsd*100)||missing.value.length+calls>w.scope.maxCalls;
+});
 
 const target=ref<Record<number,string>>({});const applied=ref<Record<number,string>>({});
 const money=(n:number)=>(n/100).toFixed(2);
@@ -29,7 +37,7 @@ const includeFields=ref([true,true,true]);
 const inWindow=(n:number)=>n>=fromPage.value&&n<=toPage.value;
 const pictureCount=computed(()=>selected.value.filter(p=>inWindow(p.page)&&p.image!==null).length);
 const titles:Record<string,string>={title:'标题',body:'正文',notes:'备注',image:'裁切图片，需人工核实'};
-let epoch=0,dead=false; let baseUnits=new Map<string,string>();let originalUnits=new Map<string,{page:number;locked:boolean;narration:string}>();
+let epoch=0,dead=false,pendingProject=''; let baseUnits=new Map<string,string>();let originalUnits=new Map<string,{page:number;locked:boolean;narration:string}>();
 function teachingStale(w:WindowItem){
  const pages=new Set(w.pages.flatMap(p=>[p-1,p,p+1]));
  for(const [id,old] of originalUnits)if(pages.has(old.page)){
@@ -44,10 +52,11 @@ const overview=computed(()=>batch.value.flatMap(w=>(w.answer?.teaching?.chapters
 })));
 
 function discard(){
+  if(active.value&&pendingProject===editor.projectId)session.dispatchNote='范围变化或已离开 · 上次外发待核';
   epoch++;
   const ids=new Set([...batch.value.map(w=>w.quote.ticket),active.value].filter(Boolean));
   for(const ticket of ids)void local('model_drop_ticket',{ticket}).catch(()=>{});
-  batch.value=[];active.value='';done.value=0;retry.value=false;applied.value={};target.value={};busy.value=false;
+  batch.value=[];active.value='';done.value=0;retryKnown.value=false;applied.value={};target.value={};busy.value=false;
 
 }
 watch(()=>[session.scopeDraft,session.lastScopeSha,session.hasApiKey,editor.projectId,editor.activeRevision,
@@ -86,7 +95,7 @@ async function preview(){
       const q=await prepare(scope,{project:editor.projectId,revision:editor.activeRevision,seq:editor.draftSeq},rates.value,fresh,await contextHash(range,editor.units),planKind.value,reviewUnits);
       staged.push({scope,quote:q,pages:range,reviewUnits,answer:q.cached??undefined});if(!fresh())throw Error('范围已经改变。');
     }
-    batch.value=staged;for(const w of staged)if(w.answer)targets(w.answer);
+    session.dispatchNote='';batch.value=staged;for(const w of staged)if(w.answer)targets(w.answer);
     if(staged.every(w=>w.answer))notice.value='本次页窗均从本机恢复，没有新模型调用。';
   }catch(e){
     for(const w of staged)if(w.quote.ticket)void local('model_drop_ticket',{ticket:w.quote.ticket}).catch(()=>{});
@@ -95,7 +104,7 @@ async function preview(){
 }
 async function requoteMissing(){
  if(busy.value||!missing.value.length||session.requiresCloudAuth||session.offlineMode||editor.readOnly)return;
- const n=epoch;busy.value=true;retry.value=false;
+ const n=epoch;busy.value=true;retryKnown.value=false;
  try{
   for(const w of [...missing.value]){
     if(w.quote.ticket)await local('model_drop_ticket',{ticket:w.quote.ticket});
@@ -112,23 +121,26 @@ async function requoteMissing(){
 function targets(a:Answer){for(const s of a.pages)target.value[s.page]=editor.units.find(u=>u.page===s.page&&!u.locked)?.id??'';}
 async function send(){
   if(busy.value||!missing.value.length||budgetExceeded.value||session.requiresCloudAuth||editor.readOnly||session.offlineMode)return;
-  if(missing.value.some(w=>w.quote.prior_status)&&!retry.value){notice.value='有未结清或失败的上次尝试，请先确认是否允许重试。';return;}
-  const n=epoch;busy.value=true;notice.value='';done.value=0;
+  if(missing.value.some(w=>!w.quote.ticket||!!w.quote.prior_status&&(w.quote.prior_status!=='settled_invalid'||!retryKnown.value))){notice.value='已有外发尝试，先核对账本，不会重发。';return;}
+  const n=epoch, project=editor.projectId;pendingProject=project;busy.value=true;notice.value='';done.value=0;let mismatch=false;session.dispatchNote='正在办理已确认的页窗';
   try{
    for(const w of [...missing.value]){
     active.value=w.quote.ticket;
-    const a=await local<Answer>('model_dispatch',{ticket:active.value,retry_unknown:!!w.quote.prior_status&&retry.value});
+    const a=await local<Answer>('model_dispatch',{ticket:active.value,retry_unknown:w.quote.prior_status==='settled_invalid'&&retryKnown.value}).finally(async()=>{if(editor.projectId===project)await session.loadReceipts(project);});
     if(n!==epoch||dead)return;
     w.answer=a;targets(a);done.value++;active.value='';
+    if(!session.historyReady||!session.sendRecords.some(r=>r.request_id===a.request_id&&r.actual===a.actual_cents&&r.held===a.held_cents&&r.state===(a.actual_cents===null?'usage_unknown':'completed'))){mismatch=true;for(const item of missing.value){if(item.quote.ticket)void local('model_drop_ticket',{ticket:item.quote.ticket}).catch(()=>{});item.quote.ticket='';}notice.value='已收到本机结果，账本回执待核对，不再发送后续页窗。';return;}
    }
    notice.value=results.value.some(a=>a.actual_cents===null)?'用量未知，按预留金额计入课程上限。':'已收到建议；讲稿仍未改动。';
   }catch(e){if(n===epoch&&!dead){notice.value=(e instanceof Error?e.message:'发送失败。')+' 已完成页窗保存在本机，请重新预览，仅继续缺失页窗。';for(const w of missing.value){if(w.quote.ticket)void local('model_drop_ticket',{ticket:w.quote.ticket}).catch(()=>{});w.quote.ticket='';}}}
-  finally{if(n===epoch&&!dead){busy.value=false;active.value='';}}
+  finally{if(n===epoch&&!dead){busy.value=false;active.value='';session.dispatchNote=mismatch?'本次回执与账本待核对':done.value&&missing.value.length?'部分发送（'+done.value+'/'+batch.value.length+' 窗已返回）':'';}}
 }
+function withdraw(){const unsent=!!missing.value.length&&!active.value&&!done.value&&!missing.value.some(w=>!w.quote.ticket||w.quote.prior_status);discard();if(unsent){session.dispatchNote='本次未发取消';notice.value='已撤回本次报价，没有发送。';}}
 function stop(){
  epoch++;const id=active.value;
  for(const w of missing.value){if(w.quote.ticket)void local('model_drop_ticket',{ticket:w.quote.ticket}).catch(()=>{});w.quote.ticket='';}
- busy.value=false;active.value='';retry.value=false;
+ busy.value=false;active.value='';
+ session.dispatchNote=done.value?'部分发送；已停止后续页窗':'已请求中止，送达待核';
  notice.value=id?'已请求中止。正在发送的页窗是否送达、如何计费待核；尚未开始的后续页窗未发送。':'已停止，未开始的后续页窗未发送。';
 }
 function stageIssue(i:ReviewIssue,a:Answer){
@@ -176,7 +188,7 @@ function stage(s:Suggestion,a:Answer){
   <button type="button" class="btn-secondary" :disabled="busy||editor.readOnly" @click="preview">预览本次发送与费用</button>
   <div v-if="first" class="summary">
    <strong>{{first.scope.provider}} · {{first.scope.model}}</strong><p>{{first.scope.baseUrl}} · 仅顺序发送已确认的材料 · 不自动重试</p>
-   <p>本次最多保留 USD {{money(total)}}；本课累计已用/预留 USD {{money(first.quote.already_cents)}}，已调用 {{first.quote.calls_used}} 次。</p>
+   <p>剩余页窗最多预留 USD {{money(total)}}。<template v-if="session.historyReady">本课已结算（按用量估算） USD {{money(session.receiptTotals.settled)}}，待核预留 USD {{money(session.receiptTotals.held)}}，共 {{session.receiptTotals.calls}} 次。</template><template v-else>本课账本待核对，报价时占用 USD {{money(first.quote.already_cents)}}。</template></p>
    <p>附加内容：{{ [first.scope.audience,first.scope.teachingStyle,first.scope.requirements,first.scope.glossary].filter(Boolean).join('；') }}</p>
    <details v-for="w in batch" :key="w.pages.join(',')" :open="batch.length===1"><summary>第 {{w.pages[0]}}～{{w.pages[w.pages.length-1]}} 页 · {{w.answer?'已有结果（不重发）':w.quote.prior_status?'上次未成功':'待发送'}}</summary>
     <p v-for="u in w.reviewUnits" :key="u.id">待审讲稿 · 页 {{u.page}} · {{u.id}}：{{u.narration}}</p>
@@ -187,10 +199,11 @@ function stage(s:Suggestion,a:Answer){
    </details>
    <button v-if="missing.some(w=>!w.quote.ticket) && !busy" type="button" @click="requoteMissing">仅重新报价未完成页窗</button>
    <p v-if="budgetExceeded">所选缺失页窗合计超过课程剩余额度或次数，请缩小范围。</p>
-   <label v-if="missing.some(w=>w.quote.prior_status)"><input type="checkbox" v-model="retry"> 上次尝试可能已计费。我确认对所选失败页窗重试一次。</label>
-   <button v-if="missing.length&&!busy" class="btn-primary" type="button" :disabled="budgetExceeded||missing.some(w=>!w.quote.ticket)" @click="send">{{missing.length===1?'确认发送一次（可能计费）':'确认依次发送 '+missing.length+' 个缺失页窗（可能计费）'}}</button>
+   <label v-if="missing.some(w=>w.quote.prior_status==='settled_invalid')"><input type="checkbox" v-model="retryKnown">上次已按用量登记，但结果无效。我同意按新报价再调用一次。</label>
+   <p v-if="missing.some(w=>w.quote.prior_status&&w.quote.prior_status!=='settled_invalid')">已有外发尝试，先核对本机账本，不会重发。</p>
+   <button v-if="missing.length&&!busy" class="btn-primary" type="button" :disabled="budgetExceeded||missing.some(w=>!w.quote.ticket||!!w.quote.prior_status&&(w.quote.prior_status!=='settled_invalid'||!retryKnown))" @click="send">{{missing.length===1?'确认发送一次（可能计费）':'确认依次发送 '+missing.length+' 个缺失页窗（可能计费）'}}</button>
    <button v-if="busy&&active" type="button" @click="stop">停止当前请求和后续页窗</button>
-   <button v-else class="btn-ghost" type="button" @click="discard">撤回</button>
+   <button v-else class="btn-ghost" type="button" @click="withdraw">撤回</button>
   </div>
   <p v-if="notice" role="status">{{notice}}</p>
   <details v-if="overview.length&&batch.length>1"><summary>全课建议章节索引（按实际页窗顺序）</summary>

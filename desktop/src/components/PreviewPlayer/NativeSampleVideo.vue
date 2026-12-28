@@ -9,7 +9,12 @@ const sample = useNativeSampleStore(), editor = useEditorStore();
 const video = ref<HTMLVideoElement | null>(null), url = ref('');
 const info = ref<SampleStreamInfo | null>(null), error = ref('');
 const playing=ref(false),muted=ref(false);
-async function togglePlay(){const v=video.value;if(!v)return;if(!v.paused){v.pause();return;}try{await v.play();}catch{playbackFailed();}}
+async function togglePlay(){
+  const v=video.value, token=ticket;
+  if(!v || !scope.value || !url.value)return;
+  if(!v.paused){v.pause();return;}
+  try{await v.play();}catch{if(token===ticket && video.value===v)playbackFailed();}
+}
 const busy = ref(false), progress = ref(0), currentMs = ref(0), rate = ref(1);
 let ticket = 0;
 const scope = computed(() => sample.playable && sample.playbackLock && sample.result ?
@@ -103,7 +108,7 @@ function formatTime(ms:number) { const secs = Math.floor(ms/1000);return `${Math
         </div>
         <input type="range" min="0" :max="info.duration_ms" step="1" :value="currentMs" @input="waveSeek" aria-label="实测波形时间定位" />
       </div>
-      <p v-if="activeCue" class="caption" aria-live="off">{{ activeCue.text }}</p>
+      <p v-if="activeCue" class="caption" tabindex="0" aria-label="当前字幕，可滚动阅读全文" aria-live="off">{{ activeCue.text }}</p>
       <p v-else class="caption muted">该时间位置没有字幕。</p>
       <div class="cues" aria-label="代表片实际字幕时间轴">
         <button v-for="(cue,i) in info.cues" :key="i" type="button" class="cue" :aria-current="activeCue === cue ? 'true' : undefined"
@@ -130,4 +135,13 @@ function formatTime(ms:number) { const secs = Math.floor(ms/1000);return `${Math
 .cue{display:grid;grid-template-columns:minmax(8em,auto) minmax(0,1fr);gap:8px;text-align:left;padding:8px;background:var(--surface-panel);color:var(--text-primary);border:1px solid var(--border-subtle);border-radius:var(--radius-input);overflow-wrap:anywhere;}
 .cue[aria-current=true]{background:var(--surface-active-cue);border-color:var(--accent-border);}
 .muted{color:var(--text-secondary);font-size:var(--text-aux);}
+
+.native-video{gap:5px;}
+.native-video video{display:block;height:clamp(96px,calc(100dvh - 505px),360px);min-width:0;}
+.transport button,.transport select{min-height:32px;}
+.wave-bars{height:14px;}
+.caption,.native-video .caption{box-sizing:content-box;min-height:22px;max-height:44px;padding:4px 8px;font-size:14px;line-height:22px;overflow-y:auto;overflow-wrap:anywhere;}
+.cues{max-height:clamp(78px,11vh,116px);overscroll-behavior:contain;}
+.cue{min-height:36px;line-height:20px;align-items:start;}
+.cue span:last-child{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;}
 </style>

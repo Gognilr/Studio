@@ -367,6 +367,34 @@ pub fn validate_proposal(
         }
     }
 
+    for (i, q) in proposal
+        .units
+        .iter()
+        .enumerate()
+        .filter(|(_, u)| u.kind == UnitKind::Question)
+    {
+        if let (Some(card), Some(answer)) = (
+            &q.card,
+            proposal
+                .units
+                .iter()
+                .find(|a| q.pair.is_some() && a.kind == UnitKind::Answer && a.pair == q.pair)
+                .and_then(|a| a.card.as_ref()?.answer.as_deref()),
+        ) {
+            if [&q.narration, &card.question]
+                .iter()
+                .any(|s| crate::quiz::reveals_answer(s, &card.options, answer))
+            {
+                push_issue(
+                    &mut issues,
+                    "QUIZ_DISCLOSURE",
+                    Some(q.page),
+                    Some(&format!("unit-{i}")),
+                    "问题段提前揭示答案，请调整后再采纳。",
+                );
+            }
+        }
+    }
     for (pair_id, kinds) in &quiz_pairs {
         if kinds.as_slice() != [UnitKind::Question, UnitKind::Answer] {
             push_issue(
@@ -397,6 +425,13 @@ pub fn validate_proposal(
     }
 }
 
+/// Read/repair only. Never use this predicate to freeze, review or render.
+pub fn repairable_draft(draft: &DraftCourse) -> bool {
+    match validate_draft(draft) {
+        Ok(()) => true,
+        Err(e) => e.issues().iter().all(|i| i.code == "QUIZ_DISCLOSURE"),
+    }
+}
 /// Validate an editable `DraftCourse` before freezing or mapping to `course.json`.
 pub fn validate_draft(draft: &DraftCourse) -> Result<(), ValidationError> {
     let mut issues = Vec::new();
@@ -894,6 +929,17 @@ pub fn validate_draft(draft: &DraftCourse) -> Result<(), ValidationError> {
         }
     }
 
+    for q in draft.units.iter().filter(|u| u.kind == UnitKind::Question) {
+        if crate::quiz::leaking_question(draft, q) {
+            push_issue(
+                &mut issues,
+                "QUIZ_DISCLOSURE",
+                Some(q.page),
+                Some(&q.id),
+                "题干、字幕或实际读法提前揭示答案，请修改问题段，将答案放到讲评段。",
+            );
+        }
+    }
     for (qid, kinds) in &quiz_pairs {
         if kinds.as_slice() != [UnitKind::Question, UnitKind::Answer] {
             push_issue(

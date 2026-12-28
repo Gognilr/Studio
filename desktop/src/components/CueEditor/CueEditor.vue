@@ -10,7 +10,14 @@ const props = defineProps<{
   mode: 'script' | 'sample';
   canSynthesizeVoice: boolean;
   synthesizing?: boolean;
+  compactProperties?: boolean;
+  propertyHost?: HTMLElement | null;
 }>();
+
+// Before the parent template ref resolves, keep this inspector inline.
+// The private anchor is never inserted into document.body or shared with another desk.
+const fallbackPropertyHost = document.createElement('div');
+const usePropertyDrawer = computed(() => props.compactProperties && !!props.propertyHost);
 
 const emit = defineEmits<{
   openSpeaker: [trigger: HTMLElement | null];
@@ -710,7 +717,9 @@ function triggerSegmentRedub() {
             <details v-if="mode==='script'" class="reading-comparison"><summary>原文、实际朗读与字幕对照</summary>
               <dl><dt>讲稿原句</dt><dd>{{item.unit.narration}}</dd><dt>实际送读文本</dt><dd>{{item.unit.tts_input || item.unit.narration}}</dd><dt>预期字幕（以成片复核为准）</dt><dd>{{item.unit.narration}}</dd></dl>
             </details>
-            <OfflineInspector v-if="mode==='script'"/>
+            <Teleport v-if="mode==='script'" :disabled="!usePropertyDrawer" :to="propertyHost ?? fallbackPropertyHost">
+              <OfflineInspector :expanded="usePropertyDrawer"/>
+            </Teleport>
             <!-- AI diff suggestion (never overwrites user text automatically) -->
             <div v-if="item.unit.ai_suggestion" class="diff-box">
               <div class="diff-reason">AI 改稿建议：{{ item.unit.ai_suggestion.reason }}</div>

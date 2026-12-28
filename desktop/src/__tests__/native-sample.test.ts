@@ -6,6 +6,7 @@ import { useImportSessionStore } from '../stores/session';
 import { useProductionStore } from '../stores/production';
 const {invoke}=vi.hoisted(()=>({invoke:vi.fn()}));
 vi.mock('@tauri-apps/api/core',()=>({invoke}));
+const playback = {speaker_id:'speaker-1',speaker_rev:1,purpose:'sample_playback' as const};
 const ack=(data:unknown)=>({ok:true,data,revision:3,draft_seq:9});
 function fixture(){
   const editor=useEditorStore(),session=useImportSessionStore();
@@ -22,7 +23,7 @@ describe('native representative sample',()=>{
  afterEach(()=>{delete (window as any).__TAURI_INTERNALS__;});
  it('uses current native lock and extra ids, separately from full-course state; replays only matching receipt',async()=>{
    const {editor,sample,ids}=fixture();
-   invoke.mockResolvedValueOnce(ack({job_id:'sample1',scene_ids:ids,duration_ms:12000}));
+   invoke.mockResolvedValueOnce(ack({playback,job_id:'sample1',scene_ids:ids,duration_ms:12000}));
    expect(await sample.prepare([ids[1]!])).toBe(true);
    expect(invoke).toHaveBeenCalledWith('media_make_sample',{req:expect.objectContaining({project_id:'project-1',base_revision:3,draft_seq:9,body:{extra_ids:[ids[1]]}})});
    expect(sample.playable).toBe(true);
@@ -42,7 +43,7 @@ describe('native representative sample',()=>{
    expect(await sample.prepare([])).toBe(false);
    editor.units[0]!.reviewed=true;
    expect(await sample.prepare(['unknown'])).toBe(false);
-   invoke.mockResolvedValueOnce(ack({job_id:'sample1',scene_ids:[ids[0]],duration_ms:12000}));
+   invoke.mockResolvedValueOnce(ack({playback,job_id:'sample1',scene_ids:[ids[0]],duration_ms:12000}));
    expect(await sample.prepare([ids[1]!])).toBe(false);
    expect(sample.playable).toBe(false);
    session.selectedSpeakerId=null;
@@ -54,7 +55,7 @@ describe('native representative sample',()=>{
    const prod=useProductionStore();
    const lock={project_id:'project-1',base_revision:3,draft_seq:9};
    expect(sample.restore({...lock,draft_seq:8},{job_id:'old-sample',scene_ids:ids,duration_ms:5000})).toBe(false);
-   expect(sample.restore(lock,{job_id:'sample1',scene_ids:ids,duration_ms:5000})).toBe(true);
+   expect(sample.restore(lock,{playback,job_id:'sample1',scene_ids:ids,duration_ms:5000})).toBe(true);
    const job={job_id:'render1',project_id:lock.project_id,revision:3,kind:'full_render',state:'succeeded',attempt:1,last_seq:1,error_code:null};
    invoke.mockResolvedValueOnce(ack([{v:1,job_id:'render1',project_id:lock.project_id,revision:3,seq:1,stage:'completion',status:'succeeded',done:3,total:3}]))
      .mockResolvedValueOnce(ack({passed:true,checked_units:3,next_state:'review'}))
@@ -76,7 +77,7 @@ describe('native representative sample',()=>{
    session.selectedSpeakerId=null;
    editor.saveState='saved';
    const lock={project_id:'project-1',base_revision:3,draft_seq:9};
-   const saved={job_id:'sample-existing',scene_ids:ids,duration_ms:5000};
+   const saved={playback,job_id:'sample-existing',scene_ids:ids,duration_ms:5000};
    expect(session.canSynthesizeVoice).toBe(false);
    expect(sample.eligible).toBe(false);
    expect(sample.restore(lock,saved)).toBe(true);
@@ -115,6 +116,46 @@ describe('native representative sample',()=>{
    expect(sample.restore(lock,saved)).toBe(false);
    expect(await prod.restoreBackendJob(lock,job)).toBe(false);
  });
+ it('stops restored media on withdrawal without a current voice and rejects a late receipt',async()=>{
+   const {session,sample,editor,ids}=fixture(); session.selectedSpeakerId=null; editor.saveState='saved';
+   session.historicPlayback={id:'speaker-1',rev:1};
+   const lock={project_id:'project-1',base_revision:3,draft_seq:9};
+   const saved={playback,job_id:'sample-existing',scene_ids:ids,duration_ms:5000};
+   expect(sample.restore(lock,saved)).toBe(true);
+   invoke.mockResolvedValueOnce(ack(2));
+   expect(await session.revokeSpeakerInBackend('speaker-1')).toBe(true);
+   expect(sample.playable).toBe(false);
+   expect(sample.restore(lock,saved)).toBe(false);
+   expect(await sample.replay()).toBe(false);
+   expect(invoke.mock.calls.map(c=>c[0])).toEqual(['speaker_revoke']);
+ });
+ it('leaves an unrelated speaker revision playable',async()=>{
+   const {session,sample,editor,ids}=fixture();session.selectedSpeakerId=null;editor.saveState='saved';
+   expect(sample.restore({project_id:'project-1',base_revision:3,draft_seq:9},{playback:{...playback,speaker_rev:2},job_id:'other',scene_ids:ids,duration_ms:1000})).toBe(true);
+   invoke.mockResolvedValueOnce(ack(2));await session.revokeSpeakerInBackend('speaker-1');
+   expect(sample.playable).toBe(true);
+ });
+ it('uses the sample owner, not an unrelated selected lecturer; switching speakers clears old media',async()=>{
+   const {session,sample,editor,ids}=fixture();
+   session.speakers.push({...session.speakers[0]!,id:'speaker-B',speakerRev:7});
+   session.selectSpeaker('speaker-B'); editor.saveState='saved';
+   const lock={project_id:'project-1',base_revision:3,draft_seq:9};
+   const saved={playback,job_id:'original',scene_ids:ids,duration_ms:5000};
+   expect(sample.restore(lock,saved)).toBe(true);
+   invoke.mockResolvedValueOnce(ack(2));
+   expect(await session.revokeSpeakerInBackend('speaker-1')).toBe(true);
+   expect(sample.playable).toBe(false);
+   expect(session.selectedSpeakerId).toBe('speaker-B');
+   expect(session.canDeliverVoice).toBe(true);
+   expect(sample.restore(lock,{...saved,playback:{...playback,speaker_id:'speaker-B',speaker_rev:7}})).toBe(true);
+   session.deferSpeaker(); expect(sample.playable).toBe(false);
+ });
+ it('fails closed on absent native binding or unknown playback purpose',()=>{
+   const {sample,ids}=fixture(), lock={project_id:'project-1',base_revision:3,draft_seq:9};
+   const saved={job_id:'original',scene_ids:ids,duration_ms:5000};
+   expect(sample.restore(lock,saved)).toBe(false);
+   expect(sample.restore(lock,{...saved,playback:{...playback,purpose:'production' as 'sample_playback'}})).toBe(false);
+ });
  it('explicitly switches only selected nonneutral segment to authorized neutral and invalidates audio and review',()=>{
    const {editor,session}=fixture();
    const first=editor.units[0]!,second=editor.units[1]!;
@@ -142,6 +183,15 @@ describe('representative range edit fencing',()=>{
    sample.setExtras([ids[1]!]); sample.setExtras([ids[0]!]);
    finish(ack({job_id:'old',scene_ids:ids,duration_ms:4000}));
    expect(await p).toBe(false); expect(sample.playable).toBe(false);
+ });
+ it('explicit skipping is scoped to the current draft and cannot impersonate playback or review',()=>{
+   const {sample,ids,editor}=fixture();
+   expect(sample.restore({project_id:'project-1',base_revision:3,draft_seq:9},{playback,job_id:'clip',scene_ids:ids,duration_ms:6000})).toBe(true);
+   sample.skip();expect(sample.status).toBe('skipped');expect(sample.playable).toBe(false);
+   expect(useProductionStore().canExportNative).toBe(false);
+   editor.contentVersion++;expect(sample.status).toBe('new');
+   sample.setExtras([ids[1]!]);sample.skip();sample.reset();
+   expect(sample.status).toBe('new');expect(sample.extras).toEqual([]);
  });
  it('rejects a receipt with scenes in the wrong order',async()=>{
    const {ids,sample}=fixture();
