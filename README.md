@@ -4,9 +4,9 @@ Windows 桌面培训课件制作工具：把 PPT 课件做成带讲稿、配音�
 
 技术栈：Tauri 2 + Vue 3 + Pinia 前端，Rust 工作区（domain / director / engine / jobs / media / models / store / export）后端，离线语音引擎 GPT-SoVITS + Whisper（运行时约 3.84 GB，不入 Git，离线包就位）。
 
-## 当前状态（2026-12-27）
+## 当前状态（2026-12-28）
 
-**当前执行[第二轮整改计划](docs/studio-v1-plan/remediation-round2/README.md)。** 首轮候选 C 独立复审有 8 组工程通过、7 组需返工，另有正式配音 F2 第三句未通过。先核[首轮开发基线](docs/studio-v1-plan/remediation-round2/BASELINE.md)，再按[第二轮台账](docs/studio-v1-plan/remediation-round2/STATUS.md)接手。计划提交不含隔离交付的首轮产品变更。已通过且不受影响的项目沿用原证据。
+**下一阶段按[个人离线提速方案](docs/studio-v1-plan/offline-speed/README.md)接手。** 开发提示词从[总调度](docs/studio-v1-plan/offline-speed/00-总调度.md)开始。本地 main 已包含第二轮候选 `da3ddd6`，历史工程验证范围与配音停点见[第二轮终审](docs/studio-v1-plan/remediation-round2/FINAL-REVIEW.md)。个人直接保存和批量推理仍待开发。
 
 **本人离线自用工程候选；不是可安装或可分发版本。** [现状、实物与门禁](docs/runbook/v1-self-use.md)区分已实现、Windows 局部实跑及仍需现场验证的步骤。后续改动以同一版本的实际程序、运行时和独立验收结果为准。
 
